@@ -671,9 +671,11 @@ struct AuraShell {
         this.releaseNavCover();
         return;
       }
-      // 仍在加载就续命：github 这类连不上的站点要 20s+ 才 commit，固定撤防会把
-      // 引擎底板露出好几秒。封顶 8 次（≈14s）防引擎卡死时永远盖着。
-      if (this.browserState.loading && this.navCoverExtensions < 8) {
+      // 仍在加载就续命：连不上的站点要 78s 才 commit 错误页，固定撤防会把
+      // 引擎底板（原生 NTP 磁贴）露出来。封顶 55 次（1600ms×55≈88s）覆盖
+      // TCP 超时，防引擎彻底卡死时永远盖着；错误页落地时 loading 翻假，
+      // 状态回调的落地判据会提前收口，不会真等满 88s。
+      if (this.browserState.loading && this.navCoverExtensions < 55) {
         this.navCoverExtensions += 1;
         this.armNavCoverTimer(1600);
         return;

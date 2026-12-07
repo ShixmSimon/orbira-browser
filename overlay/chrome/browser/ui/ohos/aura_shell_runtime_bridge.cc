@@ -3414,8 +3414,8 @@ class ShellLoadingUiState
     // 诊断：加载超过 2 秒说明有资源迟迟不结束（155/lumie 同页 1~2 秒就完成，
     // 157 却能挂很久）。每 ~500ms 打一次进度与状态，用来判断是「进度卡在
     // 0.9x」（个别子资源不完成）还是「进度已 1.0 但 IsLoading 仍 true」
-    // （状态不一致），两者修法完全不同。
-    if (shown > base::Seconds(2)) {
+    // （状态不一致），两者修法完全不同。等首字节豁免期间不再重复刷这条日志。
+    if (shown > base::Seconds(2) && shown <= base::Seconds(5)) {
       static base::TimeTicks last_stuck_log;
       const base::TimeTicks now = base::TimeTicks::Now();
       if (last_stuck_log.is_null() ||
@@ -3431,12 +3431,19 @@ class ShellLoadingUiState
       }
     }
     if (shown > base::Seconds(5)) {
-      static std::atomic<int> capped{0};
-      if (capped.fetch_add(1) < 5) {
-        LOG(WARNING) << "OHOS loading UI capped after "
-                     << shown.InMilliseconds() << "ms";
+      // 仍在等首字节（连不上 / 服务器无响应）时不能截断加载 UI：壳层会把
+      // loading=false 当成导航结束，撤掉遮盖并放开主页层，露出引擎还没被
+      // 替换掉的原生 NTP 磁贴。只有已经收到响应、只是子资源迟迟不结束的
+      // 长连接页面才套用 5 秒上限（原意图：内容都出来了还在转圈）。
+      // 真机实测：连不上 google 时 waiting_response=1，错误页提交后立刻变 0。
+      if (!web_contents()->IsWaitingForResponse()) {
+        static std::atomic<int> capped{0};
+        if (capped.fetch_add(1) < 5) {
+          LOG(WARNING) << "OHOS loading UI capped after "
+                       << shown.InMilliseconds() << "ms";
+        }
+        return false;
       }
-      return false;
     }
     return true;
   }
