@@ -14,7 +14,7 @@
  */
 
 import { common, Want } from '@kit.AbilityKit';
-import { window } from '@kit.ArkUI';
+import { promptAction, window } from '@kit.ArkUI';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import { inputMethod } from '@kit.IMEKit';
@@ -319,6 +319,10 @@ struct AuraShell {
   // 不按 loading 续命：长连接页面会持续报 loading。
   private navCoverHistoryNav: boolean = false;
   private navCoverQuick: boolean = false;
+  // 导航卡死收口定时器：Chromium 的 TCP 超时要等 78 秒（实测连不上 google 时就是这么
+  // 久），这期间页面一动不动，看着像点了没生效。壳层自己数到 12 秒还在 loading 就
+  // 主动发 stop 并告知无法访问，不必把 78 秒等完。
+  private slowLoadTimer: number = -1;
   // 遮盖淡出时长：历史导航用短淡出，普通导航用较长值。
   private navCoverFadeMs: number = 200;
   // 统一的「离开主页 / 切到未加载标签」过渡态：命令侧判定入口、
@@ -682,8 +686,62 @@ struct AuraShell {
     }, ms);
   }
 
-  private releaseNavCover(): void {
-    if (!this.navCover) {
+  // 导航卡死就自己收口，但只收「一个字节都没下来」的那种：Chromium 判定 TCP 超时
+  // 要 78 秒（SYN 重试 6 次，系统默认，桌面 Chrome 也一样），这期间页面一动不动。
+  // 判据用 loadProgress：连不上时它一直停在 0 附近，而弱网慢页面是在涨的 —— 只看
+  // 时间不看进度会误杀真的在下载的页面。
+  private armSlowLoadAbort(): void {
+    this.clearSlowLoadAbort();
+    this.slowLoadTimer = setTimeout((): void => {
+      this.slowLoadTimer = -1;
+      if (!this.browserState.loading) {
+        return;
+      }
+      const progress: number = this.browserState.loadProgress ?? 0;
+      if (progress > 0.05) {
+        // 有数据在下来：慢，但活着。不中止，只提醒，稍后再看是否真的停滞。
+        hilog.info(0x0000, 'AuraShell', 'slow load: progress=%{public}f still going',
+          progress);
+        promptAction.showToast({ message: '网络较慢，正在加载…', duration: 2500 });
+        this.slowLoadTimer = setTimeout((): void => {
+          this.slowLoadTimer = -1;
+          if (!this.browserState.loading) {
+            return;
+          }
+          const late: number = this.browserState.loadProgress ?? 0;
+          if (late > 0.05) {
+            // 还在动，交回给引擎自然完成（或它自己的超时）。
+            hilog.info(0x0000, 'AuraShell', 'slow load: progress=%{public}f, giving it time',
+              late);
+            return;
+          }
+          this.abortStalledNavigation();
+        }, 20000);
+        return;
+      }
+      this.abortStalledNavigation();
+    }, 12000);
+  }
+
+  private abortStalledNavigation(): void {
+    this.executeBrowserCommand({ command: 'stop' });
+    hilog.info(0x0000, 'AuraShell',
+      'slow load abort: no data after timeout, url=%{public}s progress=%{public}f',
+      this.browserState.url ?? '', this.browserState.loadProgress ?? 0);
+    promptAction.showToast({
+      message: '无法访问该页面，请检查网络后重试',
+      duration: 3500
+    });
+  }
+
+  private clearSlowLoadAbort(): void {
+    if (this.slowLoadTimer >= 0) {
+      clearTimeout(this.slowLoadTimer);
+      this.slowLoadTimer = -1;
+    }
+  }
+
+  private releaseNavCover(): void {    if (!this.navCover) {
       return;
     }
     // 落到主页时不铺白纱淡出（主页自带放大进场），两条返回路径观感才一致；
@@ -1644,6 +1702,7 @@ struct AuraShell {
   aboutToDisappear(): void {
     PermissionRequestAdapter.stopObservingLocation();
     this.knockShareSession.stop();
+    this.clearSlowLoadAbort();
     if (this.navCoverTimer >= 0) {
       clearTimeout(this.navCoverTimer);
       this.navCoverTimer = -1;
@@ -1826,7 +1885,16 @@ struct AuraShell {
           const wasNewTab: boolean = this.isNewTabPage();
           const prevUrl: string = this.browserState.url;
           const prevTabIndex: number = this.browserState.activeTabIndex ?? -1;
+          const wasLoading: boolean = this.browserState.loading;
           this.browserState = state;
+          // 导航卡死收口：挂在 loading 翻转上而不是某个导航入口 —— 冷启动由引擎
+          // 自己恢复标签时根本不经过 armNavCover（只有崩溃恢复才走），挂入口会
+          // 整类漏掉。开始加载就武装定时器，加载结束就撤掉。
+          if (!wasLoading && state.loading) {
+            this.armSlowLoadAbort();
+          } else if (wasLoading && !state.loading) {
+            this.clearSlowLoadAbort();
+          }
           // 换页/换标签：解除上一页的顶栏常显档，别把「关了隐藏开关」带到新页。
           // @Watch 会把内距、dock 与 browser controls 整套重算回 1.1.9。
           const pageChanged: boolean = (state.url ?? '') !== prevUrl ||
