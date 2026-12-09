@@ -1,0 +1,697 @@
+diff --git a/BUILD.gn b/BUILD.gn
+index d0531ca88958cabd830c45dd8ee4248c7d3ffbac..8afdb0f41f2fe16ad3a87f93d0b8438d80878462 100644
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -1244,6 +1244,11 @@ if (target_os == "android") {
+ } else if (target_os == "chromeos") {
+   enabled_external_v8_defines += [ "V8_HAVE_TARGET_OS" ]
+   enabled_external_v8_defines += [ "V8_TARGET_OS_CHROMEOS" ]
++} else if (target_os == "ohos") {
++  # HarmonyOS is a musl-based Linux target. Without an explicit target OS,
++  # v8config.h defines an empty V8_TARGET_OS_LINUX that breaks #if checks.
++  enabled_external_v8_defines += [ "V8_HAVE_TARGET_OS" ]
++  enabled_external_v8_defines += [ "V8_TARGET_OS_LINUX" ]
+ }
+ 
+ # Some V8_TARGET_ARCH_ defines that affect Api constants (see usages of
+@@ -5615,7 +5620,7 @@ v8_header_set("v8_internal_headers") {
+     if (v8_enable_webassembly) {
+       # iOS Xcode simulator builds run on an x64 target. iOS and macOS are both
+       # based on Darwin and thus POSIX-compliant to a similar degree.
+-      if (is_linux || is_chromeos || is_mac || is_ios ||
++      if (is_linux || is_chromeos || is_mac || is_ios || is_ohos ||
+           target_os == "freebsd") {
+         sources += [ "src/trap-handler/handler-inside-posix.h" ]
+       } else if (is_win) {
+@@ -5683,7 +5688,7 @@ v8_header_set("v8_internal_headers") {
+       # Trap handling is enabled on arm64 Mac and Linux and in simulators on
+       # x64 on Linux and Mac.
+       if ((current_cpu == "arm64" &&
+-           (is_linux || is_chromeos || is_mac || is_ios)) ||
++           (is_linux || is_chromeos || is_mac || is_ios || is_ohos)) ||
+           (current_cpu == "x64" && (is_linux || is_chromeos || is_mac))) {
+         sources += [ "src/trap-handler/handler-inside-posix.h" ]
+       }
+@@ -7155,7 +7160,7 @@ v8_cluster_source_set("v8_base_without_compiler") {
+     if (v8_enable_webassembly) {
+       # iOS Xcode simulator builds run on an x64 target. iOS and macOS are both
+       # based on Darwin and thus POSIX-compliant to a similar degree.
+-      if (is_linux || is_chromeos || is_mac || is_ios ||
++      if (is_linux || is_chromeos || is_mac || is_ios || is_ohos ||
+           target_os == "freebsd") {
+         sources += [
+           "src/trap-handler/handler-inside-posix.cc",
+@@ -7207,7 +7212,8 @@ v8_cluster_source_set("v8_base_without_compiler") {
+     ]
+     if (v8_enable_webassembly) {
+       # Trap handling is enabled on arm64 and x64, on Linux, Mac and Windows.
+-      if ((current_cpu == "arm64" && (is_linux || is_chromeos || is_apple)) ||
++      if ((current_cpu == "arm64" &&
++           (is_linux || is_chromeos || is_apple || is_ohos)) ||
+           (current_cpu == "x64" && (is_linux || is_chromeos || is_mac))) {
+         sources += [
+           "src/trap-handler/handler-inside-posix.cc",
+@@ -7882,7 +7888,7 @@ v8_component("v8_libbase") {
+     }
+   }
+ 
+-  if (is_linux || is_chromeos) {
++  if (is_linux || is_chromeos || is_ohos) {
+     sources += [
+       "src/base/debug/stack_trace_posix.cc",
+       "src/base/platform/platform-linux.cc",
+diff --git a/gni/v8.gni b/gni/v8.gni
+index d4b4ac3a8f5c9a6968cdf6ea0d9304e41b0e404b..6eafe27274c7e4a2205ae33b758639099f5568bd 100644
+--- a/gni/v8.gni
++++ b/gni/v8.gni
+@@ -364,6 +364,7 @@ is_drumbrake_supported =
+     (v8_current_cpu == "x64" || v8_current_cpu == "arm64" ||
+      v8_current_cpu == "riscv64") &&
+     (target_os == "win" || target_os == "linux" || target_os == "mac" ||
++     target_os == "ohos" ||
+      target_os == "ios")
+ 
+ # Turbofan is enabled by default, except in lite mode.
+diff --git a/src/base/debug/stack_trace_posix.cc b/src/base/debug/stack_trace_posix.cc
+index 39fa8be276edd0514b9864fe0be22c050ea9e693..ca2eb32c0ce0958d3244c90d74ae97b3f3c871a0 100644
+--- a/src/base/debug/stack_trace_posix.cc
++++ b/src/base/debug/stack_trace_posix.cc
+@@ -64,6 +64,7 @@ namespace {
+ volatile sig_atomic_t in_signal_handler = 0;
+ bool dump_stack_in_signal_handler = true;
+ 
++#if HAVE_EXECINFO_H
+ // The prefix used for mangled symbols, per the Itanium C++ ABI:
+ // http://www.codesourcery.com/cxx-abi/abi.html#mangling
+ const char kMangledSymbolPrefix[] = "_Z";
+@@ -73,7 +74,6 @@ const char kMangledSymbolPrefix[] = "_Z";
+ const char kSymbolCharacters[] =
+     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_";
+ 
+-#if HAVE_EXECINFO_H
+ // Demangles C++ symbols in the given text. Example:
+ //
+ // "out/Debug/base_unittests(_ZN10StackTraceC1Ev+0x20) [0x817778c]"
+diff --git a/src/base/emulated-virtual-address-subspace.cc b/src/base/emulated-virtual-address-subspace.cc
+index bcaa3aeabba57d1dcb19b45a7b969dd4c9f20e0c..5b27eac1f70d13661024f06572b49caebaa4d7cc 100644
+--- a/src/base/emulated-virtual-address-subspace.cc
++++ b/src/base/emulated-virtual-address-subspace.cc
+@@ -107,7 +107,48 @@ void EmulatedVirtualAddressSubspace::FreePages(Address address, size_t size) {
+ Address EmulatedVirtualAddressSubspace::AllocateSharedPages(
+     Address hint, size_t size, PagePermissions permissions,
+     SharedMemoryHandle handle, uint64_t offset) {
+-  // Can only allocate shared pages in the unmapped region.
++#if defined(__OHOS__)
++  // A partial sandbox may extend past the kernel's mappable address range.
++  // Random mmap hints in its unreserved portion can therefore all be rejected
++  // even when a small shared buffer would fit in the existing reservation.
++  // Use the same region allocator as private pages so mappings cannot overlap.
++  if (hint == kNoHint || MappedRegionContains(hint, size)) {
++    MutexGuard guard(&mutex_);
++    Address address = region_allocator_.AllocateRegion(
++        hint, size, allocation_granularity());
++    if (address != RegionAllocator::kAllocationFailure) {
++      DCHECK(MappedRegionContains(address, size));
++      OS::MemoryPermission access;
++      switch (permissions) {
++        case PagePermissions::kNoAccess:
++          access = OS::MemoryPermission::kNoAccess;
++          break;
++        case PagePermissions::kRead:
++          access = OS::MemoryPermission::kRead;
++          break;
++        case PagePermissions::kReadWrite:
++          access = OS::MemoryPermission::kReadWrite;
++          break;
++        case PagePermissions::kReadWriteExecute:
++          access = OS::MemoryPermission::kReadWriteExecute;
++          break;
++        case PagePermissions::kReadExecute:
++          access = OS::MemoryPermission::kReadExecute;
++          break;
++        default:
++          UNREACHABLE();
++      }
++      AddressSpaceReservation reservation(reinterpret_cast<void*>(base()),
++                                          mapped_size());
++      if (reservation.AllocateShared(reinterpret_cast<void*>(address), size,
++                                     access, handle, offset)) {
++        return address;
++      }
++      CHECK_EQ(size, region_allocator_.FreeRegion(address));
++    }
++  }
++#endif
++  // Fall back to the unreserved region when the mapped region is full.
+   if (!IsUsableSizeForUnmappedRegion(size)) return kNullAddress;
+ 
+   static constexpr int kMaxAttempts = 10;
+@@ -134,6 +175,18 @@ Address EmulatedVirtualAddressSubspace::AllocateSharedPages(
+ 
+ void EmulatedVirtualAddressSubspace::FreeSharedPages(Address address,
+                                                      size_t size) {
++#if defined(__OHOS__)
++  if (MappedRegionContains(address, size)) {
++    MutexGuard guard(&mutex_);
++    AddressSpaceReservation reservation(reinterpret_cast<void*>(base()),
++                                        mapped_size());
++    // Restore a PROT_NONE placeholder before making this region available to
++    // the allocator. munmap alone would leave a hole in the owned reservation.
++    CHECK(reservation.FreeShared(reinterpret_cast<void*>(address), size));
++    CHECK_EQ(size, region_allocator_.FreeRegion(address));
++    return;
++  }
++#endif
+   DCHECK(UnmappedRegionContains(address, size));
+   parent_space_->FreeSharedPages(address, size);
+ }
+diff --git a/src/base/platform/platform-linux.cc b/src/base/platform/platform-linux.cc
+index e299b03dc7335926ba9f785ae6cf3e0bbe16a91a..a2d753b0a5152d68f15790123b04c237a33aacda 100644
+--- a/src/base/platform/platform-linux.cc
++++ b/src/base/platform/platform-linux.cc
+@@ -182,10 +182,15 @@ MemoryRegion FindEnclosingMapping(uintptr_t target_start, size_t size) {
+ bool KernelSupportsRemapDontUnmap() {
+   static bool supported = [] {
+     struct utsname buffer;
+-    CHECK_EQ(uname(&buffer), 0);
++    // Not every kernel this runs on reports a Linux-style release string.
++    // HarmonyOS returns "HongMeng Kernel 1.13.0", which %d.%d cannot parse, and
++    // the CHECK below then aborts the renderer at startup. Treat anything
++    // unparseable as unsupported: RemapPages() already falls back to reading
++    // /proc/self/maps, so the conservative answer is the safe one.
++    if (uname(&buffer) != 0) return false;
+ 
+     int major, minor;
+-    CHECK_EQ(sscanf(buffer.release, "%d.%d", &major, &minor), 2);
++    if (sscanf(buffer.release, "%d.%d", &major, &minor) != 2) return false;
+ 
+     // MREMAP_DONTUNMAP was added in Linux 5.7, but before Linux 5.13 it only
+     // worked on private anonymous mappings, whereas RemapPages() needs it on
+diff --git a/src/base/platform/platform.h b/src/base/platform/platform.h
+index 7256bb1bff5dad26243a043da5ce20dc80aad078..c589e914e1b93b2caa93d135d586276834c72c05 100644
+--- a/src/base/platform/platform.h
++++ b/src/base/platform/platform.h
+@@ -533,6 +533,12 @@ class V8_BASE_EXPORT AddressSpaceReservation {
+ 
+  private:
+   friend class OS;
++#if defined(__OHOS__)
++  // The mapped portion of an emulated subspace is already reserved by its
++  // parent; shared pages may replace only suballocations it owns.
++  friend class EmulatedVirtualAddressSubspace;
++#endif
++
+ 
+ #if V8_OS_FUCHSIA
+   AddressSpaceReservation(void* base, size_t size, zx_handle_t vmar)
+diff --git a/src/builtins/arm64/builtins-arm64.cc b/src/builtins/arm64/builtins-arm64.cc
+index ab0b987c9a3fe848b0e5e3af90945a679dcf5453..8050470dbaf8b997c6e643105a16edb1a0cfbabe 100644
+--- a/src/builtins/arm64/builtins-arm64.cc
++++ b/src/builtins/arm64/builtins-arm64.cc
+@@ -402,7 +402,10 @@ static void GetSharedFunctionInfoBytecodeOrBaseline(
+     Label* is_baseline, Label* is_unavailable) {
+   ASM_CODE_COMMENT(masm);
+   DCHECK(!AreAliased(bytecode, scratch1));
+-  Label is_interpreter_data, is_bytecode_array, is_code;
++  Label is_interpreter_data, is_bytecode_array;
++#if !V8_JITLESS_BOOL
++  Label is_code;
++#endif
+ 
+   Register data = bytecode;
+   __ LoadTrustedUnknownPointerField(
+diff --git a/src/sandbox/hardware-support.cc b/src/sandbox/hardware-support.cc
+index 9eda40c51efc3fd1856dabdce0ece9217f203df5..e07db90b96e129574c72e3d2db54d08142177625 100644
+--- a/src/sandbox/hardware-support.cc
++++ b/src/sandbox/hardware-support.cc
+@@ -155,10 +155,15 @@ bool SandboxHardwareSupport::CurrentSandboxingModeIs(
+ bool SandboxHardwareSupport::KernelSupportsSignalDeliveryInSandbox() {
+ #ifdef V8_OS_LINUX
+   struct utsname buffer;
+-  CHECK_EQ(uname(&buffer), 0);
++  // Same caveat as KernelSupportsRemapDontUnmap in platform-linux.cc: the
++  // release string is not Linux-shaped everywhere this runs (HarmonyOS reports
++  // "HongMeng Kernel 1.13.0"), and a CHECK here aborts the process at startup.
++  // An unknown kernel is treated as lacking the fix, which only disables an
++  // optimisation.
++  if (uname(&buffer) != 0) return false;
+ 
+   int major, minor;
+-  CHECK_EQ(sscanf(buffer.release, "%d.%d", &major, &minor), 2);
++  if (sscanf(buffer.release, "%d.%d", &major, &minor) != 2) return false;
+ 
+   // Kernel 6.12 seems to be the first release to have the necessary fixes
+   // that support signal delivery when the stack uses a non-default pkey:
+diff --git a/src/wasm/interpreter/arm64/interpreter-builtins-arm64.cc b/src/wasm/interpreter/arm64/interpreter-builtins-arm64.cc
+index 04d5afd4bdad8a7b8b4792c2715204980128f4ca..c7957af58fe966c301d97d0e4042abf2af79aac8 100644
+--- a/src/wasm/interpreter/arm64/interpreter-builtins-arm64.cc
++++ b/src/wasm/interpreter/arm64/interpreter-builtins-arm64.cc
+@@ -586,8 +586,8 @@ void Builtins::Generate_GenericWasmToJSInterpreterWrapper(
+   DEFINE_REG(flags);
+   __ Ldr(flags, FieldMemOperand(shared_function_info,
+                                 offsetof(SharedFunctionInfo, flags_)));
+-  __ Tst(flags, Immediate(SharedFunctionInfo::IsNativeBit::kMask |
+-                          SharedFunctionInfo::IsStrictBit::kMask));
++  __ Tst(flags, Immediate(SharedFunctionInfo::Flags::IsNativeBit::kMask |
++                          SharedFunctionInfo::Flags::IsStrictBit::kMask));
+   FREE_REG(flags);
+   __ B(&receiver_undefined, ne);
+   __ LoadGlobalProxy(receiver);
+diff --git a/src/wasm/interpreter/riscv/interpreter-builtins-riscv.cc b/src/wasm/interpreter/riscv/interpreter-builtins-riscv.cc
+index 4214fffe33906618ecc1a56ddd3850f7dd7732a7..686e4454faec9423591cd4e0b2c5a84ed32d953d 100644
+--- a/src/wasm/interpreter/riscv/interpreter-builtins-riscv.cc
++++ b/src/wasm/interpreter/riscv/interpreter-builtins-riscv.cc
+@@ -607,8 +607,8 @@ void Builtins::Generate_GenericWasmToJSInterpreterWrapper(
+   __ LoadWord(flags, FieldMemOperand(shared_function_info,
+                                      offsetof(SharedFunctionInfo, flags_)));
+   __ Branch(&receiver_undefined, ne, flags,
+-            Operand(SharedFunctionInfo::IsNativeBit::kMask |
+-                    SharedFunctionInfo::IsStrictBit::kMask));
++            Operand(SharedFunctionInfo::Flags::IsNativeBit::kMask |
++                    SharedFunctionInfo::Flags::IsStrictBit::kMask));
+   FREE_REG(flags);
+   __ LoadGlobalProxy(receiver);
+   __ Branch(&calculate_js_function_arity);
+diff --git a/src/wasm/interpreter/wasm-interpreter-objects.cc b/src/wasm/interpreter/wasm-interpreter-objects.cc
+index 5571435e2a00ee5adffed983a6d1435775ae00ab..b5360f1d91ef5983566a5c460fe196dc08e90406 100644
+--- a/src/wasm/interpreter/wasm-interpreter-objects.cc
++++ b/src/wasm/interpreter/wasm-interpreter-objects.cc
+@@ -28,15 +28,16 @@ bool WasmInterpreterObject::RunInterpreter(
+   // Assume an instance can run in only one thread.
+   DirectHandle<TrustedManaged<wasm::InterpreterHandle>> handle =
+       wasm::GetOrCreateInterpreterHandle(isolate, trusted_data);
++  auto interpreter_handle = handle->get();
+ 
+   // Publish the currently-executing trusted instance data to the runtime so
+   // that wasm_trusted_instance_data() serves it from the GC-rooted cache.
+   wasm::WasmInterpreterRuntime::InstanceScope instance_scope(
+-      handle->raw()->interpreter()->GetWasmRuntime(), trusted_data);
++      interpreter_handle->interpreter()->GetWasmRuntime(), trusted_data);
+ 
+-  return handle->raw()->Execute(thread, frame_pointer,
+-                                static_cast<uint32_t>(func_index),
+-                                argument_values, return_values);
++  return interpreter_handle->Execute(thread, frame_pointer,
++                                     static_cast<uint32_t>(func_index),
++                                     argument_values, return_values);
+ }
+ 
+ // static
+@@ -53,11 +54,12 @@ bool WasmInterpreterObject::RunInterpreter(
+   // Assume an instance can run in only one thread.
+   DirectHandle<TrustedManaged<wasm::InterpreterHandle>> handle =
+       wasm::GetInterpreterHandle(isolate, trusted_data);
++  auto interpreter_handle = handle->get();
+ 
+   wasm::WasmInterpreterRuntime::InstanceScope instance_scope(
+-      handle->raw()->interpreter()->GetWasmRuntime(), trusted_data);
++      interpreter_handle->interpreter()->GetWasmRuntime(), trusted_data);
+ 
+-  return handle->raw()->Execute(
++  return interpreter_handle->Execute(
+       thread, frame_pointer, static_cast<uint32_t>(func_index), interpreter_sp);
+ }
+ 
+@@ -66,7 +68,7 @@ std::vector<WasmInterpreterStackEntry>
+ WasmInterpreterObject::GetInterpretedStack(
+     Tagged<WasmTrustedInstanceData> trusted_data, Address frame_pointer) {
+   CHECK(trusted_data->has_interpreter_handle());
+-  return trusted_data->interpreter_handle()->raw()->GetInterpretedStack(
++  return trusted_data->interpreter_handle()->get()->GetInterpretedStack(
+       frame_pointer);
+ }
+ 
+@@ -75,7 +77,7 @@ int WasmInterpreterObject::GetFunctionIndex(
+     Tagged<WasmTrustedInstanceData> trusted_data, Address frame_pointer,
+     int index) {
+   CHECK(trusted_data->has_interpreter_handle());
+-  return trusted_data->interpreter_handle()->raw()->GetFunctionIndex(
++  return trusted_data->interpreter_handle()->get()->GetFunctionIndex(
+       frame_pointer, index);
+ }
+ 
+diff --git a/src/wasm/interpreter/wasm-interpreter-runtime.cc b/src/wasm/interpreter/wasm-interpreter-runtime.cc
+index b0a7d762b0dc585686e0e19b102ec01efec71c0a..9c5d0ef3b64370b083afe2e3659611901dd523f8 100644
+--- a/src/wasm/interpreter/wasm-interpreter-runtime.cc
++++ b/src/wasm/interpreter/wasm-interpreter-runtime.cc
+@@ -130,7 +130,7 @@ RUNTIME_FUNCTION(Runtime_WasmRunInterpreter) {
+       wasm::GetOrCreateInterpreterHandle(isolate, trusted_data);
+ 
+   if (wasm::WasmBytecode::ContainsSimd(sig)) {
+-    interpreter_handle->raw()->SetTrapFunctionIndex(func_index);
++    interpreter_handle->get()->SetTrapFunctionIndex(func_index);
+     isolate->Throw(*isolate->factory()->NewTypeError(
+         MessageTemplate::kWasmTrapJSTypeError));
+     return ReadOnlyRoots(isolate).exception();
+@@ -183,7 +183,7 @@ RUNTIME_FUNCTION(Runtime_WasmRunInterpreter) {
+     }
+ 
+       if (isolate->has_exception()) {
+-        interpreter_handle->raw()->SetTrapFunctionIndex(func_index);
++        interpreter_handle->get()->SetTrapFunctionIndex(func_index);
+         return ReadOnlyRoots(isolate).exception();
+       }
+ 
+@@ -425,8 +425,9 @@ void WasmInterpreterRuntime::UpdateMemoryAddress(
+     uint32_t memory_index) {
+   DirectHandle<TrustedManaged<InterpreterHandle>> handle =
+       GetOrCreateInterpreterHandle(isolate, trusted_data);
++  auto interpreter_handle = handle->get();
+   WasmInterpreterRuntime* wasm_runtime =
+-      handle->raw()->interpreter()->GetWasmRuntime();
++      interpreter_handle->interpreter()->GetWasmRuntime();
+   DCHECK_LT(memory_index, wasm_runtime->module_->memories.size());
+ 
+   // Publish the trusted data for the duration of this call.
+@@ -459,7 +460,7 @@ bool WasmInterpreterRuntime::TableGet(const uint8_t*& current_code,
+   // This function assumes that it is executed in a HandleScope.
+ 
+   auto table = direct_handle(
+-      TrustedCast<WasmTableObject>(
++      Cast<WasmTableObject>(
+           wasm_trusted_instance_data()->tables()->get(table_index)),
+       isolate_);
+   uint32_t table_size = table->current_length();
+@@ -479,7 +480,7 @@ void WasmInterpreterRuntime::TableSet(const uint8_t*& current_code,
+   // This function assumes that it is executed in a HandleScope.
+ 
+   auto table = direct_handle(
+-      TrustedCast<WasmTableObject>(
++      Cast<WasmTableObject>(
+           wasm_trusted_instance_data()->tables()->get(table_index)),
+       isolate_);
+   uint32_t table_size = table->current_length();
+@@ -502,7 +503,7 @@ void WasmInterpreterRuntime::TableInit(const uint8_t*& current_code,
+   DirectHandle<WasmTrustedInstanceData> trusted_data =
+       wasm_trusted_instance_data();
+   auto table = direct_handle(
+-      TrustedCast<WasmTableObject>(trusted_data->tables()->get(table_index)),
++      Cast<WasmTableObject>(trusted_data->tables()->get(table_index)),
+       isolate_);
+   if (IsSubtypeOf(table->type(module_), kWasmFuncRef, module_)) {
+     PurgeIndirectCallCache(table_index);
+@@ -530,7 +531,7 @@ void WasmInterpreterRuntime::TableCopy(const uint8_t*& current_code,
+   DirectHandle<WasmTrustedInstanceData> trusted_data =
+       wasm_trusted_instance_data();
+   auto table_dst =
+-      direct_handle(TrustedCast<WasmTableObject>(
++      direct_handle(Cast<WasmTableObject>(
+                         trusted_data->tables()->get(dst_table_index)),
+                     isolate_);
+   if (IsSubtypeOf(table_dst->type(module_), kWasmFuncRef, module_)) {
+@@ -549,7 +550,7 @@ uint32_t WasmInterpreterRuntime::TableGrow(uint32_t table_index, uint32_t delta,
+   // This function assumes that it is executed in a HandleScope.
+ 
+   auto table = direct_handle(
+-      TrustedCast<WasmTableObject>(
++      Cast<WasmTableObject>(
+           wasm_trusted_instance_data()->tables()->get(table_index)),
+       isolate_);
+   DirectHandle<WasmDispatchTable> dispatch_table(
+@@ -560,7 +561,7 @@ uint32_t WasmInterpreterRuntime::TableGrow(uint32_t table_index, uint32_t delta,
+ uint32_t WasmInterpreterRuntime::TableSize(uint32_t table_index) {
+   HandleScope handle_scope(isolate_);  // Avoid leaking handles.
+   auto table = direct_handle(
+-      TrustedCast<WasmTableObject>(
++      Cast<WasmTableObject>(
+           wasm_trusted_instance_data()->tables()->get(table_index)),
+       isolate_);
+   return table->current_length();
+@@ -573,7 +574,7 @@ void WasmInterpreterRuntime::TableFill(const uint8_t*& current_code,
+   // This function assumes that it is executed in a HandleScope.
+ 
+   auto table = direct_handle(
+-      TrustedCast<WasmTableObject>(
++      Cast<WasmTableObject>(
+           wasm_trusted_instance_data()->tables()->get(table_index)),
+       isolate_);
+   uint32_t table_size = table->current_length();
+@@ -651,7 +652,7 @@ void WasmInterpreterRuntime::UnpackException(
+     uint32_t* sp, const WasmTag& tag, DirectHandle<Object> exception_object,
+     uint32_t first_param_slot_index, uint32_t first_param_ref_stack_index) {
+   DirectHandle<FixedArray> encoded_values = GetExceptionValuesField(
+-      isolate_, TrustedCast<WasmExceptionPackage>(exception_object));
++      isolate_, Cast<WasmExceptionPackage>(exception_object));
+   SBXCHECK_LE(WasmExceptionPackage::GetEncodedSize(module_, &tag),
+               static_cast<uint32_t>(encoded_values->length()));
+   // Decode the exception values from the given exception package and push
+@@ -759,7 +760,7 @@ WasmInterpreterRuntime::CreateWasmExceptionPackage(uint32_t tag_index) const {
+   DirectHandle<WasmTrustedInstanceData> trusted_data =
+       wasm_trusted_instance_data();
+   DirectHandle<WasmExceptionTag> exception_tag(
+-      TrustedCast<WasmExceptionTag>(trusted_data->tags_table()->get(tag_index)),
++      Cast<WasmExceptionTag>(trusted_data->tags_table()->get(tag_index)),
+       isolate_);
+   const WasmTag& tag = GetWasmTag(tag_index);
+   uint32_t encoded_size = WasmExceptionPackage::GetEncodedSize(module_, &tag);
+@@ -861,7 +862,7 @@ WasmInterpreterRuntime::HandleException(uint32_t* sp,
+           // The exception was thrown by Wasm code and it's wrapped in a
+           // WasmExceptionPackage.
+           DirectHandle<Object> caught_tag = GetExceptionTagField(
+-              isolate_, TrustedCast<WasmExceptionPackage>(exception));
++              isolate_, Cast<WasmExceptionPackage>(exception));
+           DirectHandle<Object> expected_tag(
+               trusted_data->tags_table()->get(catch_handler.tag_index),
+               isolate_);
+@@ -905,7 +906,7 @@ WasmInterpreterRuntime::HandleException(uint32_t* sp,
+           DirectHandle<JSObject> js_tag_object(
+               isolate_->native_context()->wasm_js_tag(), isolate_);
+           DirectHandle<WasmTagObject> wasm_tag_object(
+-              TrustedCast<WasmTagObject>(*js_tag_object), isolate_);
++              Cast<WasmTagObject>(*js_tag_object), isolate_);
+           DirectHandle<Object> caught_tag(wasm_tag_object->tag(), isolate_);
+           DirectHandle<Object> expected_tag(
+               trusted_data->tags_table()->get(catch_handler.tag_index),
+@@ -1954,8 +1955,9 @@ void WasmInterpreterRuntime::ClearIndirectCallCacheEntry(
+     uint32_t table_index, uint32_t entry_index) {
+   DirectHandle<TrustedManaged<InterpreterHandle>> handle =
+       GetOrCreateInterpreterHandle(isolate, trusted_data);
++  auto interpreter_handle = handle->get();
+   WasmInterpreterRuntime* wasm_runtime =
+-      handle->raw()->interpreter()->GetWasmRuntime();
++      interpreter_handle->interpreter()->GetWasmRuntime();
+   // SANDBOX SAFETY: `indirect_call_tables_` is an out-of-cage std::vector.
+   // Bounds-check unconditionally (see PurgeIndirectCallCache) so a mismatched
+   // {table_index}/{entry_index} can never drive an out-of-cage OOB write.
+@@ -1971,8 +1973,9 @@ void WasmInterpreterRuntime::UpdateIndirectCallTable(
+     uint32_t table_index) {
+   DirectHandle<TrustedManaged<InterpreterHandle>> handle =
+       GetOrCreateInterpreterHandle(isolate, trusted_data);
++  auto interpreter_handle = handle->get();
+   WasmInterpreterRuntime* wasm_runtime =
+-      handle->raw()->interpreter()->GetWasmRuntime();
++      interpreter_handle->interpreter()->GetWasmRuntime();
+ 
+   // Publish the trusted data for the duration of this call.
+   InstanceScope instance_scope(wasm_runtime, trusted_data);
+@@ -2875,7 +2878,7 @@ DirectHandle<Map> WasmInterpreterRuntime::RttCanon(uint32_t type_index) const {
+   // {managed_object_maps} holds the canonical RTTs for all (shared and
+   // non-shared) types on the single trusted instance data.
+   DirectHandle<Map> rtt{
+-      TrustedCast<Map>(
++      Cast<Map>(
+           wasm_trusted_instance_data()->managed_object_maps()->get(type_index)),
+       isolate_};
+   return rtt;
+@@ -3490,7 +3493,7 @@ DirectHandle<WasmInstanceObject> InterpreterHandle::GetInstanceObject() {
+   // Check that this is indeed the instance which is connected to this
+   // interpreter.
+   DCHECK_EQ(this,
+-            instance_obj->trusted_data(isolate_)->interpreter_handle()->raw());
++            instance_obj->trusted_data(isolate_)->interpreter_handle()->get().get());
+   return instance_obj;
+ }
+ 
+diff --git a/src/wasm/interpreter/wasm-interpreter.cc b/src/wasm/interpreter/wasm-interpreter.cc
+index 616e51f1ea1b16adeebd2ef86ec1ba4b4fb6326c..34a1cb50e1279e490360a47d0422516ecbd6dd8b 100644
+--- a/src/wasm/interpreter/wasm-interpreter.cc
++++ b/src/wasm/interpreter/wasm-interpreter.cc
+@@ -6249,7 +6249,7 @@ class Handlers : public HandlersBase {
+     DCHECK(IsWasmStruct(*struct_obj));
+     Address field_addr = (*struct_obj).ptr() + field_offset;
+     StoreRefIntoMemory(
+-        TrustedCast<HeapObject>(*struct_obj), field_addr,
++        Cast<HeapObject>(*struct_obj), field_addr,
+         field_offset +
+             kHeapObjectTag,  // field_offset is offset into tagged object.
+         *ref, UPDATE_WRITE_BARRIER);
+@@ -6333,7 +6333,7 @@ class Handlers : public HandlersBase {
+       Address element_addr = array->ElementAddress(0);
+       uint32_t element_offset = array->element_offset(0);
+       for (uint32_t i = 0; i < elem_count; i++) {
+-        StoreRefIntoMemory(TrustedCast<HeapObject>(*array), element_addr,
++        StoreRefIntoMemory(Cast<HeapObject>(*array), element_addr,
+                            element_offset, *value, mode);
+         element_addr += sizeof(Tagged_t);
+         element_offset += sizeof(Tagged_t);
+@@ -6406,7 +6406,7 @@ class Handlers : public HandlersBase {
+                                           ? UPDATE_WRITE_BARRIER
+                                           : SKIP_WRITE_BARRIER;
+               WasmRef ref = pop<WasmRef>(sp, code, wasm_runtime);
+-              StoreRefIntoMemory(TrustedCast<HeapObject>(*array), element_addr,
++              StoreRefIntoMemory(Cast<HeapObject>(*array), element_addr,
+                                  element_offset, *ref, mode);
+               break;
+             }
+@@ -6478,7 +6478,7 @@ class Handlers : public HandlersBase {
+             WriteBarrierMode mode = array_new_result.needs_write_barrier
+                                         ? UPDATE_WRITE_BARRIER
+                                         : SKIP_WRITE_BARRIER;
+-            StoreRefIntoMemory(TrustedCast<HeapObject>(*array), element_addr,
++            StoreRefIntoMemory(Cast<HeapObject>(*array), element_addr,
+                                element_offset,
+                                wasm_runtime->GetNullValue(element_type), mode);
+             break;
+@@ -6609,7 +6609,7 @@ class Handlers : public HandlersBase {
+     }
+     DCHECK(IsWasmArray(*array_obj));
+ 
+-    Tagged<WasmArray> array = TrustedCast<WasmArray>(*array_obj);
++    Tagged<WasmArray> array = Cast<WasmArray>(*array_obj);
+     push<int32_t>(sp, code, wasm_runtime, array->length());
+ 
+     NextOp();
+@@ -6638,12 +6638,12 @@ class Handlers : public HandlersBase {
+     } else if (V8_UNLIKELY(wasm_runtime->IsRefNull(dest_array))) {
+       TRAP(MessageTemplate::kWasmTrapNullDereference)
+     } else if (V8_UNLIKELY(dest_offset + size >
+-                           TrustedCast<WasmArray>(*dest_array)->length())) {
++                           Cast<WasmArray>(*dest_array)->length())) {
+       TRAP(MessageTemplate::kWasmTrapArrayOutOfBounds)
+     } else if (V8_UNLIKELY(wasm_runtime->IsRefNull(src_array))) {
+       TRAP(MessageTemplate::kWasmTrapNullDereference)
+     } else if (V8_UNLIKELY(src_offset + size >
+-                           TrustedCast<WasmArray>(*src_array)->length())) {
++                           Cast<WasmArray>(*src_array)->length())) {
+       TRAP(MessageTemplate::kWasmTrapArrayOutOfBounds)
+     }
+ 
+@@ -6673,7 +6673,7 @@ class Handlers : public HandlersBase {
+     }
+     DCHECK(IsWasmArray(*array_obj));
+ 
+-    Tagged<WasmArray> array = TrustedCast<WasmArray>(*array_obj);
++    Tagged<WasmArray> array = Cast<WasmArray>(*array_obj);
+     if (V8_UNLIKELY(index >= array->length())) {
+       TRAP(MessageTemplate::kWasmTrapArrayOutOfBounds)
+     }
+@@ -6703,7 +6703,7 @@ class Handlers : public HandlersBase {
+     }
+     DCHECK(IsWasmArray(*array_obj));
+ 
+-    Tagged<WasmArray> array = TrustedCast<WasmArray>(*array_obj);
++    Tagged<WasmArray> array = Cast<WasmArray>(*array_obj);
+     if (V8_UNLIKELY(index >= array->length())) {
+       TRAP(MessageTemplate::kWasmTrapArrayOutOfBounds)
+     }
+@@ -6728,7 +6728,7 @@ class Handlers : public HandlersBase {
+     }
+     DCHECK(IsWasmArray(*array_obj));
+ 
+-    Tagged<WasmArray> array = TrustedCast<WasmArray>(*array_obj);
++    Tagged<WasmArray> array = Cast<WasmArray>(*array_obj);
+     if (V8_UNLIKELY(index >= array->length())) {
+       TRAP(MessageTemplate::kWasmTrapArrayOutOfBounds)
+     }
+@@ -6757,7 +6757,7 @@ class Handlers : public HandlersBase {
+     }
+     DCHECK(IsWasmArray(*array_obj));
+ 
+-    Tagged<WasmArray> array = TrustedCast<WasmArray>(*array_obj);
++    Tagged<WasmArray> array = Cast<WasmArray>(*array_obj);
+     if (V8_UNLIKELY(index >= array->length())) {
+       TRAP(MessageTemplate::kWasmTrapArrayOutOfBounds)
+     }
+@@ -6784,7 +6784,7 @@ class Handlers : public HandlersBase {
+     }
+     DCHECK(IsWasmArray(*array_obj));
+ 
+-    Tagged<WasmArray> array = TrustedCast<WasmArray>(*array_obj);
++    Tagged<WasmArray> array = Cast<WasmArray>(*array_obj);
+     if (V8_UNLIKELY(static_cast<uint64_t>(offset) + size > array->length())) {
+       TRAP(MessageTemplate::kWasmTrapArrayOutOfBounds)
+     }
+@@ -6822,7 +6822,7 @@ class Handlers : public HandlersBase {
+     }
+     DCHECK(IsWasmArray(*array_obj));
+ 
+-    Tagged<WasmArray> array = TrustedCast<WasmArray>(*array_obj);
++    Tagged<WasmArray> array = Cast<WasmArray>(*array_obj);
+     if (V8_UNLIKELY(static_cast<uint64_t>(offset) + size > array->length())) {
+       TRAP(MessageTemplate::kWasmTrapArrayOutOfBounds)
+     }
+diff --git a/src/wasm/interpreter/x64/interpreter-builtins-x64.cc b/src/wasm/interpreter/x64/interpreter-builtins-x64.cc
+index 8c0e6be57f1ad111aabaecdec84e5ca09f6b7877..3f5500c4954a51df36e22a55718ae29f86f58fb2 100644
+--- a/src/wasm/interpreter/x64/interpreter-builtins-x64.cc
++++ b/src/wasm/interpreter/x64/interpreter-builtins-x64.cc
+@@ -498,8 +498,8 @@ void Builtins::Generate_GenericWasmToJSInterpreterWrapper(
+   Register flags = rbx;
+   __ movl(flags, FieldOperand(shared_function_info,
+                               offsetof(SharedFunctionInfo, flags_)));
+-  __ testq(flags, Immediate(SharedFunctionInfo::IsNativeBit::kMask |
+-                            SharedFunctionInfo::IsStrictBit::kMask));
++  __ testq(flags, Immediate(SharedFunctionInfo::Flags::IsNativeBit::kMask |
++                            SharedFunctionInfo::Flags::IsStrictBit::kMask));
+   flags = no_reg;
+   __ j(not_equal, &receiver_undefined);
+   __ LoadGlobalProxy(receiver);
+diff --git a/test/unittests/base/virtual-address-space-unittest.cc b/test/unittests/base/virtual-address-space-unittest.cc
+index 3ac6b7c421d39ca4901a5c83eb2fe68b89d7a285..3b63d6166363a1be4f4cf8843b8ab03f2184734b 100644
+--- a/test/unittests/base/virtual-address-space-unittest.cc
++++ b/test/unittests/base/virtual-address-space-unittest.cc
+@@ -218,6 +218,55 @@ TEST(VirtualAddressSpaceTest, TestSubspace) {
+   TestSharedPageAllocation(subsubspace.get());
+ }
+ 
++#if defined(__OHOS__)
++TEST(VirtualAddressSpaceTest, EmulatedSharedPagesWithUnavailableUnmappedRegion) {
++  VirtualAddressSpace rootspace;
++  constexpr size_t kMappedSize = 4 * MB;
++  constexpr size_t kLogicalSize = 2 * kMappedSize;
++  const size_t page_size = rootspace.allocation_granularity();
++  // Keep the logical-but-unreserved half occupied too: the old random-hint
++  // implementation cannot place a shared mapping there. No enormous actual
++  // address-space reservation is needed to reproduce the phone's failure.
++  Address reservation = rootspace.AllocatePages(
++      VirtualAddressSpace::kNoHint, kLogicalSize, page_size,
++      PagePermissions::kNoAccess);
++  ASSERT_NE(kNullAddress, reservation);
++  {
++    EmulatedVirtualAddressSubspace subspace(&rootspace, reservation, kMappedSize,
++                                           kLogicalSize);
++    TestSharedPageAllocation(&subspace);
++    auto handle = OS::CreateSharedMemoryHandleForTesting(2 * page_size);
++    ASSERT_TRUE(handle.has_value());
++    for (int i = 0; i < 32; ++i) {
++      Address shared = subspace.AllocateSharedPages(
++          VirtualAddressSpace::kNoHint, page_size, PagePermissions::kReadWrite,
++          *handle, page_size);
++      ASSERT_GE(shared, reservation);
++      ASSERT_LE(shared + page_size, reservation + kMappedSize);
++      *reinterpret_cast<int*>(shared) = 42;
++      Address alias = subspace.AllocateSharedPages(
++          VirtualAddressSpace::kNoHint, page_size, PagePermissions::kRead,
++          *handle, page_size);
++      ASSERT_NE(kNullAddress, alias);
++      ASSERT_NE(alias, shared);
++      EXPECT_EQ(42, *reinterpret_cast<int*>(alias));
++      subspace.FreeSharedPages(alias, page_size);
++      subspace.FreeSharedPages(shared, page_size);
++      // Freeing a shared mapping must preserve its reservation and allow the
++      // same address to be reused as zero-initialized private memory.
++      Address private_page = subspace.AllocatePages(
++          shared, page_size, page_size, PagePermissions::kReadWrite);
++      ASSERT_EQ(shared, private_page);
++      EXPECT_EQ(0, *reinterpret_cast<int*>(private_page));
++      subspace.FreePages(private_page, page_size);
++    }
++    OS::DestroySharedMemoryHandle(*handle);
++    TestParentSpaceCannotAllocateInChildSpace(&rootspace, &subspace);
++  }
++  rootspace.FreePages(reservation + kMappedSize, kMappedSize);
++}
++#endif
++
+ TEST(VirtualAddressSpaceTest, TestEmulatedSubspace) {
+   constexpr size_t kSubspaceSize = 32 * MB;
+   // Size chosen so page allocation tests will obtain pages in both the mapped

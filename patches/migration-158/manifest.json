@@ -1,0 +1,78 @@
+{
+  "source_adapter": "46d739b1d75d9865336e5ff42ac0be6157da3921",
+  "source_chromium": "157.0.8103.77",
+  "target_chromium": "158.0.8127.107",
+  "target_revision": "03768130ff041b65ae5b9ec12e4f1902756ffb44",
+  "repositories": [
+    {
+      "path": ".",
+      "patch": "chromium.patch",
+      "source_base": "03768130ff041b65ae5b9ec12e4f1902756ffb44",
+      "sha256": "9b2e43dc207b38efa9aa0c9f275c4d4d911166f4bebf5d8a58ad4b9df7fb2418",
+      "bytes": 1729231
+    },
+    {
+      "path": "v8",
+      "patch": "v8.patch",
+      "source_base": "87d7094b57ea42ac78cc43b88db46808eca9829f",
+      "sha256": "5aa047450abfee9b9bf82b5b347e6be47bc3a8fe4d9d63eee6ba901f8ccf5079",
+      "bytes": 34998
+    },
+    {
+      "path": "third_party/angle",
+      "patch": "third_party_angle.patch",
+      "source_base": "5325970247c108762b103c803fda46d81ce23c67",
+      "sha256": "f666ec49a0411275b63b1a0c8d0f13e1e2e02e9510fcfcb7d24e490701bd467c",
+      "bytes": 41180
+    },
+    {
+      "path": "third_party/dawn",
+      "patch": "third_party_dawn.patch",
+      "source_base": "e522a029d42b98403ca6d1979e8c6607ed61b12a",
+      "sha256": "2d8b1f796089534ba6754c1cc02306c9725374de6c16da699bf307ed00cde065",
+      "bytes": 127431
+    },
+    {
+      "path": "third_party/ffmpeg",
+      "patch": "third_party_ffmpeg.patch",
+      "source_base": "42a2a7a2b2ceb0b1554af1e99a8cdaae189404bb",
+      "sha256": "be3640718f4e11e4ccf389f595ce4919891cd76cdbbcb71653b07277255f0475",
+      "bytes": 1002
+    },
+    {
+      "path": "third_party/pdfium",
+      "patch": "third_party_pdfium.patch",
+      "source_base": "65a1784fbce7c80d4e3e226f69d56e28de06425b",
+      "sha256": "a4f8916ea137a450167b3d6a900a40eab7794b282158ae4ad583f771ef680813",
+      "bytes": 2575
+    },
+    {
+      "path": "third_party/perfetto",
+      "patch": "third_party_perfetto.patch",
+      "source_base": "214c983f4c72c442d71415d9c81a7e1ed11566a7",
+      "sha256": "a8c117a9a635b0d381cf47f006c4a9d7518443eaeec4e1fd856a928756ab15dd",
+      "bytes": 811
+    },
+    {
+      "path": "third_party/skia",
+      "patch": "third_party_skia.patch",
+      "source_base": "398bc27b7debbe2a494698fd090be72a86f4eaa2",
+      "sha256": "01814b055790fb28784edba37f4a86c8e8de92c6b4fa14ce6d56a16973b03250",
+      "bytes": 11271
+    },
+    {
+      "path": "third_party/vulkan-loader/src",
+      "patch": "third_party_vulkan-loader_src.patch",
+      "source_base": "3172c4859f613576c1811b9e7a25d61230ecaeaa",
+      "sha256": "ab72264eb5fd0da27ef26940c65cf9143bf4e7b7c3caae701acbe82db3b5f1ab",
+      "bytes": 455
+    },
+    {
+      "path": "third_party/webrtc",
+      "patch": "third_party_webrtc.patch",
+      "source_base": "fb1c41a93d92d4188f068f437d80ef2c4b50c3a9",
+      "sha256": "c9ee4e22a26aba48fbd1367edb3845900309595f361b25cba10bbec2508dc885",
+      "bytes": 3648
+    }
+  ]
+}
