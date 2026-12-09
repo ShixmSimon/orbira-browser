@@ -3516,8 +3516,7 @@ std::string BuildBrowserStateJson(std::string_view ui_family,
   state.Set("canGoBack", false);
   // True when back should close this tab instead of navigating to NTP: the tab
   // was opened by another page, has no history of its own, and is not the last
-  // tab. Mirrors Android's shouldCloseTabOnBackPress so a window.open detail
-  // tab returns to its parent the way every other browser does.
+  // tab.
   state.Set("canCloseOnBack", false);
   state.Set("canGoForward", false);
   state.Set("isPwaWindow", false);
@@ -3704,7 +3703,7 @@ std::string BuildBrowserStateJson(std::string_view ui_family,
     // back to should be closed on back, returning to the opener. The opener is
     // a WeakPtr that stays alive for the tab's lifetime and only clears when
     // the opener tab itself closes; require more than one tab so the app never
-    // ends up with zero tabs. The shell decides launch-type semantics elsewhere.
+    // ends up with zero tabs.
     state.Set("canCloseOnBack", !active->GetController().CanGoBack() &&
                                      chrome::ohos::PageOpenerOf(active) &&
                                      tabs->count() > 1);

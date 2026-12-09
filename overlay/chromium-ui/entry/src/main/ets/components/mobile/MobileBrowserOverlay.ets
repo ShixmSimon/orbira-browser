@@ -590,9 +590,9 @@ export struct MobileBrowserOverlay {
       return true;
     }
     // 页面开出的子标签（window.open / target=_blank）没有自己的历史，返回
-    // 应当关掉它回到父页面，和主流浏览器一致，而不是把它导航成 NTP。判据由
-    // 引擎依据 opener + 无历史 + 多于一个标签给出；closeTab 本身也守着最后
-    // 一个标签的底线，不会把应用关到零标签。
+    // 应当关掉它回到父页面，而不是把它导航成 NTP。判据由引擎依据 opener +
+    // 无历史 + 多于一个标签给出；closeTab 本身也守着最后一个标签的底线，
+    // 不会把应用关到零标签。
     if (this.browserState.canCloseOnBack) {
       this.hideLoadBarNow();
       this.issueCommand({ command: 'back', backFallback: 'closeTab' });
