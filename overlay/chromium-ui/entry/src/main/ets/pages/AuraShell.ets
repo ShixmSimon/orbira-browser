@@ -139,6 +139,7 @@ const EMPTY_BROWSER_STATE: BrowserStateSnapshot = {
   title: 'Orbira',
   loading: false,
   canGoBack: false,
+  canCloseOnBack: false,
   canGoForward: false,
   isPwaWindow: false,
   pwaAppId: '',

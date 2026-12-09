@@ -161,6 +161,9 @@ export interface BrowserStateSnapshot {
   title: string;
   loading: boolean;
   canGoBack: boolean;
+  // Back should close this tab (opened by a page, no history, not the last tab)
+  // instead of navigating it to NTP.
+  canCloseOnBack?: boolean;
   canGoForward: boolean;
   // 相邻历史条目的 URL（后退/前进的落点）。壳层只在落点是主页时才铺同色遮盖。
   backUrl?: string;

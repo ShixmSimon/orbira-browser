@@ -585,6 +585,15 @@ export struct MobileBrowserOverlay {
       this.issueCommand({ command: 'back' });
       return true;
     }
+    // 页面开出的子标签（window.open / target=_blank）没有自己的历史，返回
+    // 应当关掉它回到父页面，和主流浏览器一致，而不是把它导航成 NTP。判据由
+    // 引擎依据 opener + 无历史 + 多于一个标签给出；closeTab 本身也守着最后
+    // 一个标签的底线，不会把应用关到零标签。
+    if (this.browserState.canCloseOnBack) {
+      this.hideLoadBarNow();
+      this.issueCommand({ command: 'closeTab' });
+      return true;
+    }
     // 再按一次返回 = 回主页，进度条同样立刻收（理由见 pressHome）。
     this.hideLoadBarNow();
     this.issueCommand({ command: 'home' });
