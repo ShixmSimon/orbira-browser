@@ -170,6 +170,10 @@ rsync -a "$seed_src/ohos_sdk/" "$src/ohos_sdk/"
 echo "[3/8] 私有 SDK 链接已恢复"
 
 # 阶段4：应用 158 迁移快照（migration-158 + 13 个 included_incremental_patches）
+# apply-158-snapshot.py 会对每个迁移仓库执行 `git reset --hard HEAD`，这会
+# 抹掉阶段5b 打上的 158 增量补丁。所以先删掉补丁栈的完成标记，强制 5b 重新应用
+# （否则标记还在 → 5b 跳过 → 补丁丢了 → 编译报未声明接口）。
+rm -f "$src/.git/ohos-158-incremental"
 python3 "$repo_root/scripts/apply-158-snapshot.py" "$src"
 echo "[4/8] 158 适配快照已应用"
 
