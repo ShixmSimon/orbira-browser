@@ -33,8 +33,9 @@ out_dir="$SRC/out/plan_kirin_pc"
 mkdir -p "$out_dir"
 [[ -f "$out_dir/args.gn" ]] || cp "$REPO/config/args.plan_kirin_pc.gn" "$out_dir/args.gn"
 python3 - "$out_dir/args.gn" <<'PY'
-from pathlib import Path
 import re
+import sys
+from pathlib import Path
 p = Path(sys.argv[1]); b = p.read_text()
 a = re.sub(r'^\s*enterprise_client_certificates\s*=.*\n', '', b, flags=re.M)
 if a != b: p.write_text(a)

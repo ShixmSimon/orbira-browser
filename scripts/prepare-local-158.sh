@@ -29,6 +29,22 @@ readonly revision="${CHROMIUM_REVISION:-03768130ff041b65ae5b9ec12e4f1902756ffb44
 # 代理：与 155 线完全一致——完全依赖环境里已有的配置（~/.bashrc 由 WorkBuddy 注入的
 #   export http_proxy=http://127.0.0.1:7890 / https_proxy=...），gclient/git/uv/pip 均会读取，
 # 无需脚本任何额外处理。早期版本曾在此写入 uv.toml/pip.conf 反而破坏 uv 解析，故此处不写。
+#
+# 但 `wsl bash prepare-local-158.sh` 是非交互 shell，**不读 ~/.bashrc**，
+# 此时 http_proxy 为空 → git fetch / gclient sync 访问 GitHub 会静默超时。
+# 故在此兜底：仅当变量为空且 7890 端口可达时才注入（不覆盖用户已有设置）。
+if [[ -z "${http_proxy:-}" && -z "${https_proxy:-}" ]]; then
+  if (exec 3<>/dev/tcp/127.0.0.1/7890) 2>/dev/null; then
+    exec 3>&- 2>/dev/null || true
+    export http_proxy=http://127.0.0.1:7890
+    export https_proxy=http://127.0.0.1:7890
+    export no_proxy=localhost,127.0.0.1,::1,mirrored
+    echo "     已自动启用代理 http://127.0.0.1:7890（非交互 shell 不读 ~/.bashrc）"
+  else
+    echo "WARNING: 未继承 http_proxy，且 127.0.0.1:7890 不可达。" >&2
+    echo "         git/gclient 访问 GitHub 可能超时；请先启动 Clash 或手动 export https_proxy。" >&2
+  fi
+fi
 # 仅清理「本脚本旧版本」可能留下的坏 uv.toml（若有），让 uv 回退到环境变量代理。
 if [[ -f "$HOME/.config/uv/uv.toml" ]] && grep -q "由 prepare-local-158.sh 生成" "$HOME/.config/uv/uv.toml" 2>/dev/null; then
   rm -f "$HOME/.config/uv/uv.toml"
@@ -180,8 +196,9 @@ if [[ ! -f "$out_dir/args.gn" ]]; then
 fi
 # 158 已移除该构建参数，清理掉避免 gn 报错
 python3 - "$out_dir/args.gn" <<'PY'
-from pathlib import Path
 import re
+import sys
+from pathlib import Path
 path = Path(sys.argv[1])
 before = path.read_text()
 after = re.sub(r'^\s*enterprise_client_certificates\s*=.*\n', '', before, flags=re.M)

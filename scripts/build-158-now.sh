@@ -7,7 +7,15 @@
 # part of a comment as a command ("command not found" at that line).
 export PATH="${CHROMIUM_158_ROOT:-/home/administrator/chromium-158}/depot_tools:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games"
 export DEPOT_TOOLS_METRICS=0
-cd /home/administrator/chromium-158/src || exit 3
+SRC_ROOT="${CHROMIUM_158_ROOT:-/home/administrator/chromium-158}/src"
+if [[ ! -d "$SRC_ROOT" ]]; then
+  echo "ERROR: 158 source tree not found: $SRC_ROOT" >&2
+  echo "       This is a fresh line: bootstrap it once before building:" >&2
+  echo "         wsl bash /mnt/d/WorkBuddy/鸿蒙Chrome/chromium-hmos-158/scripts/prepare-local-158.sh" >&2
+  echo "       (or double-click the 158 prepare .cmd next to the workspace root)" >&2
+  exit 3
+fi
+cd "$SRC_ROOT" || exit 3
 
 # Fail fast if the WSL tree is not pinned to the 158 revision we reanchored to.
 # A stale 157/foreign tree would otherwise build a wrong-version .so for 25min.
