@@ -12,8 +12,8 @@ LOG=/tmp/refresh-158.log
 exec > >(tee -a "$LOG") 2>&1
 say(){ printf '\n=== %s\n' "$*"; }
 
-say "1) 158 迁移快照（migration-158 + 13 included_incremental_patches，幂等）"
-python3 - "$REPO/scripts/apply-158-snapshot.py" "$SRC" || { echo "迁移快照失败，停在上面"; exit 1; }
+say "1) 158 迁移快照（migration-158，幂等）"
+python3 "$REPO/scripts/apply-158-snapshot.py" "$SRC" || { echo "迁移快照失败，停在上面"; exit 1; }
 
 say "2) overlay + deps_code 重新同步（含我们的 155→158 壳移植）"
 rsync -a --checksum --no-times "$REPO/overlay/" "$SRC/"

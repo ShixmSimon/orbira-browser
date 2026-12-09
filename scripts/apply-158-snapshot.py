@@ -40,7 +40,9 @@ def main():
         raise ValueError('158 migration must modify one of %s (got %s)' % (
             ', '.join(str(a) for a in allowed_src), src))
     manifest = json.loads((ROOT / 'patches/migration-158/manifest.json').read_text())
-    for entry in manifest['included_incremental_patches']:
+    # 158 migration manifest has no included_incremental_patches key (unlike 157);
+    # tolerate its absence so bootstrap does not die with KeyError.
+    for entry in manifest.get('included_incremental_patches', []):
         patch = ROOT / 'patches' / entry['patch']
         if hashlib.sha256(patch.read_bytes()).hexdigest() != entry['sha256']:
             raise ValueError(f'Shared patch changed; port it to the 158 snapshot: {patch.name}')

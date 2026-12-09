@@ -9,6 +9,16 @@ export PATH="${CHROMIUM_158_ROOT:-/home/administrator/chromium-158}/depot_tools:
 export DEPOT_TOOLS_METRICS=0
 cd /home/administrator/chromium-158/src || exit 3
 
+# Fail fast if the WSL tree is not pinned to the 158 revision we reanchored to.
+# A stale 157/foreign tree would otherwise build a wrong-version .so for 25min.
+EXPECTED_REV=03768130ff041b65ae5b9ec12e4f1902756ffb44
+ACTUAL_REV="$(git rev-parse HEAD 2>/dev/null)"
+if [[ "$ACTUAL_REV" != "$EXPECTED_REV" ]]; then
+  echo "ERROR: src HEAD=$ACTUAL_REV, expected $EXPECTED_REV." >&2
+  echo "       Run scripts/prepare-local-158.sh (or refresh-158-tree.sh) first." >&2
+  exit 3
+fi
+
 # overlay/ohos_nweb, ohos_build, ohos_glue are git symlinks (mode 120000),
 # but the repo has core.symlinks=false, so Windows checkout degrades them to
 # plain text files whose content is the link target. rsync into WSL keeps them
