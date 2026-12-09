@@ -21,7 +21,9 @@
 #include "base/command_line.h"
 #include "base/files/file_path.h"
 #include "base/files/file_util.h"
+#include "base/files/scoped_file.h"
 #include "base/functional/bind.h"
+#include "base/functional/callback_helpers.h"
 #include "base/logging.h"
 #include "base/no_destructor.h"
 #include "base/process/fork_server_ohos.h"
@@ -82,6 +84,13 @@ bool SameState(const OhosGpuChildWidgetState& a,
 // --- Browser process. -----------------------------------------------------
 
 struct BrowserSide {
+  // Serializes IPC sends and proxy teardown so ForwardOhosSurfacesToGpuChild
+  // never holds `lock` across blocking Binder calls.
+  base::Lock ipc_lock;
+  std::map<gfx::AcceleratedWidget, OhosGpuChildWidgetState> sent
+      GUARDED_BY(ipc_lock);
+  uint64_t sent_generation GUARDED_BY(ipc_lock) = 0;
+
   base::Lock lock;
   uint64_t output_generation GUARDED_BY(lock) = 0;
   bool output_failed GUARDED_BY(lock) = false;
@@ -89,15 +98,14 @@ struct BrowserSide {
   // The GPU child most recently started. Replaced when the GPU process is
   // restarted; a request to a dead one fails and is ignored.
   OHIPCRemoteProxy* proxy GUARDED_BY(lock) = nullptr;
-  // What the GPU process was last told, per widget, so only changes go out.
-  std::map<gfx::AcceleratedWidget, OhosGpuChildWidgetState> sent
-      GUARDED_BY(lock);
+  uint64_t proxy_generation GUARDED_BY(lock) = 0;
 
   // The start callback has no user data, so the one start in flight lives
   // here. GPU processes are started one at a time.
   base::Lock start_lock;
   base::WaitableEvent started{base::WaitableEvent::ResetPolicy::MANUAL,
                               base::WaitableEvent::InitialState::NOT_SIGNALED};
+  bool awaiting_start GUARDED_BY(start_lock) = false;
   int start_error GUARDED_BY(start_lock) = 0;
   OHIPCRemoteProxy* start_proxy GUARDED_BY(start_lock) = nullptr;
 };
@@ -155,10 +163,22 @@ void DestroyGpuOutputContext(void* context) {
 
 void OnGpuChildStarted(int error, OHIPCRemoteProxy* proxy) {
   BrowserSide& side = Browser();
+  bool orphaned = false;
   {
     base::AutoLock lock(side.start_lock);
-    side.start_error = error;
-    side.start_proxy = proxy;
+    if (!side.awaiting_start) {
+      orphaned = true;
+    } else {
+      side.awaiting_start = false;
+      side.start_error = error;
+      side.start_proxy = proxy;
+    }
+  }
+  if (orphaned) {
+    if (proxy) {
+      OH_IPCRemoteProxy_Destroy(proxy);
+    }
+    return;
   }
   side.started.Signal();
 }
@@ -200,7 +220,7 @@ bool WriteWidgetState(OHIPCParcel* parcel,
               static_cast<OHNativeWindow*>(state.window), parcel) == 0);
 }
 
-void SendWidgetState(OHIPCRemoteProxy* proxy,
+bool SendWidgetState(OHIPCRemoteProxy* proxy,
                      const OhosGpuChildWidgetState& state,
                      bool present,
                      bool window_changed) {
@@ -209,7 +229,7 @@ void SendWidgetState(OHIPCRemoteProxy* proxy,
   if (!data || !reply ||
       !WriteWidgetState(data.get(), state, present, window_changed)) {
     LOG(ERROR) << "OHOS GPU child: could not write widget " << state.widget;
-    return;
+    return false;
   }
   const OH_IPC_MessageOption option = SyncOption();
   const int result = OH_IPCRemoteProxy_SendRequest(
@@ -217,6 +237,64 @@ void SendWidgetState(OHIPCRemoteProxy* proxy,
   if (result != OH_IPC_SUCCESS) {
     LOG(ERROR) << "OHOS GPU child: widget " << state.widget
                << " not delivered, error " << result;
+    return false;
+  }
+  return true;
+}
+
+void ForwardOhosSurfacesLocked(BrowserSide& side)
+    EXCLUSIVE_LOCKS_REQUIRED(side.ipc_lock) {
+  side.ipc_lock.AssertAcquired();
+  OHIPCRemoteProxy* proxy = nullptr;
+  uint64_t generation = 0;
+  {
+    base::AutoLock lock(side.lock);
+    proxy = side.proxy;
+    generation = side.proxy_generation;
+  }
+  if (!proxy) {
+    return;
+  }
+  if (side.sent_generation != generation) {
+    side.sent.clear();
+    side.sent_generation = generation;
+  }
+  const std::vector<OhosGpuChildWidgetState> states =
+      SnapshotOhosSurfacesForGpuChild();
+  base::ScopedClosureRunner release_windows(base::BindOnce(
+      [](std::vector<OhosGpuChildWidgetState> captured) {
+        for (const OhosGpuChildWidgetState& state : captured) {
+          if (state.window) {
+            OH_NativeWindow_NativeObjectUnreference(
+                static_cast<OHNativeWindow*>(state.window));
+          }
+        }
+      },
+      states));
+  std::map<gfx::AcceleratedWidget, OhosGpuChildWidgetState> present_now;
+  for (const OhosGpuChildWidgetState& state : states) {
+    present_now[state.widget] = state;
+    auto sent = side.sent.find(state.widget);
+    const bool is_new = sent == side.sent.end();
+    if (!is_new && SameState(sent->second, state)) {
+      continue;
+    }
+    if (SendWidgetState(proxy, state, /*present=*/true,
+                        is_new || sent->second.window != state.window)) {
+      side.sent[state.widget] = state;
+    }
+  }
+  for (auto it = side.sent.begin(); it != side.sent.end();) {
+    if (present_now.contains(it->first)) {
+      ++it;
+      continue;
+    }
+    if (SendWidgetState(proxy, it->second, /*present=*/false,
+                        /*window_changed=*/false)) {
+      it = side.sent.erase(it);
+    } else {
+      ++it;
+    }
   }
 }
 
@@ -310,29 +388,46 @@ base::ProcessId StartGpuChild(const std::string& encoded_params,
   OHIPCRemoteProxy* proxy = nullptr;
   {
     base::AutoLock start_lock(side.start_lock);
+    if (side.start_proxy) {
+      OH_IPCRemoteProxy_Destroy(side.start_proxy);
+      side.start_proxy = nullptr;
+    }
     side.started.Reset();
+    side.awaiting_start = true;
     side.start_error = 0;
-    side.start_proxy = nullptr;
     const int result =
         OH_Ability_CreateNativeChildProcess(kGpuChildLibrary,
                                             &OnGpuChildStarted);
     if (result != NCP_NO_ERROR) {
+      side.awaiting_start = false;
       LOG(ERROR) << "OHOS GPU child: start refused, error " << result;
       return base::kNullProcessId;
     }
   }
   if (!side.started.TimedWait(kStartTimeout)) {
+    OHIPCRemoteProxy* timed_out_proxy = nullptr;
+    {
+      base::AutoLock start_lock(side.start_lock);
+      side.awaiting_start = false;
+      timed_out_proxy = std::exchange(side.start_proxy, nullptr);
+    }
+    if (timed_out_proxy) {
+      OH_IPCRemoteProxy_Destroy(timed_out_proxy);
+    }
     LOG(ERROR) << "OHOS GPU child: no answer from the system";
     return base::kNullProcessId;
   }
   {
     base::AutoLock start_lock(side.start_lock);
-    if (side.start_error != NCP_NO_ERROR || !side.start_proxy) {
+    proxy = std::exchange(side.start_proxy, nullptr);
+    if (side.start_error != NCP_NO_ERROR || !proxy) {
       LOG(ERROR) << "OHOS GPU child: start failed, error "
                  << side.start_error;
+      if (proxy) {
+        OH_IPCRemoteProxy_Destroy(proxy);
+      }
       return base::kNullProcessId;
     }
-    proxy = side.start_proxy;
   }
 
   // The command line and descriptors the other kind of child receives from
@@ -360,14 +455,57 @@ base::ProcessId StartGpuChild(const std::string& encoded_params,
   const bool wants_vulkan =
       base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
           "use-vulkan") == "native";
+  const bool wants_output_caps =
+      wants_vulkan ||
+      base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
+          "use-angle") == "vulkan";
   written = written &&
-            OH_IPCParcel_WriteInt32(data.get(), wants_vulkan) == OH_IPC_SUCCESS;
-  if (wants_vulkan) {
+            OH_IPCParcel_WriteInt32(data.get(), wants_vulkan) == OH_IPC_SUCCESS &&
+            OH_IPCParcel_WriteInt32(data.get(), wants_output_caps) ==
+                OH_IPC_SUCCESS;
+  if (wants_output_caps) {
     auto* receiver = OutputCapabilityReceiver();
     written = written && receiver &&
               OH_IPCParcel_WriteInt64(data.get(), static_cast<int64_t>(output_generation)) == OH_IPC_SUCCESS &&
               OH_IPCParcel_WriteRemoteStub(data.get(), receiver) == OH_IPC_SUCCESS;
   }
+
+  OHIPCDeathRecipient* recipient = nullptr;
+  if (wants_output_caps) {
+    auto* context = new uint64_t(output_generation);
+    recipient = OH_IPCDeathRecipient_Create(
+        &OnGpuOutputDied, &DestroyGpuOutputContext, context);
+    if (!recipient) {
+      delete context;
+    } else if (OH_IPCRemoteProxy_AddDeathRecipient(proxy, recipient) !=
+               OH_IPC_SUCCESS) {
+      OH_IPCDeathRecipient_Destroy(recipient);
+      recipient = nullptr;
+    }
+  }
+  if (wants_output_caps && !recipient)
+    LOG(ERROR) << "OHOS WSI: no death observer; browser capabilities remain SDR";
+
+  base::AutoLock ipc_lock(side.ipc_lock);
+  OHIPCRemoteProxy* old_proxy = nullptr;
+  OHIPCDeathRecipient* old_recipient = nullptr;
+  {
+    base::AutoLock lock(side.lock);
+    old_proxy = side.proxy;
+    old_recipient = side.death_recipient;
+    side.proxy = proxy;
+    side.death_recipient = recipient;
+    ++side.proxy_generation;
+  }
+  side.sent.clear();
+  if (old_proxy) {
+    if (old_recipient) {
+      OH_IPCRemoteProxy_RemoveDeathRecipient(old_proxy, old_recipient);
+      OH_IPCDeathRecipient_Destroy(old_recipient);
+    }
+    OH_IPCRemoteProxy_Destroy(old_proxy);
+  }
+
   const OH_IPC_MessageOption option = SyncOption();
   int32_t pid = 0;
   if (!written ||
@@ -376,45 +514,27 @@ base::ProcessId StartGpuChild(const std::string& encoded_params,
       OH_IPCParcel_ReadInt32(reply.get(), &pid) != OH_IPC_SUCCESS ||
       pid <= 0) {
     LOG(ERROR) << "OHOS GPU child: bootstrap not delivered";
+    {
+      base::AutoLock lock(side.lock);
+      if (side.proxy == proxy) {
+        side.proxy = nullptr;
+        side.death_recipient = nullptr;
+        ++side.proxy_generation;
+      }
+      if (side.output_generation == output_generation) {
+        ++side.output_generation;
+        side.output_failed = true;
+      }
+    }
+    if (recipient) {
+      OH_IPCRemoteProxy_RemoveDeathRecipient(proxy, recipient);
+      OH_IPCDeathRecipient_Destroy(recipient);
+    }
     OH_IPCRemoteProxy_Destroy(proxy);
     return base::kNullProcessId;
   }
-
-  OHIPCDeathRecipient* recipient = nullptr;
-  if (wants_vulkan) {
-    auto* context = new uint64_t(output_generation);
-    recipient = OH_IPCDeathRecipient_Create(
-        &OnGpuOutputDied, &DestroyGpuOutputContext, context);
-    if (!recipient) {
-      delete context;
-    } else if (OH_IPCRemoteProxy_AddDeathRecipient(proxy, recipient) != OH_IPC_SUCCESS) {
-      OH_IPCDeathRecipient_Destroy(recipient);
-      recipient = nullptr;
-    }
-  }
-  OHIPCRemoteProxy* old_proxy;
-  OHIPCDeathRecipient* old_recipient;
-  {
-    base::AutoLock lock(side.lock);
-    old_proxy = side.proxy;
-    old_recipient = side.death_recipient;
-    side.proxy = proxy;
-    side.death_recipient = recipient;
-    side.sent.clear();
-  }
-  // Recipient operations may invoke callbacks. Never perform them while
-  // holding Browser::lock, which the death callback itself acquires.
-  if (old_proxy) {
-    if (old_recipient) {
-      OH_IPCRemoteProxy_RemoveDeathRecipient(old_proxy, old_recipient);
-      OH_IPCDeathRecipient_Destroy(old_recipient);
-    }
-    OH_IPCRemoteProxy_Destroy(old_proxy);
-  }
-  if (wants_vulkan && !recipient)
-    LOG(ERROR) << "OHOS WSI: no death observer; browser capabilities remain SDR";
   LOG(WARNING) << "OHOS GPU child: started pid=" << pid;
-  ForwardOhosSurfacesToGpuChild();
+  ForwardOhosSurfacesLocked(side);
   return pid;
 }
 
@@ -487,31 +607,40 @@ int HandleBootstrap(const OHIPCParcel* data, OHIPCParcel* reply) {
   const char* params = OH_IPCParcel_ReadString(data);
   int32_t count = 0;
   if (!params || OH_IPCParcel_ReadInt32(data, &count) != OH_IPC_SUCCESS ||
-      count < 0) {
+      count < 0 || count > 16) {
     return kBadRequest;
   }
-  std::vector<std::pair<int, int>> fds;
+  std::vector<std::pair<int, base::ScopedFD>> owned_fds;
+  owned_fds.reserve(count);
   for (int32_t index = 0; index < count; ++index) {
     int32_t destination_fd = -1;
     int32_t fd = -1;
     if (OH_IPCParcel_ReadInt32(data, &destination_fd) != OH_IPC_SUCCESS ||
-        OH_IPCParcel_ReadFileDescriptor(data, &fd) != OH_IPC_SUCCESS) {
+        OH_IPCParcel_ReadFileDescriptor(data, &fd) != OH_IPC_SUCCESS || fd < 0) {
+      if (fd >= 0) {
+        close(fd);
+      }
       return kBadRequest;
     }
-    fds.emplace_back(destination_fd, fd);
+    owned_fds.emplace_back(destination_fd, base::ScopedFD(fd));
   }
   int32_t wants_vulkan = 0;
+  int32_t has_output_receiver = 0;
   int64_t output_generation = 0;
-  if (OH_IPCParcel_ReadInt32(data, &wants_vulkan) != OH_IPC_SUCCESS)
+  if (OH_IPCParcel_ReadInt32(data, &wants_vulkan) != OH_IPC_SUCCESS ||
+      OH_IPCParcel_ReadInt32(data, &has_output_receiver) != OH_IPC_SUCCESS) {
     return kBadRequest;
+  }
   OHIPCRemoteProxy* receiver = nullptr;
-  if (wants_vulkan) {
+  if (has_output_receiver) {
     if (OH_IPCParcel_ReadInt64(data, &output_generation) != OH_IPC_SUCCESS ||
-        output_generation <= 0)
+        output_generation <= 0) {
       return kBadRequest;
+    }
     receiver = OH_IPCParcel_ReadRemoteProxy(data);
-    if (!receiver)
+    if (!receiver) {
       return kBadRequest;
+    }
   }
   ChildSide& side = Child();
   {
@@ -525,7 +654,10 @@ int HandleBootstrap(const OHIPCParcel* data, OHIPCParcel* reply) {
     side.output_generation = static_cast<uint64_t>(output_generation);
     side.wants_vulkan = wants_vulkan != 0;
     side.encoded_params = params;
-    side.fds = std::move(fds);
+    side.fds.reserve(owned_fds.size());
+    for (auto& [destination_fd, scoped_fd] : owned_fds) {
+      side.fds.emplace_back(destination_fd, scoped_fd.release());
+    }
     side.bootstrapped = true;
     side.changed.Broadcast();
   }
@@ -564,30 +696,49 @@ int HandleWidgetState(const OHIPCParcel* data) {
     window = nullptr;
   }
 
-  ChildSide& side = Child();
-  base::AutoLock lock(side.lock);
-  const auto key = static_cast<gfx::AcceleratedWidget>(widget);
-  if (!present) {
-    // A window the GPU code may still hold is not destroyed here: the EGL
-    // surface on it is torn down by its owner, and a window freed under it
-    // is a use-after-free. One per window ever created.
-    side.mirror.erase(key);
-    side.changed.Broadcast();
-    return OH_IPC_SUCCESS;
+  OHNativeWindow* unref_replaced = nullptr;
+  OHNativeWindow* unref_unused = nullptr;
+  {
+    ChildSide& side = Child();
+    base::AutoLock lock(side.lock);
+    const auto key = static_cast<gfx::AcceleratedWidget>(widget);
+    if (!present) {
+      unref_unused = window;
+      auto it = side.mirror.find(key);
+      if (it != side.mirror.end()) {
+        unref_replaced = static_cast<OHNativeWindow*>(it->second.surface.window);
+        side.mirror.erase(it);
+      }
+      side.changed.Broadcast();
+    } else {
+      MirrorRecord& record = side.mirror[key];
+      if (!browser_window) {
+        unref_unused = window;
+        unref_replaced = static_cast<OHNativeWindow*>(record.surface.window);
+        record.surface.window = nullptr;
+      } else if (window) {
+        if (record.surface.window != window) {
+          unref_replaced = static_cast<OHNativeWindow*>(record.surface.window);
+          record.surface.window = window;
+        } else {
+          unref_unused = window;
+        }
+      }
+      record.browser_window = static_cast<uint64_t>(browser_window);
+      record.surface.bounds = gfx::Rect(x, y, width, height);
+      record.surface.density = density;
+      record.anchored = anchored;
+      record.expected = expected;
+      record.application_window_id = application_window_id;
+      side.changed.Broadcast();
+    }
   }
-  MirrorRecord& record = side.mirror[key];
-  if (!browser_window) {
-    record.surface.window = nullptr;
-  } else if (window) {
-    record.surface.window = window;
+  if (unref_unused) {
+    OH_NativeWindow_NativeObjectUnreference(unref_unused);
   }
-  record.browser_window = static_cast<uint64_t>(browser_window);
-  record.surface.bounds = gfx::Rect(x, y, width, height);
-  record.surface.density = density;
-  record.anchored = anchored;
-  record.expected = expected;
-  record.application_window_id = application_window_id;
-  side.changed.Broadcast();
+  if (unref_replaced) {
+    OH_NativeWindow_NativeObjectUnreference(unref_replaced);
+  }
   return OH_IPC_SUCCESS;
 }
 
@@ -647,30 +798,18 @@ void InstallOhosGpuChildLauncher() {
 
 void ForwardOhosSurfacesToGpuChild() {
   BrowserSide& side = Browser();
-  base::AutoLock lock(side.lock);
-  if (!side.proxy) {
+  base::AutoLock ipc_lock(side.ipc_lock);
+  ForwardOhosSurfacesLocked(side);
+}
+
+void NotifyOhosPhoneGpuFirstFramePresented() {
+  const uint64_t generation = History().generation.load();
+  if (generation == 0) {
     return;
   }
-  const std::vector<OhosGpuChildWidgetState> states =
-      SnapshotOhosSurfacesForGpuChild();
-  std::map<gfx::AcceleratedWidget, OhosGpuChildWidgetState> now;
-  for (const OhosGpuChildWidgetState& state : states) {
-    now[state.widget] = state;
-    auto sent = side.sent.find(state.widget);
-    const bool is_new = sent == side.sent.end();
-    if (!is_new && SameState(sent->second, state)) {
-      continue;
-    }
-    SendWidgetState(side.proxy, state, /*present=*/true,
-                    is_new || sent->second.window != state.window);
-  }
-  for (const auto& [widget, state] : side.sent) {
-    if (!now.contains(widget)) {
-      SendWidgetState(side.proxy, state, /*present=*/false,
-                      /*window_changed=*/false);
-    }
-  }
-  side.sent = std::move(now);
+  base::ThreadPool::PostTask(
+      FROM_HERE, {base::MayBlock()},
+      base::BindOnce(&ClearGpuChildDoubtIfSettled, generation));
 }
 
 namespace {
@@ -763,11 +902,34 @@ std::optional<OhosNativeSurface> WaitForOhosGpuChildSurface(
   const base::TimeTicks deadline = base::TimeTicks::Now() + timeout;
   while (true) {
     auto it = side.mirror.find(widget);
-    if (it != side.mirror.end() && it->second.surface.window) {
+    if (it == side.mirror.end() || !it->second.expected) {
+      return std::nullopt;
+    }
+    if (it->second.surface.window) {
       return it->second.surface;
     }
-    if (it != side.mirror.end() && !it->second.expected) {
+    const base::TimeDelta remaining = deadline - base::TimeTicks::Now();
+    if (remaining <= base::TimeDelta()) {
       return std::nullopt;
+    }
+    side.changed.TimedWait(remaining);
+  }
+}
+
+std::optional<OhosNativeSurface> WaitAndAcquireOhosGpuChildSurface(
+    gfx::AcceleratedWidget widget,
+    base::TimeDelta timeout) {
+  ChildSide& side = Child();
+  base::AutoLock lock(side.lock);
+  const base::TimeTicks deadline = base::TimeTicks::Now() + timeout;
+  while (true) {
+    auto it = side.mirror.find(widget);
+    if (it == side.mirror.end() || !it->second.expected) {
+      return std::nullopt;
+    }
+    if (it->second.surface.window) {
+      OH_NativeWindow_NativeObjectReference(it->second.surface.window);
+      return it->second.surface;
     }
     const base::TimeDelta remaining = deadline - base::TimeTicks::Now();
     if (remaining <= base::TimeDelta()) {
@@ -820,6 +982,8 @@ void ProbeOhosGpuChildEgl() {
   using CreatePbuffer = void* (*)(void*, void*, const int*);
   using CreateContext = void* (*)(void*, void*, void*, const int*);
   using MakeCurrent = unsigned (*)(void*, void*, void*, void*);
+  using DestroySurface = unsigned (*)(void*, void*);
+  using DestroyContext = unsigned (*)(void*, void*);
   using GetString = const unsigned char* (*)(unsigned);
   auto get_display = reinterpret_cast<GetDisplay>(dlsym(egl, "eglGetDisplay"));
   auto initialize = reinterpret_cast<Initialize>(dlsym(egl, "eglInitialize"));
@@ -832,6 +996,10 @@ void ProbeOhosGpuChildEgl() {
       reinterpret_cast<CreateContext>(dlsym(egl, "eglCreateContext"));
   auto make_current =
       reinterpret_cast<MakeCurrent>(dlsym(egl, "eglMakeCurrent"));
+  auto destroy_surface =
+      reinterpret_cast<DestroySurface>(dlsym(egl, "eglDestroySurface"));
+  auto destroy_context =
+      reinterpret_cast<DestroyContext>(dlsym(egl, "eglDestroyContext"));
   auto get_string = reinterpret_cast<GetString>(dlsym(gles, "glGetString"));
   if (!get_display || !initialize || !get_error || !choose_config ||
       !create_pbuffer || !create_context || !make_current || !get_string) {
@@ -907,20 +1075,23 @@ void ProbeOhosGpuChildEgl() {
                << " context=" << (context ? "ok" : "none")
                << " current=" << current << " error=0x" << std::hex
                << get_error();
-  if (!current) {
-    return;
+  if (current) {
+    auto text = [&](unsigned name) {
+      const unsigned char* value = get_string(name);
+      return value ? std::string(reinterpret_cast<const char*>(value))
+                   : std::string("(null)");
+    };
+    LOG(WARNING) << "OHOS GPU child probe: vendor=" << text(kVendor)
+                 << " renderer=" << text(kRenderer)
+                 << " version=" << text(kVersion);
+    make_current(display, nullptr, nullptr, nullptr);
   }
-  auto text = [&](unsigned name) {
-    const unsigned char* value = get_string(name);
-    return value ? std::string(reinterpret_cast<const char*>(value))
-                 : std::string("(null)");
-  };
-  LOG(WARNING) << "OHOS GPU child probe: vendor=" << text(kVendor)
-               << " renderer=" << text(kRenderer)
-               << " version=" << text(kVersion);
-  // Released with the process; this ran once, before Chromium, and
-  // Chromium's own context comes next.
-  make_current(display, nullptr, nullptr, nullptr);
+  if (surface && destroy_surface) {
+    destroy_surface(display, surface);
+  }
+  if (context && destroy_context) {
+    destroy_context(display, context);
+  }
 }
 
 bool OhosGpuChildWantsVulkan() {
@@ -1051,7 +1222,8 @@ bool WaitForOhosGpuChildBootstrap(std::string* encoded_params,
     side.changed.TimedWait(remaining);
   }
   *encoded_params = side.encoded_params;
-  *fds = side.fds;
+  *fds = std::move(side.fds);
+  side.fds.clear();
   return true;
 }
 

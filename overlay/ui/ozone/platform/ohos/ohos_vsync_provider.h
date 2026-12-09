@@ -75,6 +75,7 @@ class OhosVSyncProvider final : public gfx::VSyncProvider {
   // NativeVSync callback posts idle work back here, never mutating policy.
   int32_t preferred_frame_rate_ = 120;
   int32_t applied_frame_rate_ = -1;
+  bool legacy_min_frame_rate_ = false;
   bool rate_control_failed_ = false;
   // When a request last failed for a reason other than a rejected range --
   // an IPC that did not get through -- so it is retried, but not every

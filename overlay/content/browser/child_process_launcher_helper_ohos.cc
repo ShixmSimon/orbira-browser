@@ -104,12 +104,15 @@ void ChildProcessLauncherHelper::ApplyProcessPriorityOnLauncherThread(
 
 base::File OpenFileToShare(const base::FilePath& path,
                            base::MemoryMappedFile::Region* region) {
-  base::FilePath executable_directory;
-  const bool found =
-      base::PathService::Get(base::DIR_EXE, &executable_directory);
-  DCHECK(found);
-  base::File file(executable_directory.Append(path),
-                  base::File::FLAG_OPEN | base::File::FLAG_READ);
+  base::FilePath target = path;
+  if (!path.IsAbsolute()) {
+    base::FilePath assets_directory;
+    const bool found =
+        base::PathService::Get(base::DIR_ASSETS, &assets_directory);
+    DCHECK(found);
+    target = assets_directory.Append(path);
+  }
+  base::File file(target, base::File::FLAG_OPEN | base::File::FLAG_READ);
   *region = base::MemoryMappedFile::Region::kWholeFile;
   return file;
 }

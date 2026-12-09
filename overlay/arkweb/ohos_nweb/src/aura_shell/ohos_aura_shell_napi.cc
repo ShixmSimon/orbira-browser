@@ -18,13 +18,16 @@
 #include "base/functional/bind.h"
 #include "base/json/json_reader.h"
 #include "base/json/json_writer.h"
+#include "base/location.h"
 #include "base/no_destructor.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/string_util.h"
+#include "base/task/single_thread_task_runner.h"
 #include "base/values.h"
 #include "chrome/browser/ui/ohos/aura_shell_runtime_bridge.h"
 #include "components/ohos_accessibility/accessibility_provider_ohos.h"
 #include "components/ohos_system_service/system_service_ohos.h"
+#include "content/public/browser/browser_thread.h"
 #include "device/bluetooth/ohos/bluetooth_bridge_ohos.h"
 #include "hilog/log.h"
 #include "ohos_nweb/src/aura_shell/ohos_aura_shell_host.h"
@@ -40,7 +43,12 @@ namespace {
 
 using HostPtr = std::shared_ptr<OhosAuraShellHost>;
 using HostMap = std::map<std::string, HostPtr>;
-using WindowActionFunctionMap = std::map<std::string, napi_threadsafe_function>;
+struct WindowActionEntry {
+  std::mutex mutex;
+  napi_threadsafe_function function = nullptr;
+};
+using WindowActionFunctionMap =
+    std::map<std::string, std::shared_ptr<WindowActionEntry>>;
 using BrowserEventFunctionMap = std::map<std::string, napi_threadsafe_function>;
 using AuxiliaryWindowEventFunctionMap =
     std::map<std::string, napi_threadsafe_function>;
@@ -61,6 +69,11 @@ std::mutex& HostsMutex() {
 HostMap& Hosts() {
   static base::NoDestructor<HostMap> hosts;
   return *hosts;
+}
+
+std::mutex& WindowActionFunctionsMutex() {
+  static base::NoDestructor<std::mutex> mutex;
+  return *mutex;
 }
 
 WindowActionFunctionMap& WindowActionFunctions() {
@@ -199,10 +212,14 @@ void CallJsWindowAction(napi_env env,
   napi_call_function(env, receiver, callback, 1, &argument, nullptr);
 }
 
-void DispatchWindowAction(napi_threadsafe_function function,
+void DispatchWindowAction(std::shared_ptr<WindowActionEntry> entry,
                           ui::OhosWindowAction action) {
+  std::lock_guard<std::mutex> lock(entry->mutex);
+  if (!entry->function) {
+    return;
+  }
   auto action_name = std::make_unique<std::string>(WindowActionName(action));
-  if (napi_call_threadsafe_function(function, action_name.get(),
+  if (napi_call_threadsafe_function(entry->function, action_name.get(),
                                     napi_tsfn_nonblocking) == napi_ok) {
     action_name.release();
   }
@@ -211,8 +228,11 @@ void DispatchWindowAction(napi_threadsafe_function function,
 void RegisterWindowActionFunction(napi_env env,
                                   const std::string& component_id,
                                   napi_value callback) {
-  if (WindowActionFunctions().contains(component_id)) {
-    return;
+  {
+    std::lock_guard<std::mutex> lock(WindowActionFunctionsMutex());
+    if (WindowActionFunctions().contains(component_id)) {
+      return;
+    }
   }
 
   napi_valuetype callback_type = napi_undefined;
@@ -234,20 +254,42 @@ void RegisterWindowActionFunction(napi_env env,
   }
 
   napi_unref_threadsafe_function(env, function);
-  WindowActionFunctions()[component_id] = function;
+  auto entry = std::make_shared<WindowActionEntry>();
+  entry->function = function;
+  {
+    std::lock_guard<std::mutex> lock(WindowActionFunctionsMutex());
+    if (WindowActionFunctions().contains(component_id)) {
+      napi_release_threadsafe_function(function, napi_tsfn_abort);
+      return;
+    }
+    WindowActionFunctions()[component_id] = entry;
+  }
   ui::SetOhosWindowActionCallback(
       component_id,
-      base::BindRepeating(&DispatchWindowAction, base::Unretained(function)));
+      base::BindRepeating(&DispatchWindowAction, std::move(entry)));
 }
 
 void ReleaseWindowActionFunction(const std::string& component_id) {
   ui::SetOhosWindowActionCallback(component_id, {});
-  auto it = WindowActionFunctions().find(component_id);
-  if (it == WindowActionFunctions().end()) {
-    return;
+  std::shared_ptr<WindowActionEntry> entry;
+  {
+    std::lock_guard<std::mutex> lock(WindowActionFunctionsMutex());
+    auto it = WindowActionFunctions().find(component_id);
+    if (it == WindowActionFunctions().end()) {
+      return;
+    }
+    entry = std::move(it->second);
+    WindowActionFunctions().erase(it);
   }
-  napi_release_threadsafe_function(it->second, napi_tsfn_abort);
-  WindowActionFunctions().erase(it);
+  napi_threadsafe_function fn = nullptr;
+  {
+    std::lock_guard<std::mutex> entry_lock(entry->mutex);
+    fn = entry->function;
+    entry->function = nullptr;
+  }
+  if (fn) {
+    napi_release_threadsafe_function(fn, napi_tsfn_abort);
+  }
 }
 
 void CallJsBrowserEvent(napi_env env,
@@ -500,6 +542,22 @@ void ReleaseUsbFunction(const std::string& component_id) {
 }
 
 void DispatchAuxiliaryWindowEvent(const ui::OhosLogicalWindowState& state) {
+  // Registering a listener on the ArkUI thread synchronously enumerates any
+  // open windows. Resolve their Views metadata on Chromium UI. Re-check a
+  // visible auxiliary widget there in case it has since closed or been hosted.
+  if (!content::BrowserThread::CurrentlyOn(content::BrowserThread::UI) &&
+      content::BrowserThread::IsThreadInitialized(content::BrowserThread::UI)) {
+    auto runner = content::GetUIThreadTaskRunner({});
+    if (state.visible && state.auxiliary && !state.destroyed) {
+      runner->PostTask(FROM_HERE,
+                       base::BindOnce(&ui::ReplayOhosAuxiliaryWindowState,
+                                      state.widget));
+    } else {
+      runner->PostTask(FROM_HERE,
+                       base::BindOnce(&DispatchAuxiliaryWindowEvent, state));
+    }
+    return;
+  }
   base::DictValue event;
   event.Set("version", 1);
   event.Set("widget", static_cast<double>(state.widget));
@@ -693,8 +751,13 @@ void NativeSurfaceDestroyed(OH_NativeXComponent* component, void* window) {
   }
   ui::SetOhosVerifiedOverlayOutput(
       ui::GetOhosAcceleratedWidgetForNativeSurface(*component_id), false);
-  if (const auto* api = ui::GetOhosOverlayApi())
-    api->detach(component_id->c_str());
+  if (const auto* api = ui::GetOhosOverlayApi()) {
+    if (IsAuxiliaryComponentId(*component_id)) {
+      api->detach(component_id->c_str());
+    } else {
+      api->disconnect(component_id->c_str());
+    }
+  }
   ohos_accessibility::UnregisterProvider(*component_id, window);
   if (IsAuxiliaryComponentId(*component_id)) {
     ReleaseBrowserEventFunction(*component_id);
@@ -760,7 +823,8 @@ void NativeDispatchTouchEvent(OH_NativeXComponent* component, void* window) {
   if (!host) {
     return;
   }
-  if (touch_event.type == OH_NATIVEXCOMPONENT_DOWN) {
+  if (touch_event.type == OH_NATIVEXCOMPONENT_DOWN &&
+      !IsAuxiliaryComponentId(*component_id)) {
     host->OnFocusChanged(true);
   }
   host->DispatchNativeTouchEvent(
@@ -858,7 +922,7 @@ void NativeDispatchMouseEvent(OH_NativeXComponent* component, void* window) {
   if (!host) {
     return;
   }
-  if (action == 0) {
+  if (action == 0 && !IsAuxiliaryComponentId(*component_id)) {
     host->OnFocusChanged(true);
   }
   host->DispatchPointerEvent(event_json);
@@ -875,8 +939,10 @@ void NativeFocusEvent(OH_NativeXComponent* component, void* window) {
   if (!component_id) {
     return;
   }
-  if (HostPtr host = FindHost(*component_id)) {
-    host->OnFocusChanged(true);
+  if (!IsAuxiliaryComponentId(*component_id)) {
+    if (HostPtr host = FindHost(*component_id)) {
+      host->OnFocusChanged(true);
+    }
   }
 }
 
@@ -886,8 +952,10 @@ void NativeBlurEvent(OH_NativeXComponent* component, void* window) {
   if (!component_id) {
     return;
   }
-  if (HostPtr host = FindHost(*component_id)) {
-    host->OnFocusChanged(false);
+  if (!IsAuxiliaryComponentId(*component_id)) {
+    if (HostPtr host = FindHost(*component_id)) {
+      host->OnFocusChanged(false);
+    }
   }
 }
 

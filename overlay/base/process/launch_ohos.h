@@ -94,6 +94,12 @@ BASE_EXPORT std::optional<int> GetOhosNativeChildExitSignal(
 // pidfd is available; true reports exit without inventing a signal or code.
 BASE_EXPORT std::optional<bool> HasOhosNativeChildExited(ProcessHandle handle);
 
+// Waits for an appspawn-owned child process using its tracked pidfd (or kill(0)
+// fallback when pidfd is unavailable). Returns nullopt if `handle` is not a
+// tracked appspawn native child.
+BASE_EXPORT std::optional<bool> WaitForOhosNativeChildExit(ProcessHandle handle,
+                                                           TimeDelta timeout);
+
 BASE_EXPORT bool DecodeOhosNativeChildParams(std::string_view encoded,
                                              OhosNativeChildParams* params);
 

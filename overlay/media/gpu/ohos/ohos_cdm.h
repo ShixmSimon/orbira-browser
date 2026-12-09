@@ -16,6 +16,7 @@
 #include <string>
 #include <vector>
 
+#include "base/containers/flat_map.h"
 #include "base/functional/callback.h"
 #include "base/memory/raw_ptr_exclusion.h"
 #include "base/memory/scoped_refptr.h"
@@ -134,6 +135,11 @@ class MEDIA_GPU_EXPORT OhosCdm final : public ContentDecryptionModule,
   void OnSessionEvent(DRM_EventType event, std::vector<uint8_t> info);
   void OnKeysChange(CdmKeysInfo keys_info, bool new_keys_available);
   void ReportKeysIfSilent(const std::string& session_id, uint64_t update);
+  // Asks DRM Kit for a license request without sending it yet.
+  bool GenerateKeyRequest(const std::string& session_id,
+                          const std::vector<uint8_t>& init_data,
+                          CdmMessageType* message_type,
+                          std::vector<uint8_t>* message);
   // Asks DRM Kit for a license request and sends it to the page as
   // `session_id`'s message; false if DRM Kit has none.
   bool SendKeyRequest(const std::string& session_id,
@@ -142,6 +148,8 @@ class MEDIA_GPU_EXPORT OhosCdm final : public ContentDecryptionModule,
   // The EME session that DRM Kit's session events and key changes belong
   // to: the one last updated, else the newest.
   std::optional<std::string> CurrentSessionId() const;
+  bool AnyTrackedKeyUsable() const;
+  void EraseSessionKeys(const std::string& session_id);
   void NotifyUsableKey();
   void DestroyDrmObjects();
 
@@ -164,6 +172,9 @@ class MEDIA_GPU_EXPORT OhosCdm final : public ContentDecryptionModule,
   std::map<std::string, uint64_t> session_order_;
   uint64_t next_session_number_ = 1;
   std::optional<std::string> last_updated_session_;
+  base::flat_map<std::vector<uint8_t>, std::string> key_id_to_session_;
+  base::flat_map<std::vector<uint8_t>, CdmKeyInformation::KeyStatus>
+      key_statuses_;
   // Counts UpdateSession() calls; a key change from DRM Kit records the count
   // it followed, so an update that DRM Kit reports no keys for is noticed.
   uint64_t update_count_ = 0;

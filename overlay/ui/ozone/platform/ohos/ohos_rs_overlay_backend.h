@@ -19,5 +19,8 @@ std::unique_ptr<Backend> CreateRsOverlayBackend(uint64_t context_token,
 // Only accepts an ArkUI RenderNode created/owned by this bridge. Returns zero
 // on an unrecognised ABI or if the node is not in the current UI context.
 uint64_t ResolveOwnedRenderNode(uint64_t context_token, void* render_node);
+// Validates video format, color space, and HDR metadata compatibility using the
+// system C++ allocator boundary inside libohos_video_overlay.so.
+bool IsEligibleVideoBuffer(void* native_buffer, uint32_t flags);
 }  // namespace ui::ohos_overlay
 #endif

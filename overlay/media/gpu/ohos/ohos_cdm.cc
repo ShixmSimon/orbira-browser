@@ -262,9 +262,9 @@ void OhosCdm::Initialize(CreatedCB created_cb) {
 
   DRM_CertificateStatus status = CERT_STATUS_UNAVAILABLE;
   result = OH_MediaKeySystem_GetCertificateStatus(system_, &status);
-  LOG(WARNING) << "OHOS CDM: " << cdm_config_.key_system << " certificate "
-               << (result == DRM_ERR_OK ? CertificateStatusName(status)
-                                        : "status unknown");
+  VLOG(1) << "OHOS CDM: " << cdm_config_.key_system << " certificate "
+          << (result == DRM_ERR_OK ? CertificateStatusName(status)
+                                   : "status unknown");
   if (result == DRM_ERR_OK && status != CERT_STATUS_PROVISIONED) {
     Provision(std::move(created_cb));
     return;
@@ -302,8 +302,8 @@ void OhosCdm::Provision(CreatedCB created_cb) {
     return;
   }
   provisioning_ = true;
-  LOG(WARNING) << "OHOS CDM: downloading a device certificate from "
-               << default_url.host();
+  VLOG(1) << "OHOS CDM: downloading a device certificate from "
+          << default_url.host();
   // Hold a reference: until `created_cb` runs, nothing else owns this CDM.
   provision_fetcher_->Retrieve(
       default_url,
@@ -323,9 +323,9 @@ void OhosCdm::OnProvisionResponse(CreatedCB created_cb,
     result = OH_MediaKeySystem_ProcessKeySystemResponse(
         system_, bytes.data(), static_cast<int32_t>(bytes.size()));
   }
-  LOG(WARNING) << "OHOS CDM: device certificate "
-               << (result == DRM_ERR_OK ? "installed" : "download failed")
-               << (success ? "" : " (no response)");
+  VLOG(1) << "OHOS CDM: device certificate "
+          << (result == DRM_ERR_OK ? "installed" : "download failed")
+          << (success ? "" : " (no response)");
   if (!created_cb) {
     return;
   }
@@ -353,8 +353,8 @@ void OhosCdm::CreateDrmSession(CreatedCB created_cb) {
   OH_MediaKeySession_Callback callback = {&OhosCdm::OnSessionEventThunk,
                                           &OhosCdm::OnKeysChangeThunk};
   OH_MediaKeySession_SetCallback(session_, &callback);
-  LOG(WARNING) << "OHOS CDM: " << cdm_config_.key_system
-               << " ready, protection level " << level;
+  VLOG(1) << "OHOS CDM: " << cdm_config_.key_system
+          << " ready, protection level " << level;
   std::move(created_cb).Run(this, std::string());
 }
 
@@ -425,24 +425,45 @@ void OhosCdm::CreateSessionAndGenerateRequest(
   }
 
   const std::string session_id = base::NumberToString(next_session_number_);
-  session_order_[session_id] = next_session_number_++;
-  // The promise resolves before the message is sent, as EME expects.
-  cdm_promise_adapter_.ResolvePromise(promise_id, session_id);
-  if (!SendKeyRequest(session_id, drm_init_data)) {
-    // generateRequest() already resolved; the page sees a session that
-    // never gets a message, so close it.
-    session_order_.erase(session_id);
-    session_closed_cb_.Run(session_id, CdmSessionClosedReason::kInternalError);
+  CdmMessageType message_type = CdmMessageType::LICENSE_REQUEST;
+  std::vector<uint8_t> message;
+  if (!GenerateKeyRequest(session_id, drm_init_data, &message_type, &message)) {
+    cdm_promise_adapter_.RejectPromise(
+        promise_id, CdmPromise::Exception::INVALID_STATE_ERROR, 0,
+        "Could not generate key request");
+    return;
   }
+  session_order_[session_id] = next_session_number_++;
+  // The promise resolves before the message event is dispatched, as EME expects.
+  cdm_promise_adapter_.ResolvePromise(promise_id, session_id);
+  session_message_cb_.Run(session_id, message_type, std::move(message));
 }
 
-bool OhosCdm::SendKeyRequest(const std::string& session_id,
-                             const std::vector<uint8_t>& init_data) {
+bool OhosCdm::GenerateKeyRequest(const std::string& session_id,
+                                 const std::vector<uint8_t>& init_data,
+                                 CdmMessageType* message_type,
+                                 std::vector<uint8_t>* message) {
+  if (!session_) {
+    return false;
+  }
+  std::vector<uint8_t> bounded_init_data;
+  base::span<const uint8_t> effective_init_data = init_data;
+  if (effective_init_data.size() > MAX_INIT_DATA_LEN) {
+    bounded_init_data = InitDataForDrmKit(effective_init_data);
+    if (bounded_init_data.empty() ||
+        bounded_init_data.size() > MAX_INIT_DATA_LEN) {
+      LOG(ERROR) << "OHOS CDM: init data (" << effective_init_data.size()
+                 << " bytes) exceeds MAX_INIT_DATA_LEN for session "
+                 << session_id;
+      return false;
+    }
+    effective_init_data = bounded_init_data;
+  }
   // Both structs hold fixed arrays of several KB; keep them off the stack.
   auto info = std::make_unique<DRM_MediaKeyRequestInfo>();
   info->type = MEDIA_KEY_TYPE_ONLINE;
-  info->initDataLen = static_cast<int32_t>(init_data.size());
-  base::span(info->initData).copy_prefix_from(init_data);
+  info->initDataLen = static_cast<int32_t>(effective_init_data.size());
+  base::span(info->initData).copy_prefix_from(effective_init_data);
   base::span(info->mimeType)
       .copy_prefix_from(base::span_from_cstring(kCencInitDataMimeType));
   info->optionsCount = 0;
@@ -458,8 +479,19 @@ bool OhosCdm::SendKeyRequest(const std::string& session_id,
   }
   const auto data = base::span(request->data)
                         .first(static_cast<size_t>(request->dataLen));
-  session_message_cb_.Run(session_id, ToCdmMessageType(request->type),
-                          std::vector<uint8_t>(data.begin(), data.end()));
+  *message_type = ToCdmMessageType(request->type);
+  message->assign(data.begin(), data.end());
+  return true;
+}
+
+bool OhosCdm::SendKeyRequest(const std::string& session_id,
+                             const std::vector<uint8_t>& init_data) {
+  CdmMessageType message_type = CdmMessageType::LICENSE_REQUEST;
+  std::vector<uint8_t> message;
+  if (!GenerateKeyRequest(session_id, init_data, &message_type, &message)) {
+    return false;
+  }
+  session_message_cb_.Run(session_id, message_type, std::move(message));
   return true;
 }
 
@@ -498,7 +530,7 @@ void OhosCdm::UpdateSession(const std::string& session_id,
                     "License not accepted");
     return;
   }
-  LOG(WARNING) << "OHOS CDM: license accepted for session " << session_id;
+  VLOG(1) << "OHOS CDM: license accepted for session " << session_id;
   promise->resolve();
   // DRM Kit reports the keys from its own thread, usually before the call
   // above returns; this runs after that report if there is one.
@@ -531,10 +563,14 @@ void OhosCdm::CloseSession(const std::string& session_id,
   if (last_updated_session_ == session_id) {
     last_updated_session_.reset();
   }
+  EraseSessionKeys(session_id);
+  has_usable_key_ = AnyTrackedKeyUsable();
   if (session_order_.empty() && session_) {
     // The last session's keys go with it. Every session shares the one DRM
     // Kit session, so keys are only dropped once none is left.
     OH_MediaKeySession_ClearMediaKeys(session_);
+    key_id_to_session_.clear();
+    key_statuses_.clear();
     has_usable_key_ = false;
   }
   promise->resolve();
@@ -645,6 +681,25 @@ std::optional<std::string> OhosCdm::CurrentSessionId() const {
       ->first;
 }
 
+bool OhosCdm::AnyTrackedKeyUsable() const {
+  return std::ranges::any_of(key_statuses_, [](const auto& entry) {
+    return entry.second == CdmKeyInformation::USABLE;
+  });
+}
+
+void OhosCdm::EraseSessionKeys(const std::string& session_id) {
+  std::vector<std::vector<uint8_t>> removed_keys;
+  for (const auto& [key_id, owner] : key_id_to_session_) {
+    if (owner == session_id) {
+      removed_keys.push_back(key_id);
+    }
+  }
+  for (const auto& key_id : removed_keys) {
+    key_id_to_session_.erase(key_id);
+    key_statuses_.erase(key_id);
+  }
+}
+
 void OhosCdm::OnSessionEvent(DRM_EventType event, std::vector<uint8_t> info) {
   const std::optional<std::string> session_id = CurrentSessionId();
   switch (event) {
@@ -676,32 +731,74 @@ void OhosCdm::OnSessionEvent(DRM_EventType event, std::vector<uint8_t> info) {
                            : base::Time());
       return;
     }
-    case EVENT_KEY_EXPIRED:
-      LOG(WARNING) << "OHOS CDM: a key expired";
+    case EVENT_KEY_EXPIRED: {
+      VLOG(1) << "OHOS CDM: key expired";
+      if (!session_id) {
+        has_usable_key_ = false;
+        return;
+      }
+      CdmKeysInfo expired_keys;
+      for (const auto& [key_id, owner] : key_id_to_session_) {
+        if (owner == *session_id) {
+          key_statuses_[key_id] = CdmKeyInformation::EXPIRED;
+          expired_keys.push_back(std::make_unique<CdmKeyInformation>(
+              key_id, CdmKeyInformation::EXPIRED, /*system_code=*/0));
+        }
+      }
+      if (expired_keys.empty()) {
+        for (auto& [key_id, status] : key_statuses_) {
+          status = CdmKeyInformation::EXPIRED;
+          expired_keys.push_back(std::make_unique<CdmKeyInformation>(
+              key_id, CdmKeyInformation::EXPIRED, /*system_code=*/0));
+        }
+      }
+      has_usable_key_ = AnyTrackedKeyUsable();
+      session_keys_change_cb_.Run(*session_id,
+                                  /*has_additional_usable_key=*/false,
+                                  std::move(expired_keys));
       return;
+    }
     default:
       return;
   }
 }
 
 void OhosCdm::OnKeysChange(CdmKeysInfo keys_info, bool new_keys_available) {
-  const std::optional<std::string> session_id = CurrentSessionId();
+  std::optional<std::string> session_id;
+  for (const auto& key : keys_info) {
+    auto it = key_id_to_session_.find(key->key_id);
+    if (it != key_id_to_session_.end() && session_order_.contains(it->second)) {
+      session_id = it->second;
+      break;
+    }
+  }
+  if (!session_id) {
+    session_id = CurrentSessionId();
+  }
   if (!session_id) {
     return;
   }
   keys_reported_for_update_ = update_count_;
-  const bool any_usable =
+  for (const auto& key : keys_info) {
+    key_id_to_session_[key->key_id] = *session_id;
+    key_statuses_[key->key_id] = key->status;
+  }
+  const bool batch_usable =
       std::ranges::any_of(keys_info, [](const auto& key) {
         return key->status == CdmKeyInformation::USABLE;
       });
-  LOG(WARNING) << "OHOS CDM: session " << *session_id << " has "
-               << keys_info.size() << " key(s)"
-               << (any_usable ? ", usable" : "");
-  session_keys_change_cb_.Run(*session_id,
-                              new_keys_available || any_usable,
+  const bool any_usable =
+      keys_info.empty() ? new_keys_available : AnyTrackedKeyUsable();
+  has_usable_key_ = any_usable;
+  VLOG(1) << "OHOS CDM: session " << *session_id << " has "
+          << keys_info.size() << " key(s)"
+          << (batch_usable ? ", usable" : "");
+  const bool has_additional_usable =
+      keys_info.empty() ? new_keys_available : batch_usable;
+  session_keys_change_cb_.Run(*session_id, has_additional_usable,
                               std::move(keys_info));
-  if (new_keys_available || any_usable) {
-    NotifyUsableKey();
+  if (has_additional_usable) {
+    event_callbacks_.Notify(Event::kHasAdditionalUsableKey);
   }
 }
 

@@ -75,6 +75,7 @@ class OhosPlatformWindow : public StubWindow,
   // shell hosts it in an XComponent of its own.
   const bool anchored_;
   PlatformWindowState window_state_ = PlatformWindowState::kNormal;
+  PlatformWindowState pre_fullscreen_state_ = PlatformWindowState::kNormal;
   // Set while the page's own drag is out in the system and StartDrag is
   // sitting in its nested loop.
   base::OnceClosure end_source_drag_;

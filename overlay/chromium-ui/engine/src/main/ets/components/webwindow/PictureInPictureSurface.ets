@@ -24,6 +24,8 @@ export struct PictureInPictureSurface {
     this.clearStateTimer();
     if (this.started) {
       this.stop();
+    } else if (this.pipController) {
+      this.release(this.pipController);
     }
   }
 
@@ -96,6 +98,7 @@ export struct PictureInPictureSurface {
         controlGroups: []
       });
       if (this.disposed) {
+        this.release(controller);
         return;
       }
       this.pipController = controller;

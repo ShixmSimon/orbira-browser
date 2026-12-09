@@ -338,7 +338,7 @@ struct ReleaseRecord {
 };
 static_assert(sizeof(ReleaseRecord) == 40);
 pthread_mutex_t route_mutex = PTHREAD_MUTEX_INITIALIZER;
-std::map<uint32_t, Slot*> routes;
+std::multimap<uint32_t, Slot*> routes;
 bool dispatcher_registered = false;
 bool RegisterDispatcher(Api& api, void* remote) {
   pthread_mutex_lock(&route_mutex);
@@ -359,13 +359,13 @@ bool RegisterDispatcher(Api& api, void* remote) {
             static_cast<unsigned long long>(record.node_id), record.client_pid,
             record.sequence);
       pthread_mutex_lock(&route_mutex);
-      auto found = routes.find(record.sequence);
+      auto range = routes.equal_range(record.sequence);
       const bool sample = release_samples.fetch_add(1) < 128;
       if (sample)
         BacklogLog("release seq=%{public}u routed=%{public}d", record.sequence,
-                   found != routes.end());
-      if (found != routes.end()) {
-        Slot& slot = *found->second;
+                   range.first != range.second);
+      for (auto it = range.first; it != range.second; ++it) {
+        Slot& slot = *it->second;
         // client_pid is zero in verified delegate-composition notifications.
         // Bind the record's exact node via its context map; PID/sequence alone
         // must not route a release for another node using the same allocation.
@@ -380,19 +380,22 @@ bool RegisterDispatcher(Api& api, void* remote) {
               "returned=%{public}d",
               record.sequence, slot.plane, matches, slot.server_returned);
         slot.api->Drop(recorded_node);
-        if (matches && !slot.server_returned) {
-          void* fence = record.fence;
-          const int rc =
-              slot.api->release_buffer(slot.node, record.sequence, &fence);
-          TRACE("release_forward rc=%{public}d fence=%{public}d", rc,
-                slot.fence.load());
-          slot.server_returned = rc == 0;
-          if (sample)
-            BacklogLog(
-                "forward seq=%{public}u rc=%{public}d fence=%{public}d "
-                "ready=%{public}d",
-                record.sequence, rc, slot.fence.load(),
-                Ready(slot.fence.load()));
+        if (matches) {
+          if (!slot.server_returned) {
+            void* fence = record.fence;
+            const int rc =
+                slot.api->release_buffer(slot.node, record.sequence, &fence);
+            TRACE("release_forward rc=%{public}d fence=%{public}d", rc,
+                  slot.fence.load());
+            slot.server_returned = rc == 0;
+            if (sample)
+              BacklogLog(
+                  "forward seq=%{public}u rc=%{public}d fence=%{public}d "
+                  "ready=%{public}d",
+                  record.sequence, rc, slot.fence.load(),
+                  Ready(slot.fence.load()));
+          }
+          break;
         }
       }
       pthread_mutex_unlock(&route_mutex);
@@ -529,10 +532,17 @@ class RsBackend final : public Backend {
           close(fence);
       };
       pthread_mutex_lock(&route_mutex);
-      const bool available = !routes.count(slot.sequence);
+      bool duplicate_route = false;
+      auto range = routes.equal_range(slot.sequence);
+      for (auto it = range.first; it != range.second; ++it) {
+        if (it->second->node == slot.node) {
+          duplicate_route = true;
+          break;
+        }
+      }
       pthread_mutex_unlock(&route_mutex);
-      if (!available || (i && batch->items[0].slot &&
-                         slot.sequence == batch->items[0].slot->sequence))
+      if (duplicate_route || (i && batch->items[0].slot &&
+                              slot.sequence == batch->items[0].slot->sequence))
         return nullptr;
     }
     return batch;
@@ -548,8 +558,11 @@ class RsBackend final : public Backend {
       auto& item = batch->items[i];
       if (!item.slot)
         continue;
-      if (routes.count(item.slot->sequence))
-        std::abort();
+      auto range = routes.equal_range(item.slot->sequence);
+      for (auto it = range.first; it != range.second; ++it) {
+        if (it->second->node == item.slot->node)
+          std::abort();
+      }
       routes.emplace(item.slot->sequence, item.slot.get());
     }
     pthread_mutex_unlock(&route_mutex);
@@ -597,7 +610,13 @@ class RsBackend final : public Backend {
           Ready(slot.fence.load(std::memory_order_acquire))) {
         result.push_back(
             {slot.submission, slot.allocation, slot.plane, true, true});
-        routes.erase(slot.sequence);
+        auto range = routes.equal_range(slot.sequence);
+        for (auto rit = range.first; rit != range.second; ++rit) {
+          if (rit->second == &slot) {
+            routes.erase(rit);
+            break;
+          }
+        }
         it = slots_.erase(it);
       } else
         ++it;
@@ -621,7 +640,7 @@ class RsBackend final : public Backend {
       // cleaned. Block new frames until this queue epoch has fully drained.
       api_.clean(nodes_[1].object, true);
       Flush();
-      Background(nodes_[1]);
+      Background(1);
       ConfirmedFlush();
       video_cleanup_ = 2;
     }
@@ -662,17 +681,22 @@ class RsBackend final : public Backend {
     draining_ = true;
     for (auto& node : nodes_) {
       api_.visible(node.object, false);
-      api_.remove_child(parent_.object, &node);
-      api_.clean(node.object, true);
+      api_.remove_child(i ? video_clip_.object : parent_.object, &node);
+      if (!(i == 1 && video_cleanup_ == 2))
+        api_.clean(node.object, true);
     }
     attached_ = false;
     Flush();
-    for (auto& node : nodes_)
-      Background(node);
+    for (unsigned i = 0; i < 2; ++i)
+      Background(i);
     ConfirmedFlush();
   }
   bool DrainCommandsProcessed() const override {
-    return draining_ && !drain_failed_ && Acknowledged();
+    if (!draining_)
+      return false;
+    if (drain_failed_ && slots_.empty())
+      return true;
+    return !drain_failed_ && Acknowledged();
   }
   void DestroyLayers() override {
     if (!OnOwner() || attached_ || !slots_.empty())
@@ -685,6 +709,7 @@ class RsBackend final : public Backend {
 
  private:
   bool CreateLayer(unsigned i) {
+    backgrounded_[i] = false;
     alignas(8) uint8_t config[88] = {};
     const char* name = i ? "LumieVideoLayer" : "LumieWebLayer";
     const size_t n = std::strlen(name);
@@ -703,10 +728,13 @@ class RsBackend final : public Backend {
     api_.visible(nodes_[i].object, false);
     return true;
   }
-  void Background(const SystemShared& node) {
+  void Background(unsigned i) {
+    if (backgrounded_[i])
+      return;
+    backgrounded_[i] = true;
     void* surface = nullptr;
     OhosRsSret3(&surface, api_.get_surface,
-                reinterpret_cast<uintptr_t>(node.object), 0, 0);
+                reinterpret_cast<uintptr_t>(nodes_[i].object), 0, 0);
     if (!surface) {
       drain_failed_ = true;
       return;
@@ -775,6 +803,7 @@ class RsBackend final : public Backend {
   bool attached_ = false, startup_pending_ = false;
   bool draining_ = false, destroyed_ = false, drain_failed_ = false;
   bool video_visible_ = false;
+  bool backgrounded_[2] = {false, false};
   unsigned video_cleanup_ = 0;
   std::chrono::steady_clock::time_point last_backlog_log_{};
   uint64_t last_submission_ = 0;

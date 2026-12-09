@@ -5,7 +5,9 @@
 #include "gpu/vulkan/ohos/vulkan_implementation_ohos.h"
 
 #include <cstring>
+#include <utility>
 #include "base/files/file_path.h"
+#include "base/functional/callback_helpers.h"
 #include "base/logging.h"
 #include "base/notimplemented.h"
 #include "gpu/vulkan/vulkan_device_queue.h"
@@ -31,29 +33,35 @@ VulkanImplementationOhos::VulkanImplementationOhos(
 VulkanImplementationOhos::~VulkanImplementationOhos() = default;
 
 bool VulkanImplementationOhos::InitializeVulkanInstance(bool using_surface) {
-  DCHECK(using_surface);
-  std::vector<const char*> required_extensions = {
-      VK_KHR_SURFACE_EXTENSION_NAME, "VK_OHOS_surface"};
+  std::vector<const char*> required_extensions;
+  if (using_surface) {
+    required_extensions.push_back(VK_KHR_SURFACE_EXTENSION_NAME);
+    required_extensions.push_back("VK_OHOS_surface");
+  }
   // Said at ERROR either way: when Vulkan was asked for and this fails,
   // Chromium falls back to GL quietly, and the reason is otherwise lost.
   if (!vulkan_instance_.BindUnassignedFunctionPointers(
           base::FilePath("libvulkan.so")))
     return false;
-  uint32_t count = 0;
   bool extended_colors = false;
-  if (vkEnumerateInstanceExtensionProperties(nullptr, &count, nullptr) ==
-      VK_SUCCESS) {
-    std::vector<VkExtensionProperties> extensions(count);
-    if (vkEnumerateInstanceExtensionProperties(
-            nullptr, &count, extensions.data()) == VK_SUCCESS) {
-      for (const auto& extension : extensions)
-        extended_colors |=
-            std::strcmp(extension.extensionName,
-                        VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME) == 0;
+  if (using_surface) {
+    uint32_t count = 0;
+    if (vkEnumerateInstanceExtensionProperties(nullptr, &count, nullptr) ==
+        VK_SUCCESS) {
+      std::vector<VkExtensionProperties> extensions(count);
+      if (vkEnumerateInstanceExtensionProperties(
+              nullptr, &count, extensions.data()) == VK_SUCCESS) {
+        for (const auto& extension : extensions)
+          extended_colors |=
+              std::strcmp(extension.extensionName,
+                          VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME) == 0;
+      }
+    }
+    if (extended_colors) {
+      required_extensions.push_back(
+          VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
     }
   }
-  if (extended_colors)
-    required_extensions.push_back(VK_EXT_SWAPCHAIN_COLOR_SPACE_EXTENSION_NAME);
   LOG(WARNING) << "OHOS Vulkan: creating instance; requested_layers=0 "
                << "swapchain_colorspace=" << extended_colors;
   // Initialize's third argument is required LAYERS, not optional extensions.
@@ -95,7 +103,7 @@ using PFN_vkCreateSurfaceOHOS = VkResult(VKAPI_PTR*)(
 std::unique_ptr<VulkanSurface> VulkanImplementationOhos::CreateViewSurface(
     gfx::AcceleratedWidget window) {
   const VkInstance instance = vulkan_instance_.vk_instance();
-  static const auto create_surface = reinterpret_cast<PFN_vkCreateSurfaceOHOS>(
+  const auto create_surface = reinterpret_cast<PFN_vkCreateSurfaceOHOS>(
       vkGetInstanceProcAddr(instance, "vkCreateSurfaceOHOS"));
   if (!create_surface) {
     LOG(ERROR) << "OHOS Vulkan: vkCreateSurfaceOHOS is missing from the "
@@ -106,9 +114,10 @@ std::unique_ptr<VulkanSurface> VulkanImplementationOhos::CreateViewSurface(
   // The widget is Chromium's number for the window, not the window: the
   // OHNativeWindow* is looked up. Passing the number itself, as the first
   // version did, handed the driver an address that means nothing.
-  void* const native_window =
-      resolve_window_ ? resolve_window_.Run(window) : nullptr;
-  if (!native_window) {
+  OhosNativeWindowHandle window_handle =
+      resolve_window_ ? resolve_window_.Run(window) : OhosNativeWindowHandle{};
+  base::ScopedClosureRunner release_window(std::move(window_handle.release));
+  if (!window_handle.window) {
     LOG(ERROR) << "OHOS Vulkan: no native window for widget " << window;
     return nullptr;
   }
@@ -116,7 +125,7 @@ std::unique_ptr<VulkanSurface> VulkanImplementationOhos::CreateViewSurface(
   VkSurfaceKHR surface = VK_NULL_HANDLE;
   VkSurfaceCreateInfoOHOS surface_create_info = {};
   surface_create_info.sType = kStructureTypeSurfaceCreateInfoOHOS;
-  surface_create_info.window = native_window;
+  surface_create_info.window = window_handle.window;
   const VkResult result =
       create_surface(instance, &surface_create_info, nullptr, &surface);
   if (result != VK_SUCCESS) {
@@ -128,9 +137,12 @@ std::unique_ptr<VulkanSurface> VulkanImplementationOhos::CreateViewSurface(
   // The panel's own timing, as the GL surface has: without it the
   // compositor ran on a fixed 60 Hz guess on a 120 Hz panel, and a content
   // frame rate it chose never reached the system.
-  return std::make_unique<VulkanSurface>(
+  auto vulkan_surface = std::make_unique<VulkanSurface>(
       instance, window, surface, /*acquire_next_image_timeout_ns=*/UINT64_MAX,
       create_vsync_provider_ ? create_vsync_provider_.Run(window) : nullptr);
+  vulkan_surface->SetOhosNativeWindow(window_handle.window);
+  vulkan_surface->SetOhosWindowRelease(release_window.Release());
+  return vulkan_surface;
 }
 
 bool VulkanImplementationOhos::GetPhysicalDevicePresentationSupport(
@@ -160,6 +172,7 @@ VulkanImplementationOhos::GetOptionalDeviceExtensions() {
       VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME,
       VK_EXT_MEMORY_BUDGET_EXTENSION_NAME,
       VK_EXT_HDR_METADATA_EXTENSION_NAME,
+      VK_KHR_INCREMENTAL_PRESENT_EXTENSION_NAME,
   };
 }
 

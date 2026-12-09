@@ -6,7 +6,6 @@
     ChromiumHarmonyOSGpuChildMainProc;
     ChromiumHarmonyOSStartHeadless;
     ChromiumNWebRenderMain;
-    close;
   local:
     *;
 };

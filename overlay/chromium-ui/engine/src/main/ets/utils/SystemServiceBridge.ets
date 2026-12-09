@@ -36,6 +36,7 @@ export type SystemServiceEmitter = (event: string, data: Record<string, Object>)
 export interface SystemServiceHandler {
   // Resolves with the result Chromium receives, or rejects with its error.
   handle(method: string, args: Record<string, Object>): Promise<Object | undefined>;
+  dispose?(): void;
 }
 
 export type SystemServiceHandlerFactory = (emit: SystemServiceEmitter) => SystemServiceHandler;
@@ -57,6 +58,7 @@ export class SystemServiceBridge {
   private readonly handlers: Map<string, SystemServiceHandler> = new Map();
   private readonly componentId: string;
   private readonly port: SystemServiceNativePort;
+  private disposed: boolean = false;
 
   constructor(componentId: string, port: SystemServiceNativePort) {
     this.componentId = componentId;
@@ -73,6 +75,9 @@ export class SystemServiceBridge {
   }
 
   register(service: string, factory: SystemServiceHandlerFactory): void {
+    if (this.disposed) {
+      return;
+    }
     const emit: SystemServiceEmitter = (event: string, data: Record<string, Object>): void => {
       const message: SystemServiceEvent = { service: service, event: event, data: data };
       this.send(message);
@@ -80,7 +85,21 @@ export class SystemServiceBridge {
     this.handlers.set(service, factory(emit));
   }
 
+  dispose(): void {
+    this.disposed = true;
+    this.handlers.forEach((handler: SystemServiceHandler): void => {
+      try {
+        handler.dispose?.();
+      } catch {
+      }
+    });
+    this.handlers.clear();
+  }
+
   private onRequest(requestJson: string): void {
+    if (this.disposed) {
+      return;
+    }
     let request: SystemServiceRequest;
     try {
       request = JSON.parse(requestJson) as SystemServiceRequest;
@@ -115,6 +134,9 @@ export class SystemServiceBridge {
   }
 
   private send(message: SystemServiceReply | SystemServiceEvent): void {
+    if (this.disposed) {
+      return;
+    }
     try {
       this.port.CompleteSystemServiceMessage(this.componentId, JSON.stringify(message));
     } catch (error) {

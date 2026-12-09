@@ -4,7 +4,6 @@
 
 #include "base/process/fork_server_ohos.h"
 
-#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -13,14 +12,17 @@
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -44,7 +46,7 @@ constexpr size_t kMaxParams = 64 * 1024;
 constexpr size_t kMaxChildren = 64;
 constexpr int kRpcTimeoutMs = 5000;
 enum class Operation : uint32_t { kHello, kLaunch, kStatus, kSignal, kStop };
-struct Request {
+struct RequestHeader {
   uint32_t magic = kMagic;
   Operation operation = Operation::kHello;
   uint32_t bytes = 0;
@@ -52,9 +54,21 @@ struct Request {
   int32_t pid = 0;
   int32_t signal = 0;
   int32_t destinations[kMaxFds] = {};
-  char params[kMaxParams] = {};
 };
-constexpr size_t kRequestHeader = offsetof(Request, params);
+struct FdList {
+  int data[kMaxFds] = {};
+  size_t count = 0;
+  void clear() { count = 0; }
+  bool empty() const { return count == 0; }
+};
+struct RawDirent64Header {
+  uint64_t d_ino;
+  int64_t d_off;
+  uint16_t d_reclen;
+  uint8_t d_type;
+} __attribute__((packed));
+static_assert(sizeof(RawDirent64Header) == 19);
+
 // One lock-free word keeps stage and detail coherent across processes. Only
 // the owning child writes; the server snapshots it before reusing the slot.
 static_assert(std::atomic<uint64_t>::is_always_lock_free);
@@ -91,6 +105,8 @@ struct ServerChild {
 struct Client {
   const pid_t owner = getpid();
   std::mutex mutex;
+  std::condition_variable cv;
+  bool starting = false;
   int socket = -1;
   pid_t server = -1;
   bool attempted = false;
@@ -105,29 +121,67 @@ Client& GetClient() {
   return *client;
 }
 
-bool WaitReadable(int fd, int milliseconds) {
+bool WaitEvents(int fd, short events, int milliseconds) {
   auto deadline = std::chrono::steady_clock::now() +
                   std::chrono::milliseconds(milliseconds);
   for (;;) {
     const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
                           deadline - std::chrono::steady_clock::now())
                           .count();
-    pollfd descriptor{fd, POLLIN, 0};
+    pollfd descriptor{fd, events, 0};
     int result = poll(&descriptor, 1, left > 0 ? static_cast<int>(left) : 0);
-    if (result >= 0) {
-      if (!result)
-        errno = ETIMEDOUT;
-      return result > 0 && (descriptor.revents & (POLLIN | POLLHUP));
+    if (result > 0) {
+      return (descriptor.revents & (events | POLLHUP)) != 0;
+    }
+    if (result == 0) {
+      errno = ETIMEDOUT;
+      return false;
     }
     if (errno != EINTR)
       return false;
   }
 }
 
-void CloseFds(std::vector<int>& fds) {
-  for (int fd : fds)
-    close(fd);
+bool WaitReadable(int fd, int milliseconds) {
+  return WaitEvents(fd, POLLIN, milliseconds);
+}
+
+bool WaitWritable(int fd, int milliseconds) {
+  return WaitEvents(fd, POLLOUT, milliseconds);
+}
+
+void CloseFds(FdList& fds) {
+  for (size_t i = 0; i < fds.count; ++i)
+    close(fds.data[i]);
   fds.clear();
+}
+
+void PruneClientChildren(std::map<pid_t, OhosForkChildStatus>& children) {
+  if (children.size() <= 128)
+    return;
+  for (auto it = children.begin();
+       it != children.end() && children.size() > 128;) {
+    if (!it->second.running)
+      it = children.erase(it);
+    else
+      ++it;
+  }
+}
+
+bool ParseNonNegativeFd(const char* name, int* out) {
+  if (!name || !name[0])
+    return false;
+  uint64_t val = 0;
+  for (size_t i = 0; name[i] != '\0'; ++i) {
+    const char c = name[i];
+    if (c < '0' || c > '9')
+      return false;
+    val = val * 10 + static_cast<uint64_t>(c - '0');
+    if (val >= INT_MAX)
+      return false;
+  }
+  *out = static_cast<int>(val);
+  return true;
 }
 
 bool IsLoaderRelroFd(int directory_fd, const char* name, int fd) {
@@ -171,126 +225,207 @@ bool IsSystemTraceMarkerFd(int directory_fd, const char* name, int fd) {
 
 // Close inherited application channels before the server can fork children.
 // Loader and HiTrace caches must retain their original descriptor numbers.
-// No broad munmap of Ark/anonymous memory: mapped libraries may still use it.
+// Async-signal-safe: uses raw open + SYS_getdents64 without heap allocation.
 bool CloseInheritedFds(int keep, int& minimum_received_fd) {
-  DIR* directory = opendir("/proc/self/fd");
-  if (!directory)
+  int directory_fd;
+  do {
+    directory_fd = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  } while (directory_fd < 0 && errno == EINTR);
+  if (directory_fd < 0)
     return false;
-  int directory_fd = dirfd(directory);
-  while (dirent* entry = readdir(directory)) {
-    if (entry->d_name[0] == '.')
-      continue;
-    char* end = nullptr;
-    long fd = strtol(entry->d_name, &end, 10);
-    if (*end == '\0' && fd >= 0 && fd < INT_MAX) {
-      if (fd >= minimum_received_fd)
-        minimum_received_fd = static_cast<int>(fd) + 1;
-      if (fd > 2 && fd != keep && fd != directory_fd &&
-          !IsLoaderRelroFd(directory_fd, entry->d_name, static_cast<int>(fd)) &&
-          !IsSystemTraceMarkerFd(directory_fd, entry->d_name,
-                                static_cast<int>(fd)))
-        close(static_cast<int>(fd));
+
+  alignas(uint64_t) char buffer[4096];
+  for (;;) {
+    long nread;
+    do {
+      nread = syscall(SYS_getdents64, directory_fd, buffer, sizeof(buffer));
+    } while (nread < 0 && errno == EINTR);
+    if (nread < 0) {
+      close(directory_fd);
+      return false;
+    }
+    if (nread == 0)
+      break;
+    long pos = 0;
+    while (pos < nread) {
+      if (pos + static_cast<long>(sizeof(RawDirent64Header)) > nread)
+        break;
+      RawDirent64Header entry_header;
+      memcpy(&entry_header, buffer + pos, sizeof(entry_header));
+      if (entry_header.d_reclen < sizeof(RawDirent64Header) + 1 ||
+          pos + entry_header.d_reclen > nread)
+        break;
+      const char* name = buffer + pos + sizeof(RawDirent64Header);
+      if (name[0] != '.') {
+        int fd = -1;
+        if (ParseNonNegativeFd(name, &fd)) {
+          if (fd >= minimum_received_fd)
+            minimum_received_fd = fd + 1;
+          if (fd > 2 && fd != keep && fd != directory_fd &&
+              !IsLoaderRelroFd(directory_fd, name, fd) &&
+              !IsSystemTraceMarkerFd(directory_fd, name, fd))
+            close(fd);
+        }
+      }
+      pos += entry_header.d_reclen;
     }
   }
-  closedir(directory);
+  close(directory_fd);
+
+  struct rlimit fd_limit = {};
+  if (getrlimit(RLIMIT_NOFILE, &fd_limit) == 0 &&
+      fd_limit.rlim_cur != RLIM_INFINITY) {
+    const int cap =
+        fd_limit.rlim_cur > 64 ? static_cast<int>(fd_limit.rlim_cur - 32) : 3;
+    if (minimum_received_fd > cap)
+      minimum_received_fd = cap;
+  }
   return true;
 }
 
-bool ParkReceivedFds(std::vector<int>& fds, int minimum_fd) {
+bool ParkReceivedFds(FdList& fds, int minimum_fd) {
   // Avoid descriptors cached by inherited libraries. On the phone, low-number
   // SCM_RIGHTS channels closed before the child entry; parking fixes that.
   // Stay above both the inherited high-water mark and a conservative floor.
-  for (int& fd : fds) {
-    int parked = fcntl(fd, F_DUPFD_CLOEXEC, minimum_fd);
+  for (size_t i = 0; i < fds.count; ++i) {
+    int parked;
+    do {
+      parked = fcntl(fds.data[i], F_DUPFD_CLOEXEC, minimum_fd);
+    } while (parked < 0 && errno == EINTR);
     if (parked < 0)
       return false;
-    close(fd);
-    fd = parked;
+    close(fds.data[i]);
+    fds.data[i] = parked;
   }
   return true;
 }
 
 bool SendRequest(int socket,
-                 const Request& request,
-                 const std::vector<int>& fds) {
-  iovec vector{const_cast<Request*>(&request), kRequestHeader + request.bytes};
+                 const RequestHeader& header,
+                 const char* params,
+                 const int* fds,
+                 size_t fd_count) {
+  iovec vectors[2] = {
+      {const_cast<RequestHeader*>(&header), sizeof(header)},
+      {const_cast<char*>(params), header.bytes},
+  };
   alignas(cmsghdr) char control[CMSG_SPACE(kMaxFds * sizeof(int))] = {};
   msghdr message{};
-  message.msg_iov = &vector;
-  message.msg_iovlen = 1;
-  if (!fds.empty()) {
+  message.msg_iov = vectors;
+  message.msg_iovlen = header.bytes > 0 ? 2 : 1;
+  if (fd_count > 0) {
     message.msg_control = control;
     message.msg_controllen =
-        static_cast<socklen_t>(CMSG_SPACE(fds.size() * sizeof(int)));
-    cmsghdr* header = CMSG_FIRSTHDR(&message);
-    header->cmsg_level = SOL_SOCKET;
-    header->cmsg_type = SCM_RIGHTS;
-    header->cmsg_len =
-        static_cast<socklen_t>(CMSG_LEN(fds.size() * sizeof(int)));
-    memcpy(CMSG_DATA(header), fds.data(), fds.size() * sizeof(int));
+        static_cast<socklen_t>(CMSG_SPACE(fd_count * sizeof(int)));
+    cmsghdr* cmsg = CMSG_FIRSTHDR(&message);
+    cmsg->cmsg_level = SOL_SOCKET;
+    cmsg->cmsg_type = SCM_RIGHTS;
+    cmsg->cmsg_len = static_cast<socklen_t>(CMSG_LEN(fd_count * sizeof(int)));
+    memcpy(CMSG_DATA(cmsg), fds, fd_count * sizeof(int));
   }
-  ssize_t sent;
-  do {
-    sent = sendmsg(socket, &message, MSG_NOSIGNAL | MSG_DONTWAIT);
-  } while (sent < 0 && errno == EINTR);
-  return sent == static_cast<ssize_t>(vector.iov_len);
+  const ssize_t expected = static_cast<ssize_t>(sizeof(header) + header.bytes);
+  for (;;) {
+    const ssize_t sent =
+        sendmsg(socket, &message, MSG_NOSIGNAL | MSG_DONTWAIT);
+    if (sent == expected)
+      return true;
+    if (sent >= 0)
+      return false;
+    if (errno == EINTR)
+      continue;
+    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+      if (WaitWritable(socket, kRpcTimeoutMs))
+        continue;
+      return false;
+    }
+    return false;
+  }
 }
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wsign-compare"
-bool ReceiveRequest(int socket, Request& request, std::vector<int>& fds) {
-  iovec vector{&request, sizeof(request)};
+bool ReceiveRequest(int socket,
+                    RequestHeader& header,
+                    char* params,
+                    FdList& fds,
+                    bool* would_block) {
+  *would_block = false;
+  fds.clear();
+  iovec vectors[2] = {
+      {&header, sizeof(header)},
+      {params, kMaxParams},
+  };
   alignas(cmsghdr) char control[CMSG_SPACE(kMaxFds * sizeof(int))] = {};
   msghdr message{};
-  message.msg_iov = &vector;
-  message.msg_iovlen = 1;
+  message.msg_iov = vectors;
+  message.msg_iovlen = 2;
   message.msg_control = control;
   message.msg_controllen = sizeof(control);
   ssize_t received;
   do {
-    received = recvmsg(socket, &message, MSG_CMSG_CLOEXEC);
+    received = recvmsg(socket, &message, MSG_CMSG_CLOEXEC | MSG_DONTWAIT);
   } while (received < 0 && errno == EINTR);
+  if (received < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+    *would_block = true;
+    return false;
+  }
   if (received <= 0)
     return false;
   bool valid_control = true;
-  for (cmsghdr* header = CMSG_FIRSTHDR(&message); header;
-       header = CMSG_NXTHDR(&message, header)) {
-    if (header->cmsg_level != SOL_SOCKET || header->cmsg_type != SCM_RIGHTS ||
-        header->cmsg_len < CMSG_LEN(0)) {
+  for (cmsghdr* cmsg = CMSG_FIRSTHDR(&message); cmsg;
+       cmsg = CMSG_NXTHDR(&message, cmsg)) {
+    if (cmsg->cmsg_level != SOL_SOCKET || cmsg->cmsg_type != SCM_RIGHTS ||
+        cmsg->cmsg_len < CMSG_LEN(0)) {
       valid_control = false;
       continue;
     }
-    size_t bytes = header->cmsg_len - CMSG_LEN(0);
+    size_t bytes = cmsg->cmsg_len - CMSG_LEN(0);
     if (bytes % sizeof(int))
       valid_control = false;
     for (size_t offset = 0; offset + sizeof(int) <= bytes;
          offset += sizeof(int)) {
       int fd;
-      memcpy(&fd, CMSG_DATA(header) + offset, sizeof(fd));
-      fds.push_back(fd);
+      memcpy(&fd, CMSG_DATA(cmsg) + offset, sizeof(fd));
+      if (fds.count < kMaxFds) {
+        fds.data[fds.count++] = fd;
+      } else {
+        valid_control = false;
+        close(fd);
+      }
     }
   }
   return valid_control && !(message.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) &&
-         received >= static_cast<ssize_t>(kRequestHeader) &&
-         request.magic == kMagic && request.bytes < kMaxParams &&
-         request.fd_count <= kMaxFds && fds.size() == request.fd_count &&
-         received == static_cast<ssize_t>(kRequestHeader + request.bytes);
+         received >= static_cast<ssize_t>(sizeof(header)) &&
+         header.magic == kMagic && header.bytes < kMaxParams &&
+         header.fd_count <= kMaxFds && fds.count == header.fd_count &&
+         received == static_cast<ssize_t>(sizeof(header) + header.bytes);
 }
 
 #pragma GCC diagnostic pop
 
 bool SendReply(int socket, const Reply& reply) {
-  ssize_t sent;
-  do {
-    sent = send(socket, &reply, sizeof(reply), MSG_NOSIGNAL | MSG_DONTWAIT);
-  } while (sent < 0 && errno == EINTR);
-  return sent == sizeof(reply);
+  for (;;) {
+    const ssize_t sent =
+        send(socket, &reply, sizeof(reply), MSG_NOSIGNAL | MSG_DONTWAIT);
+    if (sent == sizeof(reply))
+      return true;
+    if (sent >= 0)
+      return false;
+    if (errno == EINTR)
+      continue;
+    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+      if (WaitWritable(socket, kRpcTimeoutMs))
+        continue;
+      return false;
+    }
+    return false;
+  }
 }
 
 void ReapServerChildren(std::array<ServerChild, kMaxChildren>& children,
                         Reply& reply) {
   for (auto& child : children) {
-    if (child.pid <= 0)
+    if (child.pid <= 0 || reply.exited_count >= kMaxChildren)
       continue;
     int status = -1;
     pid_t result;
@@ -329,8 +464,9 @@ void ResetSignals() {
 [[noreturn]] void RunChild(int control,
                            pid_t server,
                            const char* library,
-                           Request& request,
-                           const std::vector<int>& fds,
+                           const RequestHeader& header,
+                           char* params,
+                           const FdList& fds,
                            ChildProgress* progress,
                            int minimum_fd) {
   child_progress = progress;
@@ -345,15 +481,14 @@ void ResetSignals() {
   prctl(PR_SET_NAME, "ohos-fork-child", 0, 0, 0);
   std::array<NativeChildProcess_Fd, kMaxFds> nodes{};
   char names[kMaxFds][16] = {};
-  for (size_t i = 0; i < fds.size(); ++i) {
-    snprintf(names[i], sizeof(names[i]), "%d", request.destinations[i]);
+  for (size_t i = 0; i < fds.count; ++i) {
+    snprintf(names[i], sizeof(names[i]), "%d", header.destinations[i]);
     nodes[i].fdName = names[i];
-    nodes[i].fd = fds[i];
-    nodes[i].next = i + 1 < fds.size() ? &nodes[i + 1] : nullptr;
+    nodes[i].fd = fds.data[i];
+    nodes[i].next = i + 1 < fds.count ? &nodes[i + 1] : nullptr;
   }
-  request.params[request.bytes] = '\0';
-  NativeChildProcess_Args args{request.params,
-                               {fds.empty() ? nullptr : nodes.data()}};
+  params[header.bytes] = '\0';
+  NativeChildProcess_Args args{params, {fds.empty() ? nullptr : nodes.data()}};
   prctl(PR_SET_NAME, "ohos-fork-load", 0, 0, 0);
   ReportOhosForkStage(OhosForkStage::kLoading);
   void* handle = dlopen(library, RTLD_NOW | RTLD_LOCAL);
@@ -389,6 +524,7 @@ void ResetSignals() {
   Reply pending;
   if (!SendReply(socket, pending))
     _exit(79);
+  static char params_buffer[kMaxParams] = {};
   for (;;) {
     // Reap even while the browser is idle; preserve exact statuses for its
     // next RPC. No application-global SIGCHLD handler or waitpid(-1).
@@ -398,15 +534,21 @@ void ResetSignals() {
         continue;
       break;
     }
-    Request request;
-    std::vector<int> fds;
-    if (!ReceiveRequest(socket, request, fds)) {
+    RequestHeader header;
+    FdList fds;
+    bool would_block = false;
+    if (!ReceiveRequest(socket, header, params_buffer, fds, &would_block)) {
       CloseFds(fds);
+      if (would_block)
+        continue;
       break;
     }
+    // Reap any children that exited during WaitReadable before processing RPCs
+    // or filling slots.
+    ReapServerChildren(children, pending);
     Reply reply = pending;
     bool stop = false;
-    if (request.operation == Operation::kLaunch) {
+    if (header.operation == Operation::kLaunch) {
       auto* slot = static_cast<ServerChild*>(nullptr);
       for (auto& child : children)
         if (!child.pid) {
@@ -416,15 +558,15 @@ void ResetSignals() {
       if (!ParkReceivedFds(fds, minimum_received_fd)) {
         // The normal cleanup below closes both parked and remaining FDs.
         reply.error = errno;
-      } else if (!slot || !request.bytes) {
+      } else if (!slot || !header.bytes) {
         reply.error = slot ? EINVAL : EAGAIN;
       } else {
         slot->progress->value.store(0, std::memory_order_relaxed);
         pid_t server = getpid();
         pid_t child = fork();
         if (!child)
-          RunChild(socket, server, library, request, fds, slot->progress,
-                   minimum_received_fd);
+          RunChild(socket, server, library, header, params_buffer, fds,
+                   slot->progress, minimum_received_fd);
         if (child < 0)
           reply.error = errno;
         else {
@@ -432,24 +574,24 @@ void ResetSignals() {
           reply.pid = child;
         }
       }
-    } else if (request.operation == Operation::kSignal) {
+    } else if (header.operation == Operation::kSignal) {
       bool owned = false;
       for (const auto& child : children)
-        owned |= child.pid > 0 && child.pid == request.pid;
+        owned |= child.pid > 0 && child.pid == header.pid;
       if (!owned)
         reply.error = ESRCH;
-      else if (request.signal != SIGKILL && request.signal != SIGTERM)
+      else if (header.signal != SIGKILL && header.signal != SIGTERM)
         reply.error = EINVAL;
-      else if (kill(request.pid, request.signal))
+      else if (kill(header.pid, header.signal))
         reply.error = errno;
-    } else if (request.operation == Operation::kStop) {
+    } else if (header.operation == Operation::kStop) {
       stop = true;
-    } else if (request.operation != Operation::kStatus) {
+    } else if (header.operation != Operation::kStatus) {
       reply.error = EINVAL;
     }
-    if (request.operation == Operation::kStatus) {
+    if (header.operation == Operation::kStatus) {
       for (const auto& child : children) {
-        if (child.pid > 0 && child.pid == request.pid) {
+        if (child.pid > 0 && child.pid == header.pid) {
           reply.progress_pid = child.pid;
           reply.progress = SnapshotProgress(child.progress);
           break;
@@ -516,18 +658,22 @@ bool ReadReply(Client& client, Reply& reply) {
   auto found = client.children.find(reply.progress_pid);
   if (found != client.children.end() && found->second.running)
     SetProgress(found->second, reply.progress);
+  PruneClientChildren(client.children);
   return true;
 }
 
 bool Rpc(Client& client,
-         const Request& request,
-         const std::vector<int>& fds,
+         const RequestHeader& header,
+         const char* params,
+         const int* fds,
+         size_t fd_count,
          Reply& reply) {
   if (client.socket < 0) {
     errno = EPIPE;
     return false;
   }
-  if (!SendRequest(client.socket, request, fds) || !ReadReply(client, reply)) {
+  if (!SendRequest(client.socket, header, params, fds, fd_count) ||
+      !ReadReply(client, reply)) {
     int error = errno ? errno : EPROTO;
     LoseServer(client);
     errno = error;
@@ -583,7 +729,10 @@ bool IsOhosForkChild() {
 
 bool StartOhosForkServer(const std::string& child_library) {
   Client& client = GetClient();
-  std::lock_guard<std::mutex> lock(client.mutex);
+  std::unique_lock<std::mutex> lock(client.mutex);
+  while (client.starting) {
+    client.cv.wait(lock);
+  }
   if (client.socket >= 0)
     return true;
   if (client.attempted || child_library.empty() || child_library[0] != '/') {
@@ -591,41 +740,66 @@ bool StartOhosForkServer(const std::string& child_library) {
     return false;
   }
   client.attempted = true;
+  client.starting = true;
+  const std::string library_copy = child_library;
+  lock.unlock();
+
   int sockets[2];
-  if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sockets))
+  if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sockets)) {
+    const int saved_errno = errno;
+    lock.lock();
+    client.starting = false;
+    client.cv.notify_all();
+    errno = saved_errno;
     return false;
+  }
   pid_t browser = getpid();
+  // Release client.mutex across fork() so the forked server never inherits a
+  // locked Client mutex if any thread contended on it.
   pid_t server = fork();
   if (server == 0) {
     close(sockets[0]);
-    ServerLoop(sockets[1], browser, child_library.c_str());
+    ServerLoop(sockets[1], browser, library_copy.c_str());
   }
   close(sockets[1]);
   if (server < 0) {
+    const int saved_errno = errno;
     close(sockets[0]);
+    lock.lock();
+    client.starting = false;
+    client.cv.notify_all();
+    errno = saved_errno;
     return false;
   }
+
+  lock.lock();
   client.server = server;
   client.socket = sockets[0];
   Reply hello;
-  if (!ReadReply(client, hello)) {
-    int error = errno ? errno : EPROTO;
+  const bool ok = ReadReply(client, hello);
+  const int error = ok ? 0 : (errno ? errno : EPROTO);
+  if (!ok) {
     LoseServer(client);
-    errno = error;
-    return false;
   }
-  return true;
+  client.starting = false;
+  client.cv.notify_all();
+  if (!ok)
+    errno = error;
+  return ok;
 }
 
 void StopOhosForkServer() {
   Client& client = GetClient();
-  std::lock_guard<std::mutex> lock(client.mutex);
+  std::unique_lock<std::mutex> lock(client.mutex);
+  while (client.starting) {
+    client.cv.wait(lock);
+  }
   if (client.socket < 0)
     return;
-  Request request;
-  request.operation = Operation::kStop;
+  RequestHeader header;
+  header.operation = Operation::kStop;
   Reply reply;
-  Rpc(client, request, {}, reply);
+  Rpc(client, header, nullptr, nullptr, 0, reply);
   // Give the server a bounded chance to reap its children on a normal stop.
   if (client.server > 0) {
     const auto until =
@@ -655,12 +829,11 @@ pid_t LaunchOhosForkChild(const std::string& encoded_params,
     errno = EINVAL;
     return -1;
   }
-  Request request;
-  request.operation = Operation::kLaunch;
-  request.bytes = static_cast<uint32_t>(encoded_params.size());
-  request.fd_count = static_cast<uint32_t>(fds.size());
-  memcpy(request.params, encoded_params.data(), encoded_params.size());
-  std::vector<int> sources;
+  RequestHeader header;
+  header.operation = Operation::kLaunch;
+  header.bytes = static_cast<uint32_t>(encoded_params.size());
+  header.fd_count = static_cast<uint32_t>(fds.size());
+  int sources[kMaxFds] = {};
   for (size_t i = 0; i < fds.size(); ++i) {
     if (fds[i].first < 0 || fds[i].second < 0) {
       errno = EINVAL;
@@ -672,15 +845,17 @@ pid_t LaunchOhosForkChild(const std::string& encoded_params,
         return -1;
       }
     }
-    sources.push_back(fds[i].first);
-    request.destinations[i] = fds[i].second;
+    sources[i] = fds[i].first;
+    header.destinations[i] = fds[i].second;
   }
   Client& client = GetClient();
   std::lock_guard<std::mutex> lock(client.mutex);
   Reply reply;
-  if (!Rpc(client, request, sources, reply) || reply.pid <= 0)
+  if (!Rpc(client, header, encoded_params.data(), sources, fds.size(), reply) ||
+      reply.pid <= 0)
     return -1;
   client.children[reply.pid] = {true, -1};
+  PruneClientChildren(client.children);
   return reply.pid;
 }
 
@@ -691,11 +866,11 @@ std::optional<OhosForkChildStatus> GetOhosForkChildStatus(pid_t pid) {
   if (found == client.children.end())
     return std::nullopt;
   if (found->second.running) {
-    Request request;
-    request.operation = Operation::kStatus;
-    request.pid = pid;
+    RequestHeader header;
+    header.operation = Operation::kStatus;
+    header.pid = pid;
     Reply reply;
-    Rpc(client, request, {}, reply);
+    Rpc(client, header, nullptr, nullptr, 0, reply);
   }
   return found->second;
 }
@@ -708,12 +883,12 @@ std::optional<bool> SignalOhosForkChild(pid_t pid, int signal) {
     return std::nullopt;
   if (!found->second.running)
     return found->second.wait_status >= 0;
-  Request request;
-  request.operation = Operation::kSignal;
-  request.pid = pid;
-  request.signal = signal;
+  RequestHeader header;
+  header.operation = Operation::kSignal;
+  header.pid = pid;
+  header.signal = signal;
   Reply reply;
-  bool ok = Rpc(client, request, {}, reply);
+  bool ok = Rpc(client, header, nullptr, nullptr, 0, reply);
   return ok || (!found->second.running && found->second.wait_status >= 0);
 }
 

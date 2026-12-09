@@ -2,7 +2,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 #include "ui/ozone/platform/ohos/ohos_video_vulkan.h"
+#include <algorithm>
 #include <atomic>
+#include <optional>
 #include <native_buffer/native_buffer.h>
 #include <vulkan/vulkan.h>
 #include <vulkan/vulkan_ohos.h>
@@ -19,6 +21,28 @@ using GetProperties = PFN_vkGetNativeBufferPropertiesOHOS;
 GetProperties GetQuery(VkDevice device) {
   return reinterpret_cast<GetProperties>(
       vkGetDeviceProcAddr(device, "vkGetNativeBufferPropertiesOHOS"));
+}
+
+std::optional<uint32_t> SelectNativeBufferMemoryType(
+    gpu::VulkanDeviceQueue* queue,
+    uint32_t memory_type_bits) {
+  VkPhysicalDeviceMemoryProperties memory_properties{};
+  vkGetPhysicalDeviceMemoryProperties(queue->GetVulkanPhysicalDevice(),
+                                      &memory_properties);
+  const uint32_t count =
+      std::min<uint32_t>(memory_properties.memoryTypeCount, 32u);
+  std::optional<uint32_t> fallback;
+  for (uint32_t i = 0; i < count; ++i) {
+    if (!(memory_type_bits & (1u << i)))
+      continue;
+    if (memory_properties.memoryTypes[i].propertyFlags &
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) {
+      return i;
+    }
+    if (!fallback)
+      fallback = i;
+  }
+  return fallback;
 }
 }  // namespace
 
@@ -50,6 +74,8 @@ std::unique_ptr<gpu::VulkanImage> ImportOhosOffscreenVulkan(
     format = viz::SinglePlaneFormat::kRGBA_8888;
   else if (prefix[8] == NATIVEBUFFER_PIXEL_FMT_BGRA_8888)
     format = viz::SinglePlaneFormat::kBGRA_8888;
+  else if (prefix[8] == NATIVEBUFFER_PIXEL_FMT_RGBA_1010102)
+    format = viz::SinglePlaneFormat::kRGBA_1010102;
   else if (prefix[8] == NATIVEBUFFER_PIXEL_FMT_RGBA16_FLOAT)
     format = viz::SinglePlaneFormat::kRGBA_F16;
   else
@@ -66,8 +92,10 @@ std::unique_ptr<gpu::VulkanImage> ImportOhosOffscreenVulkan(
     return nullptr;
   const auto format = pixmap->GetSharedImageFormat();
   const bool bgra = format == viz::SinglePlaneFormat::kBGRA_8888;
+  const bool rgba10 = format == viz::SinglePlaneFormat::kRGBA_1010102;
   const bool half_float = format == viz::SinglePlaneFormat::kRGBA_F16;
-  if (!bgra && !half_float && format != viz::SinglePlaneFormat::kRGBA_8888)
+  if (!bgra && !rgba10 && !half_float &&
+      format != viz::SinglePlaneFormat::kRGBA_8888)
     return nullptr;
   const auto size = pixmap->GetBufferSize();
   if (size.IsEmpty() || size.width() > 8192 || size.height() > 8192)
@@ -79,11 +107,14 @@ std::unique_ptr<gpu::VulkanImage> ImportOhosOffscreenVulkan(
   OH_NativeBuffer_GetConfig(native, &config);
   const int native_format =
       half_float ? NATIVEBUFFER_PIXEL_FMT_RGBA16_FLOAT
-                 : bgra ? NATIVEBUFFER_PIXEL_FMT_BGRA_8888
-                        : NATIVEBUFFER_PIXEL_FMT_RGBA_8888;
+                 : rgba10 ? NATIVEBUFFER_PIXEL_FMT_RGBA_1010102
+                          : bgra ? NATIVEBUFFER_PIXEL_FMT_BGRA_8888
+                                 : NATIVEBUFFER_PIXEL_FMT_RGBA_8888;
   const VkFormat vk_format =
       half_float ? VK_FORMAT_R16G16B16A16_SFLOAT
-                 : bgra ? VK_FORMAT_B8G8R8A8_UNORM : VK_FORMAT_R8G8B8A8_UNORM;
+                 : rgba10 ? VK_FORMAT_A2B10G10R10_UNORM_PACK32
+                          : bgra ? VK_FORMAT_B8G8R8A8_UNORM
+                                 : VK_FORMAT_R8G8B8A8_UNORM;
   if (config.width != size.width() || config.height != size.height() ||
       config.format != native_format)
     return nullptr;
@@ -111,8 +142,8 @@ std::unique_ptr<gpu::VulkanImage> ImportOhosOffscreenVulkan(
   external.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OH_NATIVE_BUFFER_BIT_OHOS;
   VkImageCreateInfo create{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
   create.pNext = &external;
-  // RGBA8/BGRA8 permit linear/sRGB view reinterpretation; RGBA16F has one format.
-  create.flags = half_float ? 0 : VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+  // RGBA8/BGRA8 permit linear/sRGB view reinterpretation; F16/1010102 do not.
+  create.flags = (half_float || rgba10) ? 0 : VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
   create.imageType = VK_IMAGE_TYPE_2D;
   create.format = vk_format;
   create.extent = {static_cast<uint32_t>(size.width()),
@@ -120,9 +151,16 @@ std::unique_ptr<gpu::VulkanImage> ImportOhosOffscreenVulkan(
   create.mipLevels = create.arrayLayers = 1;
   create.samples = VK_SAMPLE_COUNT_1_BIT;
   create.tiling = VK_IMAGE_TILING_OPTIMAL;
-  create.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
-                 VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
-                 VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+  create.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+  if (format_properties.formatFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) {
+    create.usage |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+  }
+  if (format_properties.formatFeatures & VK_FORMAT_FEATURE_TRANSFER_SRC_BIT) {
+    create.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+  }
+  if (format_properties.formatFeatures & VK_FORMAT_FEATURE_TRANSFER_DST_BIT) {
+    create.usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+  }
   create.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
   create.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
   VkImage image = VK_NULL_HANDLE;
@@ -136,9 +174,14 @@ std::unique_ptr<gpu::VulkanImage> ImportOhosOffscreenVulkan(
     LOG(ERROR) << "OHOS offscreen Vulkan: image creation failed " << result;
     return nullptr;
   }
-  uint32_t type = 0;
-  while (!(properties.memoryTypeBits & (1u << type)))
-    ++type;
+  const std::optional<uint32_t> type =
+      SelectNativeBufferMemoryType(queue, properties.memoryTypeBits);
+  if (!type) {
+    LOG(ERROR) << "OHOS offscreen Vulkan: no valid memory type for bits 0x"
+               << std::hex << properties.memoryTypeBits;
+    vkDestroyImage(device, image, nullptr);
+    return nullptr;
+  }
   VkImportNativeBufferInfoOHOS import{
       VK_STRUCTURE_TYPE_IMPORT_NATIVE_BUFFER_INFO_OHOS};
   import.buffer = native;
@@ -149,7 +192,7 @@ std::unique_ptr<gpu::VulkanImage> ImportOhosOffscreenVulkan(
   VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
   allocate.pNext = &dedicated;
   allocate.allocationSize = properties.allocationSize;
-  allocate.memoryTypeIndex = type;
+  allocate.memoryTypeIndex = *type;
   VkDeviceMemory memory = VK_NULL_HANDLE;
   result = vkAllocateMemory(device, &allocate, nullptr, &memory);
   if (result == VK_SUCCESS)
@@ -163,7 +206,7 @@ std::unique_ptr<gpu::VulkanImage> ImportOhosOffscreenVulkan(
   }
   auto imported = gpu::VulkanImage::Create(
       queue, image, memory, size, create.format, create.tiling,
-      properties.allocationSize, type, create.usage, create.flags);
+      properties.allocationSize, *type, create.usage, create.flags);
   imported->set_queue_family_index(VK_QUEUE_FAMILY_FOREIGN_EXT);
   imported->set_native_pixmap(std::move(pixmap));
   return imported;
@@ -255,6 +298,19 @@ std::unique_ptr<gpu::VulkanImage> ImportOhosVideoVulkan(
                  << "," << components.b << "," << components.a
                  << " features=" << native_format.formatFeatures;
   }
+  // Reject arbitrary component swizzles that VulkanYCbCrInfo cannot represent.
+  const auto& components = native_format.samplerYcbcrConversionComponents;
+  if ((components.r != VK_COMPONENT_SWIZZLE_IDENTITY &&
+       components.r != VK_COMPONENT_SWIZZLE_R) ||
+      (components.g != VK_COMPONENT_SWIZZLE_IDENTITY &&
+       components.g != VK_COMPONENT_SWIZZLE_G) ||
+      (components.b != VK_COMPONENT_SWIZZLE_IDENTITY &&
+       components.b != VK_COMPONENT_SWIZZLE_B) ||
+      (components.a != VK_COMPONENT_SWIZZLE_IDENTITY &&
+       components.a != VK_COMPONENT_SWIZZLE_A)) {
+    LOG(ERROR) << "OHOS video Vulkan: unsupported component swizzle";
+    return nullptr;
+  }
   // Check the native allocation's actual precision before handing it to Skia.
   if (native_format.format != VK_FORMAT_UNDEFINED &&
       native_format.format != expected_format) {
@@ -286,8 +342,10 @@ std::unique_ptr<gpu::VulkanImage> ImportOhosVideoVulkan(
   create.tiling = VK_IMAGE_TILING_OPTIMAL;
   create.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
   if (create.format != VK_FORMAT_UNDEFINED) {
-    create.usage |=
-        VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (native_format.formatFeatures & VK_FORMAT_FEATURE_TRANSFER_SRC_BIT)
+      create.usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    if (native_format.formatFeatures & VK_FORMAT_FEATURE_TRANSFER_DST_BIT)
+      create.usage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
   }
   create.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
   create.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -303,9 +361,14 @@ std::unique_ptr<gpu::VulkanImage> ImportOhosVideoVulkan(
                << " format=" << native_format.format;
     return nullptr;
   }
-  uint32_t type = 0;
-  while (!(properties.memoryTypeBits & (1u << type)))
-    ++type;
+  const std::optional<uint32_t> type =
+      SelectNativeBufferMemoryType(queue, properties.memoryTypeBits);
+  if (!type) {
+    LOG(ERROR) << "OHOS video Vulkan: no valid memory type for bits 0x"
+               << std::hex << properties.memoryTypeBits;
+    vkDestroyImage(device, image, nullptr);
+    return nullptr;
+  }
   VkImportNativeBufferInfoOHOS import{
       VK_STRUCTURE_TYPE_IMPORT_NATIVE_BUFFER_INFO_OHOS};
   import.buffer = native;
@@ -316,7 +379,7 @@ std::unique_ptr<gpu::VulkanImage> ImportOhosVideoVulkan(
   VkMemoryAllocateInfo allocate{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
   allocate.pNext = &dedicated;
   allocate.allocationSize = properties.allocationSize;
-  allocate.memoryTypeIndex = type;
+  allocate.memoryTypeIndex = *type;
   VkDeviceMemory memory = VK_NULL_HANDLE;
   result = vkAllocateMemory(device, &allocate, nullptr, &memory);
   if (result == VK_SUCCESS)
@@ -330,13 +393,20 @@ std::unique_ptr<gpu::VulkanImage> ImportOhosVideoVulkan(
   }
   auto imported = gpu::VulkanImage::Create(
       queue, image, memory, size, create.format, create.tiling,
-      properties.allocationSize, type, create.usage, 0);
+      properties.allocationSize, *type, create.usage, 0);
   imported->set_queue_family_index(VK_QUEUE_FAMILY_FOREIGN_EXT);
   auto model = native_format.suggestedYcbcrModel;
+  if (model < VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_709 ||
+      model > VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_2020) {
+    model = VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_709;
+  }
   if (color_space.GetMatrixID() == gfx::ColorSpace::MatrixID::BT2020_NCL)
     model = VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_2020;
   else if (color_space.GetMatrixID() == gfx::ColorSpace::MatrixID::BT709)
     model = VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_709;
+  else if (color_space.GetMatrixID() == gfx::ColorSpace::MatrixID::SMPTE170M ||
+           color_space.GetMatrixID() == gfx::ColorSpace::MatrixID::BT470BG)
+    model = VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_601;
   auto range = color_space.GetRangeID() == gfx::ColorSpace::RangeID::FULL
                    ? VK_SAMPLER_YCBCR_RANGE_ITU_FULL
                    : VK_SAMPLER_YCBCR_RANGE_ITU_NARROW;

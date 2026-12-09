@@ -11,6 +11,7 @@
 #include <multimedia/player_framework/native_avformat.h>
 
 #include <array>
+#include <cstdint>
 #include <utility>
 #include <vector>
 
@@ -27,6 +28,7 @@
 #include "media/base/audio_codecs.h"
 #include "media/base/decrypt_config.h"
 #include "media/base/limits.h"
+#include "media/base/timestamp_constants.h"
 #include "media/base/waiting.h"
 #include "media/gpu/ohos/ohos_cenc_info.h"
 #include "media/gpu/ohos/ohos_codec_util.h"
@@ -34,10 +36,6 @@
 namespace media {
 
 namespace {
-
-// Decode callbacks complete as soon as a buffer is inside the codec, so this
-// only bounds how far the demuxer can run ahead of free codec input slots.
-constexpr size_t kMaxPendingDecodes = 4;
 
 int32_t ReadIntOr(OH_AVFormat* format, const char* key, int32_t fallback) {
   int32_t value = 0;
@@ -49,8 +47,10 @@ int32_t ReadIntOr(OH_AVFormat* format, const char* key, int32_t fallback) {
 
 // The system's channel bits are FFmpeg's (front left 1 << 0, front right
 // 1 << 1, ... side right 1 << 10), so the common layouts map one to one.
-// Anything else is taken as the usual layout for its channel count.
-ChannelLayout ChannelLayoutFromOhos(int64_t mask, int channels) {
+// Anything else preserves the valid config layout or falls back cleanly.
+ChannelLayout ChannelLayoutFromOhos(int64_t mask,
+                                    int channels,
+                                    ChannelLayout config_layout) {
   struct Entry {
     uint64_t mask;
     ChannelLayout layout;
@@ -79,25 +79,62 @@ ChannelLayout ChannelLayoutFromOhos(int64_t mask, int channels) {
       {kFL | kFR | kFC | kLFE | kBL | kBR, CHANNEL_LAYOUT_5_1_BACK},
       {kFL | kFR | kFC | kLFE | kBL | kBR | kSL | kSR, CHANNEL_LAYOUT_7_1},
   });
-  for (const Entry& entry : kLayouts) {
-    if (static_cast<uint64_t>(mask) == entry.mask &&
-        ChannelLayoutToChannelCount(entry.layout) == channels) {
-      return entry.layout;
+  if (mask > 0) {
+    for (const Entry& entry : kLayouts) {
+      if (static_cast<uint64_t>(mask) == entry.mask &&
+          ChannelLayoutToChannelCount(entry.layout) == channels) {
+        return entry.layout;
+      }
     }
+  } else if (config_layout != CHANNEL_LAYOUT_UNSUPPORTED &&
+             config_layout != CHANNEL_LAYOUT_DISCRETE &&
+             ChannelLayoutToChannelCount(config_layout) == channels) {
+    return config_layout;
   }
   return GuessChannelLayout(channels);
 }
 
 std::optional<SampleFormat> SampleFormatFromOhos(int32_t format) {
   switch (format) {
+    case SAMPLE_U8:
+      return kSampleFormatU8;
     case SAMPLE_S16LE:
       return kSampleFormatS16;
+    case SAMPLE_S24LE:
     case SAMPLE_S32LE:
       return kSampleFormatS32;
     case SAMPLE_F32LE:
       return kSampleFormatF32;
+    case SAMPLE_U8P:
+      return kSampleFormatPlanarU8;
+    case SAMPLE_S16P:
+      return kSampleFormatPlanarS16;
+    case SAMPLE_S32P:
+      return kSampleFormatPlanarS32;
+    case SAMPLE_F32P:
+      return kSampleFormatPlanarF32;
     default:
       return std::nullopt;
+  }
+}
+
+size_t OhosSourceBytesPerSample(int32_t raw_format,
+                                SampleFormat chromium_format) {
+  if (raw_format == SAMPLE_S24LE) {
+    return 3u;
+  }
+  return static_cast<size_t>(SampleFormatToBytesPerChannel(chromium_format));
+}
+
+bool IsOhosPlanarFormat(int32_t raw_format) {
+  switch (raw_format) {
+    case SAMPLE_U8P:
+    case SAMPLE_S16P:
+    case SAMPLE_S32P:
+    case SAMPLE_F32P:
+      return true;
+    default:
+      return false;
   }
 }
 
@@ -191,7 +228,9 @@ void OhosAudioDecoder::Initialize(const AudioDecoderConfig& config,
   output_cb_ = output_cb;
   waiting_cb_ = waiting_cb;
   output_format_.reset();
-  timestamp_helper_.reset();
+  discard_helper_.reset();
+  discard_sample_rate_ = 0;
+  input_time_infos_.clear();
   logged_first_output_ = false;
   waiting_for_key_ = false;
   cdm_event_registration_.reset();
@@ -221,8 +260,7 @@ void OhosAudioDecoder::Decode(scoped_refptr<DecoderBuffer> buffer,
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   DecodeCB bound_decode_cb =
       base::BindPostTaskToCurrentDefault(std::move(decode_cb));
-  if (state_ == State::kError || state_ == State::kUninitialized ||
-      pending_decodes_.size() >= kMaxPendingDecodes) {
+  if (state_ == State::kError || state_ == State::kUninitialized) {
     std::move(bound_decode_cb)
         .Run(state_ == State::kUninitialized
                  ? DecoderStatus::Codes::kNotInitialized
@@ -248,8 +286,9 @@ void OhosAudioDecoder::Reset(base::OnceClosure closure) {
 }
 
 bool OhosAudioDecoder::NeedsBitstreamConversion() const {
-  // AAC goes in as ADTS, as Android's MediaCodecAudioDecoder has it.
-  return config_.codec() == AudioCodec::kAAC;
+  // Standard AAC goes in as ADTS; xHE-AAC uses raw access units (not ADTS).
+  return config_.codec() == AudioCodec::kAAC &&
+         config_.profile() != AudioCodecProfile::kXHE_AAC;
 }
 
 bool OhosAudioDecoder::IsPlatformDecoder() const {
@@ -270,12 +309,33 @@ void OhosAudioDecoder::OnCodecErrorThunk(OH_AVCodec* codec,
 void OhosAudioDecoder::OnStreamChangedThunk(OH_AVCodec* codec,
                                             OH_AVFormat* format,
                                             void* user_data) {
-  // `format` is only valid during this call; the new format is read back
-  // through OH_AudioCodec_GetOutputDescription() on the decoder sequence.
+  RawOutputFormatSnapshot snapshot;
+  if (format) {
+    int32_t int_val = 0;
+    if (OH_AVFormat_GetIntValue(format, OH_MD_KEY_AUD_SAMPLE_RATE, &int_val) &&
+        int_val > 0) {
+      snapshot.sample_rate = int_val;
+    }
+    if (OH_AVFormat_GetIntValue(format, OH_MD_KEY_AUD_CHANNEL_COUNT,
+                                &int_val) &&
+        int_val > 0) {
+      snapshot.channels = int_val;
+    }
+    if (OH_AVFormat_GetIntValue(format, OH_MD_KEY_AUDIO_SAMPLE_FORMAT,
+                                &int_val)) {
+      snapshot.sample_format = int_val;
+    }
+    int64_t mask = 0;
+    if (OH_AVFormat_GetLongValue(format, OH_MD_KEY_CHANNEL_LAYOUT, &mask) &&
+        mask > 0) {
+      snapshot.channel_layout = mask;
+    }
+  }
   auto* relay = static_cast<CallbackRelay*>(user_data);
   relay->task_runner->PostTask(
       FROM_HERE, base::BindOnce(&OhosAudioDecoder::OnStreamChanged,
-                                relay->decoder, relay->generation.load()));
+                                relay->decoder, relay->generation.load(),
+                                snapshot));
 }
 
 // static
@@ -307,17 +367,30 @@ void OhosAudioDecoder::OnCodecError(uint32_t generation, int32_t error_code) {
   if (generation != generation_) {
     return;
   }
+  if (cdm_context_ && error_code == AV_ERR_DRM_DECRYPT_FAILED) {
+    if (!waiting_for_key_) {
+      waiting_for_key_ = true;
+      waiting_cb_.Run(WaitingReason::kNoDecryptionKey);
+    }
+    return;
+  }
   MEDIA_LOG(ERROR, media_log_) << "AVCodecKit audio decoder error "
                                << error_code;
   EnterErrorState("codec reported an error");
 }
 
-void OhosAudioDecoder::OnStreamChanged(uint32_t generation) {
+void OhosAudioDecoder::OnStreamChanged(uint32_t generation,
+                                       RawOutputFormatSnapshot snapshot) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   if (generation != generation_) {
     return;
   }
   output_format_.reset();
+  if (!UpdateOutputFormat(&snapshot)) {
+    // Fall back to GetOutputDescription() when the first buffer arrives if
+    // the stream-changed format only carried partial fields.
+    output_format_.reset();
+  }
 }
 
 void OhosAudioDecoder::OnNeedInputBuffer(uint32_t generation,
@@ -346,30 +419,61 @@ void OhosAudioDecoder::OnNewOutputBuffer(uint32_t generation,
     return;
   }
 
-  if (attr.flags & AVCODEC_BUFFER_FLAGS_EOS) {
-    OH_AudioCodec_FreeOutputBuffer(codec_.get(), output.index);
-    if (state_ != State::kDraining) {
-      return;
+  const bool is_eos = (attr.flags & AVCODEC_BUFFER_FLAGS_EOS) != 0;
+  scoped_refptr<AudioBuffer> audio_buffer;
+  bool copy_failed = false;
+  if (state_ != State::kError && attr.size > 0 &&
+      !(attr.flags & AVCODEC_BUFFER_FLAGS_CODEC_DATA)) {
+    audio_buffer = CopyOutput(attr, output.buffer);
+    if (!audio_buffer) {
+      copy_failed = true;
     }
-    // The codec takes no input after end of stream; restart it so decoding
-    // can go on without a Reset(), as the AudioDecoder contract allows.
-    if (!FlushAndRestartCodec()) {
-      EnterErrorState("restart after end of stream failed");
-      return;
-    }
-    state_ = State::kDecoding;
-    std::move(eos_decode_cb_).Run(DecoderStatus::Codes::kOk);
-    PumpInput();
+  }
+
+  // Always return the output buffer before invoking any client callback, which
+  // may re-entrantly Reset(), re-Initialize(), or destroy `this`.
+  OH_AudioCodec_FreeOutputBuffer(codec_.get(), output.index);
+
+  if (copy_failed) {
     return;
   }
 
-  if (state_ != State::kError && attr.size > 0 &&
-      !(attr.flags & AVCODEC_BUFFER_FLAGS_CODEC_DATA)) {
-    DeliverOutput(attr, output.buffer);
+  const auto weak_this = weak_factory_.GetWeakPtr();
+  if (audio_buffer) {
+    EnsureDiscardHelper();
+    AudioDiscardHelper::TimeInfo time_info;
+    if (!input_time_infos_.empty()) {
+      time_info = input_time_infos_.front();
+      input_time_infos_.pop_front();
+    } else {
+      time_info = {base::Microseconds(attr.pts), kNoTimestamp, std::nullopt};
+    }
+    if (discard_helper_->ProcessBuffers(time_info, audio_buffer.get())) {
+      output_cb_.Run(std::move(audio_buffer));
+      if (!weak_this || generation != generation_ || state_ == State::kError) {
+        return;
+      }
+    }
   }
-  if (codec_) {
-    OH_AudioCodec_FreeOutputBuffer(codec_.get(), output.index);
+
+  if (is_eos) {
+    OnDrainComplete();
   }
+}
+
+void OhosAudioDecoder::OnDrainComplete() {
+  if (state_ != State::kDraining) {
+    return;
+  }
+  // The codec takes no input after end of stream; restart it so decoding
+  // can go on without a Reset(), as the AudioDecoder contract allows.
+  if (!FlushAndRestartCodec()) {
+    EnterErrorState("restart after end of stream failed");
+    return;
+  }
+  state_ = State::kDecoding;
+  std::move(eos_decode_cb_).Run(DecoderStatus::Codes::kOk);
+  PumpInput();
 }
 
 bool OhosAudioDecoder::CreateCodec(const char* mime) {
@@ -415,12 +519,12 @@ bool OhosAudioDecoder::CreateCodec(const char* mime) {
                               SAMPLE_S16LE);
     }
     if (config_.codec() == AudioCodec::kAAC) {
-      // Samples come with ADTS headers (NeedsBitstreamConversion()), except
-      // xHE-AAC, which ADTS cannot describe; the AudioSpecificConfig is
-      // passed either way.
-      OH_AVFormat_SetIntValue(
-          format.get(), OH_MD_KEY_AAC_IS_ADTS,
-          config_.profile() == AudioCodecProfile::kXHE_AAC ? 0 : 1);
+      // Standard AAC receives ADTS frames (NeedsBitstreamConversion()), whereas
+      // xHE-AAC receives raw USAC access units + AudioSpecificConfig (note:
+      // OH_MD_KEY_AAC_IS_ADTS=0 specifies LATM, so omit it for xHE-AAC).
+      if (config_.profile() != AudioCodecProfile::kXHE_AAC) {
+        OH_AVFormat_SetIntValue(format.get(), OH_MD_KEY_AAC_IS_ADTS, 1);
+      }
       std::vector<uint8_t> extra_data = config_.extra_data();
       if (!extra_data.empty()) {
         OH_AVFormat_SetBuffer(format.get(), OH_MD_KEY_CODEC_CONFIG,
@@ -457,10 +561,10 @@ bool OhosAudioDecoder::CreateCodec(const char* mime) {
     MEDIA_LOG(ERROR, media_log_) << "OH_AudioCodec_Prepare/Start failed";
     return false;
   }
-  LOG(WARNING) << "OHOS audio decoder: " << GetCodecName(config_.codec())
-               << " " << config_.channels() << " ch "
-               << config_.samples_per_second() << " Hz on the system decoder"
-               << (cdm_context_ ? ", decrypting" : "");
+  VLOG(1) << "OHOS audio decoder: " << GetCodecName(config_.codec()) << " "
+          << config_.channels() << " ch " << config_.samples_per_second()
+          << " Hz on the system decoder"
+          << (cdm_context_ ? ", decrypting" : "");
   return true;
 }
 
@@ -469,9 +573,12 @@ void OhosAudioDecoder::DestroyCodec() {
   // codec are ignored even if a new codec reuses their indices.
   ++generation_;
   free_inputs_.clear();
+  input_time_infos_.clear();
   codec_.reset();
   relay_.reset();
   output_format_.reset();
+  discard_helper_.reset();
+  discard_sample_rate_ = 0;
 }
 
 bool OhosAudioDecoder::FlushAndRestartCodec() {
@@ -486,7 +593,12 @@ bool OhosAudioDecoder::FlushAndRestartCodec() {
   ++generation_;
   relay_->generation.store(generation_);
   free_inputs_.clear();
-  timestamp_helper_.reset();
+  input_time_infos_.clear();
+  if (discard_helper_) {
+    const int rate = output_format_ ? output_format_->sample_rate
+                                    : config_.samples_per_second();
+    discard_helper_->Reset(ScaledCodecDelayFrames(rate));
+  }
   return OH_AudioCodec_Start(codec_.get()) == AV_ERR_OK;
 }
 
@@ -502,12 +614,22 @@ void OhosAudioDecoder::PumpInput() {
       }
       return;
     }
+    const PendingDecode& pending_ref = pending_decodes_.front();
+    const CodecBuffer& input_ref = free_inputs_.front();
+    const QueueResult result = QueueInput(input_ref, *pending_ref.buffer);
+    if (result == QueueResult::kNoKey) {
+      if (!waiting_for_key_) {
+        waiting_for_key_ = true;
+        waiting_cb_.Run(WaitingReason::kNoDecryptionKey);
+      }
+      return;
+    }
+
     PendingDecode pending = std::move(pending_decodes_.front());
     pending_decodes_.pop_front();
-    CodecBuffer input = free_inputs_.front();
     free_inputs_.pop_front();
 
-    if (!QueueInput(input, *pending.buffer)) {
+    if (result == QueueResult::kError) {
       std::move(pending.decode_cb)
           .Run(DecoderStatus::Codes::kPlatformDecodeFailure);
       EnterErrorState("could not queue input");
@@ -518,12 +640,15 @@ void OhosAudioDecoder::PumpInput() {
       eos_decode_cb_ = std::move(pending.decode_cb);
       return;
     }
+    input_time_infos_.push_back(
+        AudioDiscardHelper::TimeInfo::FromBuffer(*pending.buffer));
     std::move(pending.decode_cb).Run(DecoderStatus::Codes::kOk);
   }
 }
 
-bool OhosAudioDecoder::QueueInput(const CodecBuffer& input,
-                                  const DecoderBuffer& buffer) {
+OhosAudioDecoder::QueueResult OhosAudioDecoder::QueueInput(
+    const CodecBuffer& input,
+    const DecoderBuffer& buffer) {
   OH_AVCodecBufferAttr attr = {};
   if (buffer.end_of_stream()) {
     attr.flags = AVCODEC_BUFFER_FLAGS_EOS;
@@ -535,7 +660,7 @@ bool OhosAudioDecoder::QueueInput(const CodecBuffer& input,
       MEDIA_LOG(ERROR, media_log_)
           << "Audio input of " << buffer.size()
           << " bytes does not fit a codec buffer of " << capacity;
-      return false;
+      return QueueResult::kError;
     }
     // SAFETY: AVCodecKit guarantees `capacity` bytes at `address` for as long
     // as the index is not pushed back.
@@ -549,21 +674,18 @@ bool OhosAudioDecoder::QueueInput(const CodecBuffer& input,
     if (cdm_context_ && !AttachOhosCencInfo(buffer.decrypt_config(),
                                             buffer.size(), input.buffer)) {
       MEDIA_LOG(ERROR, media_log_) << "Unsupported audio encryption layout";
-      return false;
-    }
-    if (!timestamp_helper_) {
-      timestamp_sample_rate_ = output_format_ ? output_format_->sample_rate
-                                              : config_.samples_per_second();
-      timestamp_helper_ =
-          std::make_unique<AudioTimestampHelper>(timestamp_sample_rate_);
-      timestamp_helper_->SetBaseTimestamp(buffer.timestamp());
+      return QueueResult::kError;
     }
   }
   if (OH_AVBuffer_SetBufferAttr(input.buffer, &attr) != AV_ERR_OK) {
-    return false;
+    return QueueResult::kError;
   }
-  return OH_AudioCodec_PushInputBuffer(codec_.get(), input.index) ==
-         AV_ERR_OK;
+  const OH_AVErrCode status =
+      OH_AudioCodec_PushInputBuffer(codec_.get(), input.index);
+  if (status == AV_ERR_DRM_DECRYPT_FAILED && cdm_context_) {
+    return QueueResult::kNoKey;
+  }
+  return status == AV_ERR_OK ? QueueResult::kOk : QueueResult::kError;
 }
 
 void OhosAudioDecoder::OnCdmEvent(CdmContext::Event event) {
@@ -576,52 +698,87 @@ void OhosAudioDecoder::OnCdmEvent(CdmContext::Event event) {
   PumpInput();
 }
 
-bool OhosAudioDecoder::UpdateOutputFormat() {
-  ScopedOhosAVFormat format(OH_AudioCodec_GetOutputDescription(codec_.get()));
+size_t OhosAudioDecoder::ScaledCodecDelayFrames(int sample_rate) const {
+  if (config_.codec_delay() <= 0 || config_.samples_per_second() <= 0 ||
+      sample_rate <= 0) {
+    return 0;
+  }
+  base::CheckedNumeric<int64_t> scaled = config_.codec_delay();
+  scaled *= sample_rate;
+  scaled /= config_.samples_per_second();
+  int64_t frames = 0;
+  return (scaled.AssignIfValid(&frames) && frames > 0)
+             ? static_cast<size_t>(frames)
+             : 0;
+}
+
+void OhosAudioDecoder::EnsureDiscardHelper() {
+  const int sample_rate = output_format_ ? output_format_->sample_rate
+                                         : config_.samples_per_second();
+  if (!discard_helper_ || discard_sample_rate_ != sample_rate) {
+    discard_sample_rate_ = sample_rate;
+    discard_helper_ = std::make_unique<AudioDiscardHelper>(
+        sample_rate, /*decoder_delay=*/0, /*delayed_discard=*/false);
+    discard_helper_->Reset(ScaledCodecDelayFrames(sample_rate));
+  }
+}
+
+bool OhosAudioDecoder::UpdateOutputFormat(
+    const RawOutputFormatSnapshot* snapshot) {
+  ScopedOhosAVFormat format;
+  auto need_desc = [&]() -> OH_AVFormat* {
+    if (!format && codec_) {
+      format.reset(OH_AudioCodec_GetOutputDescription(codec_.get()));
+    }
+    return format.get();
+  };
   const int channels =
-      ReadIntOr(format.get(), OH_MD_KEY_AUD_CHANNEL_COUNT, config_.channels());
-  const int sample_rate = ReadIntOr(format.get(), OH_MD_KEY_AUD_SAMPLE_RATE,
-                                    config_.samples_per_second());
+      (snapshot && snapshot->channels)
+          ? *snapshot->channels
+          : ReadIntOr(need_desc(), OH_MD_KEY_AUD_CHANNEL_COUNT,
+                      config_.channels());
+  const int sample_rate =
+      (snapshot && snapshot->sample_rate)
+          ? *snapshot->sample_rate
+          : ReadIntOr(need_desc(), OH_MD_KEY_AUD_SAMPLE_RATE,
+                      config_.samples_per_second());
   int32_t raw_format = SAMPLE_S16LE;
-  if (format) {
-    OH_AVFormat_GetIntValue(format.get(), OH_MD_KEY_AUDIO_SAMPLE_FORMAT,
-                            &raw_format);
+  if (snapshot && snapshot->sample_format) {
+    raw_format = *snapshot->sample_format;
+  } else if (OH_AVFormat* desc = need_desc()) {
+    OH_AVFormat_GetIntValue(desc, OH_MD_KEY_AUDIO_SAMPLE_FORMAT, &raw_format);
   }
   const std::optional<SampleFormat> sample_format =
       SampleFormatFromOhos(raw_format);
   int64_t mask = 0;
-  if (format) {
-    OH_AVFormat_GetLongValue(format.get(), OH_MD_KEY_CHANNEL_LAYOUT, &mask);
+  if (snapshot && snapshot->channel_layout) {
+    mask = *snapshot->channel_layout;
+  } else if (OH_AVFormat* desc = need_desc()) {
+    OH_AVFormat_GetLongValue(desc, OH_MD_KEY_CHANNEL_LAYOUT, &mask);
   }
   if (!sample_format || channels <= 0 || channels > limits::kMaxChannels ||
       sample_rate < limits::kMinSampleRate ||
       sample_rate > limits::kMaxSampleRate) {
-    MEDIA_LOG(ERROR, media_log_)
-        << "Unusable audio decoder output: format " << raw_format << ", "
-        << channels << " ch, " << sample_rate << " Hz";
+    if (!snapshot) {
+      MEDIA_LOG(ERROR, media_log_)
+          << "Unusable audio decoder output: format " << raw_format << ", "
+          << channels << " ch, " << sample_rate << " Hz";
+    }
     return false;
   }
-  output_format_ = OutputFormat{*sample_format,
-                                ChannelLayoutFromOhos(mask, channels),
-                                channels, sample_rate};
-  if (timestamp_helper_ &&
-      timestamp_sample_rate_ != output_format_->sample_rate) {
-    // The first output may report another rate than the container did;
-    // timestamps run on from the same base at the rate actually produced.
-    const base::TimeDelta base = timestamp_helper_->GetTimestamp();
-    timestamp_helper_ =
-        std::make_unique<AudioTimestampHelper>(output_format_->sample_rate);
-    timestamp_helper_->SetBaseTimestamp(base);
-    timestamp_sample_rate_ = output_format_->sample_rate;
-  }
+  output_format_ = OutputFormat{
+      *sample_format,
+      ChannelLayoutFromOhos(mask, channels, config_.channel_layout()),
+      channels, sample_rate, raw_format};
   return true;
 }
 
-void OhosAudioDecoder::DeliverOutput(const OH_AVCodecBufferAttr& attr,
-                                     OH_AVBuffer* buffer) {
+scoped_refptr<AudioBuffer> OhosAudioDecoder::CopyOutput(
+    const OH_AVCodecBufferAttr& attr,
+    OH_AVBuffer* buffer) {
   if (!output_format_ && !UpdateOutputFormat()) {
     EnterErrorState("unusable output format");
-    return;
+    return nullptr;
   }
   const OutputFormat& out = *output_format_;
   uint8_t* address = OH_AVBuffer_GetAddr(buffer);
@@ -631,46 +788,70 @@ void OhosAudioDecoder::DeliverOutput(const OH_AVCodecBufferAttr& attr,
   if (!address || capacity <= 0 || attr.offset < 0 || !end.IsValid() ||
       end.ValueOrDie() > static_cast<size_t>(capacity)) {
     EnterErrorState("output buffer out of range");
-    return;
+    return nullptr;
   }
+  const size_t source_bytes_per_sample =
+      OhosSourceBytesPerSample(out.raw_ohos_format, out.sample_format);
   const size_t bytes_per_frame =
-      static_cast<size_t>(SampleFormatToBytesPerChannel(out.sample_format)) *
-      static_cast<size_t>(out.channels);
+      source_bytes_per_sample * static_cast<size_t>(out.channels);
   const size_t frames = static_cast<size_t>(attr.size) / bytes_per_frame;
   if (frames == 0) {
-    return;
+    return nullptr;
   }
   // SAFETY: AVCodecKit guarantees `capacity` bytes at `address` until the
-  // output index is freed, which happens after this copy.
+  // output index is freed, which happens right after this copy.
   auto data =
       UNSAFE_BUFFERS(base::span(address, static_cast<size_t>(capacity)))
           .subspan(static_cast<size_t>(attr.offset), frames * bytes_per_frame);
 
-  if (!timestamp_helper_) {
-    // Output without input since the last reset: start from the codec's own
-    // time rather than from zero.
-    timestamp_sample_rate_ = out.sample_rate;
-    timestamp_helper_ =
-        std::make_unique<AudioTimestampHelper>(timestamp_sample_rate_);
-    timestamp_helper_->SetBaseTimestamp(base::Microseconds(attr.pts));
+  scoped_refptr<AudioBuffer> audio_buffer;
+  const base::TimeDelta raw_pts = base::Microseconds(attr.pts);
+  if (out.raw_ohos_format == SAMPLE_S24LE) {
+    const size_t total_samples = frames * static_cast<size_t>(out.channels);
+    std::vector<int32_t> unpacked(total_samples);
+    for (size_t i = 0; i < total_samples; ++i) {
+      const size_t base_idx = i * 3u;
+      const uint32_t low = static_cast<uint32_t>(data[base_idx]);
+      const uint32_t mid = static_cast<uint32_t>(data[base_idx + 1u]) << 8;
+      const uint32_t high = static_cast<uint32_t>(data[base_idx + 2u]) << 16;
+      // Arithmetic shift aligns 24-bit signed PCM into the top 24 bits of S32.
+      unpacked[i] = static_cast<int32_t>((low | mid | high) << 8);
+    }
+    const std::array<base::span<const uint8_t>, 1> planes = {
+        base::as_byte_span(unpacked)};
+    audio_buffer = AudioBuffer::CopyFrom(
+        kSampleFormatS32, out.channel_layout, out.channels, out.sample_rate,
+        static_cast<int>(frames), planes, raw_pts);
+  } else if (IsOhosPlanarFormat(out.raw_ohos_format)) {
+    const size_t plane_bytes = frames * source_bytes_per_sample;
+    std::vector<base::span<const uint8_t>> planes;
+    planes.reserve(static_cast<size_t>(out.channels));
+    for (int ch = 0; ch < out.channels; ++ch) {
+      planes.push_back(
+          data.subspan(static_cast<size_t>(ch) * plane_bytes, plane_bytes));
+    }
+    audio_buffer = AudioBuffer::CopyFrom(
+        out.sample_format, out.channel_layout, out.channels, out.sample_rate,
+        static_cast<int>(frames), planes, raw_pts);
+  } else {
+    const std::array<base::span<const uint8_t>, 1> planes = {data};
+    audio_buffer = AudioBuffer::CopyFrom(
+        out.sample_format, out.channel_layout, out.channels, out.sample_rate,
+        static_cast<int>(frames), planes, raw_pts);
   }
-  const std::array<base::span<const uint8_t>, 1> planes = {data};
-  scoped_refptr<AudioBuffer> audio_buffer = AudioBuffer::CopyFrom(
-      out.sample_format, out.channel_layout, out.channels, out.sample_rate,
-      static_cast<int>(frames), planes, timestamp_helper_->GetTimestamp());
-  timestamp_helper_->AddFrames(static_cast<int>(frames));
+
   if (!audio_buffer) {
     EnterErrorState("could not copy decoded audio");
-    return;
+    return nullptr;
   }
   if (!logged_first_output_) {
     logged_first_output_ = true;
-    LOG(WARNING) << "OHOS audio decoder: first output "
-                 << SampleFormatToString(out.sample_format) << " "
-                 << ChannelLayoutToString(out.channel_layout) << " "
-                 << out.channels << " ch " << out.sample_rate << " Hz";
+    VLOG(1) << "OHOS audio decoder: first output "
+            << SampleFormatToString(out.sample_format) << " "
+            << ChannelLayoutToString(out.channel_layout) << " "
+            << out.channels << " ch " << out.sample_rate << " Hz";
   }
-  output_cb_.Run(std::move(audio_buffer));
+  return audio_buffer;
 }
 
 void OhosAudioDecoder::EnterErrorState(const char* reason) {

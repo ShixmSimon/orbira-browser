@@ -35,6 +35,18 @@ struct JitStartupResult {
 // Their order matters, just as it does to V8. Unrelated flags are preserved.
 inline bool JitlessRequested(std::string_view flags) {
   bool disabled = false;
+  auto normalized_equals = [](std::string_view token, std::string_view target) {
+    if (token.size() != target.size()) {
+      return false;
+    }
+    for (size_t i = 0; i < token.size(); ++i) {
+      const char c = token[i] == '_' ? '-' : token[i];
+      if (c != target[i]) {
+        return false;
+      }
+    }
+    return true;
+  };
   while (!flags.empty()) {
     const size_t start = flags.find_first_not_of(" ,\t\r\n");
     if (start == std::string_view::npos) {
@@ -42,13 +54,34 @@ inline bool JitlessRequested(std::string_view flags) {
     }
     flags.remove_prefix(start);
     const size_t end = flags.find_first_of(" ,\t\r\n");
-    const std::string_view flag = flags.substr(0, end);
-    if (flag == "--jitless" || flag == "--jitless=true" ||
-        flag == "--jitless=1") {
-      disabled = true;
-    } else if (flag == "--nojitless" || flag == "--no-jitless" ||
-               flag == "--jitless=false" || flag == "--jitless=0") {
-      disabled = false;
+    std::string_view flag = flags.substr(0, end);
+    if (flag == "--") {
+      break;
+    }
+    if (flag.starts_with("--")) {
+      flag.remove_prefix(2);
+    } else if (flag.starts_with("-")) {
+      flag.remove_prefix(1);
+    } else {
+      flag = {};
+    }
+    if (!flag.empty()) {
+      const size_t eq = flag.find('=');
+      const std::string_view name =
+          eq == std::string_view::npos ? flag : flag.substr(0, eq);
+      const std::string_view value =
+          eq == std::string_view::npos ? std::string_view{} : flag.substr(eq + 1);
+      if (normalized_equals(name, "jitless")) {
+        if (eq == std::string_view::npos || value == "true" || value == "1") {
+          disabled = true;
+        } else if (value == "false" || value == "0") {
+          disabled = false;
+        }
+      } else if (eq == std::string_view::npos &&
+                 (normalized_equals(name, "nojitless") ||
+                  normalized_equals(name, "no-jitless"))) {
+        disabled = false;
+      }
     }
     if (end == std::string_view::npos) {
       break;

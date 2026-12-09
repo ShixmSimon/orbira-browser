@@ -65,6 +65,7 @@ OHOS_OVERLAY_EXPORT int OhosOverlayAttachContent(uint32_t version,
                                                  void* owner,
                                                  void (*release_owner)(void*));
 OHOS_OVERLAY_EXPORT void OhosOverlayDetachContent(const char* component_id);
+OHOS_OVERLAY_EXPORT void OhosOverlayDisconnectContent(const char* component_id);
 // Broker worker only: returns an owned nonblocking SOCK_SEQPACKET endpoint.
 // -1 means unavailable; never wait for UI under the browser presentation lock.
 OHOS_OVERLAY_EXPORT int OhosOverlayConnect(const char* component_id);

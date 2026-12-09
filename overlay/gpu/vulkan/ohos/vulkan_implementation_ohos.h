@@ -16,15 +16,21 @@
 
 namespace gpu {
 
+struct OhosNativeWindowHandle {
+  void* window = nullptr;
+  base::OnceClosure release;
+};
+
 class COMPONENT_EXPORT(VULKAN_OHOS) VulkanImplementationOhos
     : public VulkanImplementation {
  public:
-  // The OHNativeWindow* for a widget, or null. The windows are the
+  // The OHNativeWindow* for a widget (with an optional ref-release callback
+  // invoked after vkDestroySurfaceKHR), or empty. The windows are the
   // platform's business -- they live in ozone's registry, which in a GPU
   // process of its own is a mirror of the browser's -- so the platform
   // that creates this says how to find them.
   using WindowResolver =
-      base::RepeatingCallback<void*(gfx::AcceleratedWidget)>;
+      base::RepeatingCallback<OhosNativeWindowHandle(gfx::AcceleratedWidget)>;
 
   // The display timing for a widget's surface: HarmonyOS's NativeVSync,
   // which lives in ozone like the windows do. Null, or a factory that

@@ -7,6 +7,8 @@
 
 #include "media/capture/video/video_capture_device_factory.h"
 
+struct Camera_Manager;
+
 namespace media {
 
 class VideoCaptureDeviceFactoryOhos final : public VideoCaptureDeviceFactory {
@@ -21,6 +23,10 @@ class VideoCaptureDeviceFactoryOhos final : public VideoCaptureDeviceFactory {
   VideoCaptureErrorOrDevice CreateDevice(
       const VideoCaptureDeviceDescriptor& device_descriptor) override;
   void GetDevicesInfo(GetDevicesInfoCallback callback) override;
+
+ private:
+  Camera_Manager* hotplug_manager_ = nullptr;
+  bool hotplug_registered_ = false;
 };
 
 }  // namespace media

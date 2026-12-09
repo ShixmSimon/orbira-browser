@@ -76,7 +76,7 @@ class OzonePlatformOhos : public OzonePlatform {
   bool IsWindowCompositingSupported() const override { return true; }
 
   const PlatformRuntimeProperties& GetPlatformRuntimeProperties() override {
-    static PlatformRuntimeProperties properties;
+    thread_local PlatformRuntimeProperties properties;
     properties.supports_overlays =
         IsOhosPhoneGpuChild() &&
         base::CommandLine::ForCurrentProcess()->HasSwitch("ohos-video-overlays");

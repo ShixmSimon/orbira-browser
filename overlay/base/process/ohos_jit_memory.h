@@ -32,50 +32,74 @@ struct OhosJitMemoryOperations {
 };
 
 template <typename Memory>
-JitMemoryProbe ProbeOhosJitMemoryWith(Memory memory) {
+JitMemoryProbe ProbeOhosJitMemoryWith(Memory memory, bool single_page = false) {
+  const int saved_errno = errno;
   JitMemoryProbe result;
   const long page_size = memory.PageSize();
   if (page_size <= 0 ||
       kOhosJitProbeRangeSize % static_cast<size_t>(page_size)) {
     result.map_error = EINVAL;
     result.failure_stage = "page-size";
+    errno = saved_errno;
     return result;
   }
-  void* range = memory.Map(kOhosJitProbeRangeSize);
+  const size_t probe_size =
+      single_page ? static_cast<size_t>(page_size) : kOhosJitProbeRangeSize;
+  auto failure_errno = []() { return errno != 0 ? errno : EIO; };
+
+  errno = 0;
+  void* range = memory.Map(probe_size);
   if (range == MAP_FAILED) {
-    result.map_error = errno;
+    result.map_error = failure_errno();
     result.failure_stage = "reserve";
+    errno = saved_errno;
     return result;
   }
-  if (memory.Protect(range, kOhosJitProbeRangeSize,
+  errno = 0;
+  if (memory.Protect(range, probe_size,
                      PROT_READ | PROT_WRITE | PROT_EXEC) != 0) {
-    result.protect_error = errno;
+    result.protect_error = failure_errno();
     result.failure_stage = "code-range-rwx";
-  } else if (memory.Discard(range, kOhosJitProbeRangeSize) != 0) {
-    result.discard_error = errno;
-    result.failure_stage = "code-range-discard";
-  } else if (memory.Protect(range, page_size, PROT_READ | PROT_WRITE) != 0) {
-    result.protect_error = errno;
-    result.failure_stage = "page-rw";
   } else {
-    *static_cast<volatile unsigned char*>(range) = 0;
-    if (memory.Protect(range, page_size, PROT_READ | PROT_EXEC) != 0) {
-      result.protect_error = errno;
-      result.failure_stage = "page-rx";
+    errno = 0;
+    if (!single_page && memory.Discard(range, probe_size) != 0) {
+      result.discard_error = failure_errno();
+      result.failure_stage = "code-range-discard";
+    } else {
+      errno = 0;
+      if (memory.Protect(range, page_size, PROT_READ | PROT_WRITE) != 0) {
+        result.protect_error = failure_errno();
+        result.failure_stage = "page-rw";
+      } else {
+        *static_cast<volatile unsigned char*>(range) = 0;
+        errno = 0;
+        if (memory.Protect(range, page_size, PROT_READ | PROT_EXEC) != 0) {
+          result.protect_error = failure_errno();
+          result.failure_stage = "page-rx";
+        }
+      }
     }
   }
-  result.unmap_error =
-      memory.Unmap(range, kOhosJitProbeRangeSize) == 0 ? 0 : errno;
+  errno = 0;
+  result.unmap_error = memory.Unmap(range, probe_size) == 0 ? 0 : failure_errno();
   if (!result.failure_stage && result.unmap_error) {
     result.failure_stage = "cleanup";
   }
-  result.available = !result.map_error && !result.protect_error &&
-                     !result.discard_error && !result.unmap_error;
+  result.available = result.failure_stage == nullptr && !result.map_error &&
+                     !result.protect_error && !result.discard_error &&
+                     !result.unmap_error;
+  errno = saved_errno;
   return result;
 }
 
 inline JitMemoryProbe ProbeOhosJitMemory() {
-  return ProbeOhosJitMemoryWith(OhosJitMemoryOperations{});
+  return ProbeOhosJitMemoryWith(OhosJitMemoryOperations{},
+                                /*single_page=*/false);
+}
+
+inline JitMemoryProbe ProbeOhosJitMemoryPage() {
+  return ProbeOhosJitMemoryWith(OhosJitMemoryOperations{},
+                                /*single_page=*/true);
 }
 
 }  // namespace base::internal

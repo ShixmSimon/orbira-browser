@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 #include "components/viz/service/display_embedder/skia_output_device_ohos_graphite.h"
 
+#include <fcntl.h>
 #include <linux/sync_file.h>
 #include <native_buffer/native_buffer.h>
 #include <native_window/external_window.h>
@@ -11,11 +12,13 @@
 #include <vulkan/vulkan_core.h>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <utility>
 #include "base/compiler_specific.h"
 #include "base/files/scoped_file.h"
 #include "base/functional/bind.h"
 #include "base/logging.h"
+#include "base/posix/eintr_wrapper.h"
 #include "base/threading/watchdog.h"
 #include "base/trace_event/trace_event.h"
 #include "gpu/command_buffer/service/dawn_context_provider.h"
@@ -33,6 +36,7 @@
 #include "ui/ozone/platform/ohos/ohos_output_color_config.h"
 #include "ui/ozone/platform/ohos/ohos_phone_gpu_channel.h"
 #include "ui/ozone/platform/ohos/ohos_phone_gpu_shared_buffer.h"
+#include "ui/ozone/platform/ohos/ohos_vsync_provider.h"
 
 namespace viz {
 namespace {
@@ -68,9 +72,18 @@ struct SkiaOutputDeviceOhosGraphite::State {
     return color.mode == ui::OhosOutputMode::kSdr8 ? kRGBA_8888_SkColorType
                                                    : kRGBA_1010102_SkColorType;
   }
-  [[noreturn]] void ColorFailure(const char* stage) { Fail(stage); }
+  [[noreturn]] void ColorFailure(const char* stage) {
+    if (color.mode == ui::OhosOutputMode::kSdr8)
+      Fail(stage);
+    LOG(ERROR) << "OHOS Graphite: " << stage << "; retrying on SDR8";
+    ui::NoteOhosOutputColorFailure(stage);
+    if (ui::IsOhosPhoneGpuChild())
+      ui::ReportOhosPhoneOutputColorFailure();
+    else
+      ui::ReportOhosWsiOutputCapabilities(widget, false, false);
+    _exit(76);
+  }
   SkImageInfo info;
-  int samples = 1;
   std::map<uint32_t, Imported> imports;
   sk_sp<SkSurface> current;
   wgpu::Texture texture;
@@ -86,6 +99,7 @@ struct SkiaOutputDeviceOhosGraphite::State {
   std::unique_ptr<ui::phone_gpu::SharedBufferLease> local_lease;
   uint64_t local_sequence = 0;
   void* local_window = nullptr;  // Referenced by local_colors after Prepare.
+  std::unique_ptr<ui::OhosVSyncProvider> local_vsync;
 
   wgpu::Device device() {
     return context->dawn_context_provider()->GetDevice();
@@ -103,6 +117,31 @@ struct SkiaOutputDeviceOhosGraphite::State {
       tracker->TrackMemFree(item.bytes);
     }
     imports.clear();
+  }
+  void AbandonLease() {
+    if (!lease && !local_lease && !texture)
+      return;
+    if (texture) {
+      if (memory) {
+        wgpu::SharedTextureMemoryEndAccessState end{};
+        wgpu::SharedTextureMemoryVkImageLayoutEndState layout{};
+        end.nextInChain = &layout;
+        memory.EndAccess(texture, &end);
+      }
+      texture.Destroy();
+      texture = nullptr;
+    }
+    current.reset();
+    memory = nullptr;
+    if (lease) {
+      if (ui::IsOhosPhoneGpuChild()) {
+        ui::DiscardOhosPhoneGpuBuffer(widget, std::exchange(lease, 0));
+      } else {
+        lease = 0;
+      }
+    }
+    local_lease.reset();
+    submitted = false;
   }
   bool AcquireLocal(const ui::OhosOutputColor& requested,
                     bool probe,
@@ -134,12 +173,18 @@ struct SkiaOutputDeviceOhosGraphite::State {
         (!probe && (surface->bounds.width() != info.width() ||
                     surface->bounds.height() != info.height())))
       return false;
-    if (!local_colors.Prepare(surface->window, widget, requested, true))
+    if (!local_colors.Prepare(surface->window, widget, requested, true)) {
+      if (probe)
+        return false;
       Fail("native window color preparation");
+    }
     auto pending = std::make_unique<ui::phone_gpu::SharedBufferLease>();
     auto result = pending->Acquire(surface->window, message);
-    if (result == ui::phone_gpu::SharedBufferLease::AcquireResult::kFailed)
+    if (result == ui::phone_gpu::SharedBufferLease::AcquireResult::kFailed) {
+      if (probe)
+        return false;
       Fail("native window allocation");
+    }
     if (result != ui::phone_gpu::SharedBufferLease::AcquireResult::kAcquired)
       return false;
     local_lease = std::move(pending);
@@ -257,9 +302,12 @@ SkiaOutputDeviceOhosGraphite::SkiaOutputDeviceOhosGraphite(
   s.context = std::move(context_state);
   s.tracker = memory_type_tracker_.get();
   s.widget = widget;
-  if (!ui::IsOhosPhoneGpuChild() &&
-      !ui::phone_gpu::PrepareSharedBufferAllocator())
-    Fail("native allocator initialization");
+  if (!ui::IsOhosPhoneGpuChild()) {
+    if (!ui::phone_gpu::PrepareSharedBufferAllocator())
+      Fail("native allocator initialization");
+    s.local_vsync = std::make_unique<ui::OhosVSyncProvider>(
+        ui::GetOhosApplicationWindowIdForWidget(widget));
+  }
   // Native anchored windows (including fullscreen controls) are composited
   // over the main output and must not publish independent HDR capabilities.
   const bool sdr_only = requires_alpha || ui::IsOhosAnchoredWindow(widget);
@@ -383,19 +431,14 @@ SkiaOutputDeviceOhosGraphite::SkiaOutputDeviceOhosGraphite(
 
 SkiaOutputDeviceOhosGraphite::~SkiaOutputDeviceOhosGraphite() {
   auto& s = *state_;
-  if (s.lease) {
-    // An interrupted frame may still be in flight. Never return it for reuse.
-    if (ui::IsOhosPhoneGpuChild())
-      ui::DiscardOhosPhoneGpuBuffer(s.widget, s.lease);
-    s.local_lease.reset();
-  }
+  s.AbandonLease();
   s.Clear();
   if (!ui::IsOhosPhoneGpuChild())
     ui::ReportOhosWsiOutputCapabilities(s.widget, false, false);
 }
 bool SkiaOutputDeviceOhosGraphite::Reshape(const ReshapeParams& params) {
   auto& s = *state_;
-  CHECK(!s.lease);
+  s.AbandonLease();
   if (params.ohos_output_color && *params.ohos_output_color != s.color) {
     const auto color = *params.ohos_output_color;
     if (!ui::ValidOhosOutputColor(color))
@@ -431,19 +474,18 @@ bool SkiaOutputDeviceOhosGraphite::Reshape(const ReshapeParams& params) {
   }
   // A brightness update changes color conversion/metadata, not the buffer's
   // dimensions or VkFormat. Preserve imports and avoid a CPU/GPU wait.
-  if (s.info != params.image_info || s.samples != params.sample_count)
+  if (s.info != params.image_info)
     s.Clear();
   s.info = params.image_info;
-  s.samples = params.sample_count;
   return !s.info.isEmpty();
 }
 SkSurface* SkiaOutputDeviceOhosGraphite::BeginPaint(
     std::vector<GrBackendSemaphore>* semaphores) {
   auto& s = *state_;
-  CHECK(!s.lease);
+  s.AbandonLease();
   s.submitted = false;
   if (s.color.mode == ui::OhosOutputMode::kHdr10 && !s.display_guard.Validate())
-    Fail("HDR display changed or unavailable");
+    s.ColorFailure("HDR display changed or unavailable");
   ui::phone_gpu::Frame frame;
   frame.widget = s.widget;
   frame.width = s.info.width();
@@ -467,8 +509,15 @@ SkSurface* SkiaOutputDeviceOhosGraphite::BeginPaint(
     return s.current.get();
   }
   if (message.packet.color != s.color ||
-      message.packet.color_generation != s.color_generation)
-    Fail("stale output color generation");
+      message.packet.color_generation != s.color_generation) {
+    if (message.packet.color == s.color &&
+        message.packet.color_generation > s.color_generation) {
+      s.Clear();
+      s.color_generation = message.packet.color_generation;
+    } else {
+      s.ColorFailure("stale output color generation");
+    }
+  }
   s.lease = message.packet.lease;
   s.watchdog.Arm();
   base::ScopedClosureRunner disarm(
@@ -539,8 +588,8 @@ void SkiaOutputDeviceOhosGraphite::Present(
     if (s.memory.EndAccess(s.texture, &end) != wgpu::Status::Success ||
         layout.newLayout != VK_IMAGE_LAYOUT_GENERAL)
       Fail("Dawn release native output");
-    if (!end.fenceCount || end.fenceCount != end.signaledValueCount)
-      Fail("missing output completion fence");
+    if (end.fenceCount != end.signaledValueCount)
+      Fail("mismatched output completion fence count");
     base::ScopedFD completion;
     for (size_t i = 0; i < end.fenceCount; ++i) {
       if (UNSAFE_TODO(end.signaledValues[i]) != 1)
@@ -557,13 +606,16 @@ void SkiaOutputDeviceOhosGraphite::Present(
       if (sync.handle < -1)
         Fail("invalid completion fence");
       if (!completion.is_valid()) {
-        completion.reset(dup(sync.handle));
+        completion.reset(HANDLE_EINTR(fcntl(sync.handle, F_DUPFD_CLOEXEC, 0)));
       } else {
         sync_merge_data merge{};
         strncpy(merge.name, "OhosGraphite", sizeof(merge.name) - 1);
         merge.fd2 = sync.handle;
-        if (ioctl(completion.get(), SYNC_IOC_MERGE, &merge) < 0)
+        if (HANDLE_EINTR(ioctl(completion.get(), SYNC_IOC_MERGE, &merge)) < 0)
           Fail("merge completion fences");
+        if (merge.fence >= 0) {
+          HANDLE_EINTR(fcntl(merge.fence, F_SETFD, FD_CLOEXEC));
+        }
         completion.reset(merge.fence);
       }
       if (!completion.is_valid())
@@ -586,12 +638,23 @@ void SkiaOutputDeviceOhosGraphite::Present(
   s.memory = nullptr;
   base::TimeTicks timebase;
   base::TimeDelta interval;
-  if (ui::IsOhosPhoneGpuChild())
+  if (ui::IsOhosPhoneGpuChild()) {
     ui::GetOhosPhoneGpuTiming(s.widget, &timebase, &interval);
-  auto presentation =
-      result == ui::phone_gpu::Result::kPresented
-          ? gfx::PresentationFeedback(base::TimeTicks::Now(), interval, 0)
-          : gfx::PresentationFeedback::Failure();
+  } else if (s.local_vsync) {
+    s.local_vsync->GetVSyncParametersIfAvailable(&timebase, &interval);
+  }
+  gfx::PresentationFeedback presentation = gfx::PresentationFeedback::Failure();
+  if (result == ui::phone_gpu::Result::kPresented) {
+    const base::TimeTicks now = base::TimeTicks::Now();
+    if (!timebase.is_null() && interval.is_positive()) {
+      presentation = gfx::PresentationFeedback(
+          now.SnappedToNextTick(timebase, interval), interval,
+          gfx::PresentationFeedback::kVSync |
+              gfx::PresentationFeedback::kHWClock);
+    } else {
+      presentation = gfx::PresentationFeedback(now, interval, 0);
+    }
+  }
   StartSwapBuffers({});
   FinishSwapBuffers(gfx::SwapCompletionResult(
                         result == ui::phone_gpu::Result::kPresented
@@ -603,7 +666,10 @@ void SkiaOutputDeviceOhosGraphite::Present(
 }
 void SkiaOutputDeviceOhosGraphite::SetPreferredFrameInterval(
     base::TimeDelta interval) {
-  if (ui::IsOhosPhoneGpuChild())
+  if (ui::IsOhosPhoneGpuChild()) {
     ui::SetOhosPhoneGpuFrameInterval(state_->widget, interval);
+  } else if (state_->local_vsync) {
+    state_->local_vsync->SetPreferredFrameInterval(interval);
+  }
 }
 }  // namespace viz

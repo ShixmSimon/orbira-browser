@@ -95,6 +95,7 @@ class OhosTabDiscardingPolicy : public GraphOwned, public PageNodeObserver {
   // to Chromium is withdrawn after a while instead.
   base::OneShotTimer pressure_release_timer_;
   base::TimeTicks last_memory_discard_;
+  bool last_memory_discard_was_critical_ = false;
   std::unique_ptr<ohos_system_service::EventSubscription> memory_events_;
 };
 

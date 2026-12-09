@@ -50,6 +50,10 @@ void InstallOhosGpuChildLauncher();
 // since the last call. Does nothing unless a GPU child is connected.
 void ForwardOhosSurfacesToGpuChild();
 
+// Browser process. Clears the startup failure guard as soon as phone-fork GPU
+// presents its first frame, without waiting for the settle timer.
+void NotifyOhosPhoneGpuFirstFramePresented();
+
 // GPU process. True once the channel has been opened, which happens before
 // Chromium starts in that process.
 bool IsOhosGpuChildProcess();
@@ -73,6 +77,9 @@ std::optional<OhosNativeSurface> AcquireOhosGpuChildSurface(
 bool IsOhosGpuChildSurfaceExpected(gfx::AcceleratedWidget widget);
 bool IsOhosGpuChildAnchored(gfx::AcceleratedWidget widget);
 std::optional<OhosNativeSurface> WaitForOhosGpuChildSurface(
+    gfx::AcceleratedWidget widget,
+    base::TimeDelta timeout);
+std::optional<OhosNativeSurface> WaitAndAcquireOhosGpuChildSurface(
     gfx::AcceleratedWidget widget,
     base::TimeDelta timeout);
 int32_t GetOhosGpuChildApplicationWindowId(gfx::AcceleratedWidget widget);

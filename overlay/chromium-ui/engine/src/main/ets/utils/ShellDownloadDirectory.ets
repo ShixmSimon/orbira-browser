@@ -10,7 +10,7 @@
 //
 // A shell calls prepare() once its page is up -- earlier, the picker refuses
 // with 13900042 -- and sends the URI in a setDownloadDirectory command. The
-// engine makes it Chromium's download directory and stops asking where to save.
+// engine uses it as Chromium's default download directory.
 
 import { common } from '@kit.AbilityKit';
 import { picker } from '@kit.CoreFileKit';

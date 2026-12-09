@@ -58,7 +58,7 @@ class SharedBufferLease {
   AcquireResult Acquire(void* window, SharedMessage* message);
   // Consumes completion_fd. Flush failure does not return an in-flight buffer
   // to the queue; a disconnected lease is detached instead.
-  bool Present(int completion_fd);
+  bool Present(int completion_fd, bool* disconnected = nullptr);
   void CancelBeforeDrawing();
   void* window() const { return window_; }
 

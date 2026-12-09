@@ -103,6 +103,9 @@ uint64_t GetOhosSoftwareVideoFrame(const gfx::NativePixmap& pixmap);
 bool RetainOhosSoftwareVideoRead(gfx::NativePixmap& pixmap);
 void ReleaseOhosSoftwareVideoRead(gfx::NativePixmap& pixmap);
 bool IsOhosSoftwareVideoInUse(const gfx::NativePixmap& pixmap);
+// Monotonic generation stamped on every primary SharedImage write.
+uint64_t AdvanceOhosPrimaryContent(gfx::NativePixmap& pixmap);
+uint64_t GetOhosPrimaryContent(const gfx::NativePixmap& pixmap);
 
 // Stable allocation identity, not the address of a per-acquisition wrapper.
 // Only decoder surface pixmaps have one. Scope it to the decoder's epoch.

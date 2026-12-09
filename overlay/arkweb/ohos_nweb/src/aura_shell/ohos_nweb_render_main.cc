@@ -323,6 +323,23 @@ bool ConfigureRuntimePaths(
     LOG(ERROR) << "OHOS child bootstrap module path failed errno=" << errno;
     return false;
   }
+  if (!isolated_renderer) {
+    const char* home = getenv("HOME");
+    if (home && home[0] == '/') {
+      base::PathService::OverrideAndCreateIfNeeded(
+          base::DIR_HOME, base::FilePath(home), true, false);
+    }
+    const char* cache = getenv("XDG_CACHE_HOME");
+    if (cache && cache[0] == '/') {
+      base::PathService::OverrideAndCreateIfNeeded(
+          base::DIR_CACHE, base::FilePath(cache), true, false);
+    }
+    const char* tmpdir = getenv("TMPDIR");
+    if (tmpdir && tmpdir[0] == '/') {
+      base::PathService::OverrideAndCreateIfNeeded(
+          base::DIR_TEMP, base::FilePath(tmpdir), true, false);
+    }
+  }
   return true;
 }
 
@@ -349,6 +366,38 @@ extern "C" __attribute__((visibility("default"))) void ChromiumNWebRenderMain(
 
 namespace {
 
+class BootstrapOriginalFds {
+ public:
+  BootstrapOriginalFds(const std::vector<std::pair<int, int>>& fds,
+                       const std::map<std::string, int>& resources) {
+    for (const auto& [destination_fd, fd] : fds) {
+      if (fd > 2) {
+        pending_.insert(fd);
+      }
+    }
+    for (const auto& [name, fd] : resources) {
+      if (fd > 2) {
+        pending_.insert(fd);
+      }
+    }
+  }
+  ~BootstrapOriginalFds() { CloseAll(); }
+  void CloseOne(int fd) {
+    if (fd > 2 && pending_.erase(fd) > 0) {
+      close(fd);
+    }
+  }
+  void CloseAll() {
+    for (int fd : pending_) {
+      close(fd);
+    }
+    pending_.clear();
+  }
+
+ private:
+  std::set<int> pending_;
+};
+
 // Both kinds of child end here: a renderer with what
 // OH_Ability_StartNativeChildProcess handed it, the GPU process with what its
 // parent sent over the IPC channel.
@@ -356,6 +405,7 @@ int RunNativeChild(const char* encoded_params,
                    const std::vector<std::pair<int, int>>& fds,
                    bool gpu_child,
                    const std::map<std::string, int>& resources = {}) {
+  BootstrapOriginalFds original_fds(fds, resources);
   base::internal::OhosNativeChildParams launch_params;
   if (!encoded_params || !base::internal::DecodeOhosNativeChildParams(
                              encoded_params, &launch_params)) {
@@ -369,6 +419,9 @@ int RunNativeChild(const char* encoded_params,
   if (!RestoreResourceDescriptors(resources, isolated_renderer)) {
     return 76;
   }
+  for (const auto& [name, fd] : resources) {
+    original_fds.CloseOne(fd);
+  }
   std::vector<std::pair<int, int>> chromium_fds;
   bool phone_gpu = false;
   for (const auto& mapping : fds) {
@@ -380,6 +433,7 @@ int RunNativeChild(const char* encoded_params,
           !ui::InitializeOhosPhoneGpuChild(mapping.second)) {
         return 71;
       }
+      original_fds.CloseOne(mapping.second);
       phone_gpu = true;
     } else {
       chromium_fds.push_back(mapping);
@@ -393,6 +447,7 @@ int RunNativeChild(const char* encoded_params,
   if (!RestoreFileDescriptors(chromium_fds)) {
     return 71;
   }
+  original_fds.CloseAll();
   base::internal::ReportOhosForkStage(
       base::internal::OhosForkStage::kDescriptors);
   if (!ApplyLaunchParams(launch_params)) {
@@ -480,8 +535,8 @@ ChromiumHarmonyOSNativeChildMain(NativeChildProcess_Args args) {
       RunNativeChild(args.entryParams, fds, /*gpu_child=*/false, resources);
   if (result != 0) {
     LOG(ERROR) << "OHOS child bootstrap exit code=" << result;
-    _exit(result);
   }
+  _exit(result);
 }
 
 // The GPU process, started with OH_Ability_CreateNativeChildProcess so that
@@ -511,6 +566,6 @@ ChromiumHarmonyOSGpuChildMainProc() {
       RunNativeChild(encoded_params.c_str(), fds, /*gpu_child=*/true);
   if (result != 0) {
     LOG(ERROR) << "OHOS GPU child bootstrap exit code=" << result;
-    _exit(result);
   }
+  _exit(result);
 }

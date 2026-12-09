@@ -87,7 +87,8 @@ class ImportTimeout final : public base::Watchdog::Delegate {
 };
 constexpr VkImageUsageFlags kUsage =
     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-    VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+    VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 }  // namespace
 
 struct SkiaOutputDeviceOhosPhoneVulkan::State {
@@ -126,7 +127,6 @@ struct SkiaOutputDeviceOhosPhoneVulkan::State {
       ColorFailure(stage);
   }
   SkImageInfo info;
-  int samples = 1;
   std::map<uint32_t, Imported> imports;
   sk_sp<SkSurface> scratch;
   sk_sp<SkSurface> current;
@@ -153,6 +153,15 @@ struct SkiaOutputDeviceOhosPhoneVulkan::State {
           std::exchange(end, VK_NULL_HANDLE));
     helper()->GenerateCleanupFence();
     helper()->ProcessCleanupTasks();
+  }
+  void AbandonLease() {
+    if (!lease && !begin && !end)
+      return;
+    if (lease)
+      ui::DiscardOhosPhoneGpuBuffer(widget, std::exchange(lease, 0));
+    current.reset();
+    RetireSemaphores();
+    submitted = false;
   }
   void Clear() {
     // Only resize/cache eviction/teardown. Normal frames never wait on the CPU.
@@ -267,7 +276,7 @@ struct SkiaOutputDeviceOhosPhoneVulkan::State {
     auto texture =
         GrBackendTextures::MakeVk(info.width(), info.height(), image);
     item.surface = SkSurfaces::WrapBackendTexture(
-        provider->GetGrContext(), texture, kTopLeft_GrSurfaceOrigin, samples,
+        provider->GetGrContext(), texture, kTopLeft_GrSurfaceOrigin, /*sampleCnt=*/1,
         color_type(), info.refColorSpace(), nullptr);
     if (!item.surface)
       ColorFailure("Skia wrap imported image");
@@ -419,14 +428,12 @@ SkiaOutputDeviceOhosPhoneVulkan::SkiaOutputDeviceOhosPhoneVulkan(
 
 SkiaOutputDeviceOhosPhoneVulkan::~SkiaOutputDeviceOhosPhoneVulkan() {
   auto& s = *state_;
-  if (s.lease)
-    ui::DiscardOhosPhoneGpuBuffer(s.widget, std::exchange(s.lease, 0));
+  s.AbandonLease();
   s.Clear();
-  s.RetireSemaphores();
 }
 bool SkiaOutputDeviceOhosPhoneVulkan::Reshape(const ReshapeParams& params) {
   auto& s = *state_;
-  CHECK(!s.lease);
+  s.AbandonLease();
   if (params.ohos_output_color && *params.ohos_output_color != s.color) {
     const auto color = *params.ohos_output_color;
     if (!ui::ValidOhosOutputColor(color))
@@ -462,16 +469,15 @@ bool SkiaOutputDeviceOhosPhoneVulkan::Reshape(const ReshapeParams& params) {
   }
   // A brightness update changes color conversion/metadata, not the buffer's
   // dimensions or VkFormat. Preserve imports and avoid a CPU/GPU wait.
-  if (s.info != params.image_info || s.samples != params.sample_count)
+  if (s.info != params.image_info)
     s.Clear();
   s.info = params.image_info;
-  s.samples = params.sample_count;
   return !s.info.isEmpty();
 }
 SkSurface* SkiaOutputDeviceOhosPhoneVulkan::BeginPaint(
     std::vector<GrBackendSemaphore>* semaphores) {
   auto& s = *state_;
-  CHECK(!s.lease && !s.begin && !s.end);
+  s.AbandonLease();
   if (s.color.mode == ui::OhosOutputMode::kHdr10 && !s.display_guard.Validate())
     s.ColorFailure("HDR display changed or unavailable");
   s.submitted = false;
@@ -490,7 +496,7 @@ SkSurface* SkiaOutputDeviceOhosPhoneVulkan::BeginPaint(
     // no available buffer. Keep Viz alive and retry the real queue next frame.
     if (!s.scratch)
       s.scratch = SkSurfaces::RenderTarget(
-          s.provider->GetGrContext(), skgpu::Budgeted::kYes, s.info, s.samples,
+          s.provider->GetGrContext(), skgpu::Budgeted::kYes, s.info, /*sampleCount=*/1,
           kTopLeft_GrSurfaceOrigin, nullptr);
     s.current = s.scratch;
     if (!s.current)
@@ -498,8 +504,16 @@ SkSurface* SkiaOutputDeviceOhosPhoneVulkan::BeginPaint(
     return s.current.get();
   }
   if (message.packet.color != s.color ||
-      message.packet.color_generation != s.color_generation)
-    s.ColorFailure("stale color generation");
+      message.packet.color_generation != s.color_generation) {
+    if (message.packet.color == s.color &&
+        message.packet.color_generation > s.color_generation) {
+      // Browser rebound the same color contract after XComponent recreation.
+      s.Clear();
+      s.color_generation = message.packet.color_generation;
+    } else {
+      s.ColorFailure("stale color generation");
+    }
+  }
   s.lease = message.packet.lease;
   s.watchdog.Arm();
   base::ScopedClosureRunner disarm(
@@ -591,11 +605,18 @@ void SkiaOutputDeviceOhosPhoneVulkan::Present(
   base::TimeTicks timebase;
   base::TimeDelta interval;
   ui::GetOhosPhoneGpuTiming(s.widget, &timebase, &interval);
-  // Submission acknowledgement, not a hardware display timestamp.
-  auto presentation =
-      result == ui::phone_gpu::Result::kPresented
-          ? gfx::PresentationFeedback(base::TimeTicks::Now(), interval, 0)
-          : gfx::PresentationFeedback::Failure();
+  gfx::PresentationFeedback presentation = gfx::PresentationFeedback::Failure();
+  if (result == ui::phone_gpu::Result::kPresented) {
+    const base::TimeTicks now = base::TimeTicks::Now();
+    if (!timebase.is_null() && interval.is_positive()) {
+      presentation = gfx::PresentationFeedback(
+          now.SnappedToNextTick(timebase, interval), interval,
+          gfx::PresentationFeedback::kVSync |
+              gfx::PresentationFeedback::kHWClock);
+    } else {
+      presentation = gfx::PresentationFeedback(now, interval, 0);
+    }
+  }
   const gfx::Size size(s.info.width(), s.info.height());
   // A temporary surface/size mismatch rendered only to scratch. An ACK would
   // consume its damage even though nothing reached the native window. Static

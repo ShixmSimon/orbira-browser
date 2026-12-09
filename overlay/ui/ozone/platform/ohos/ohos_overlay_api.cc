@@ -15,12 +15,13 @@ const OhosOverlayApi* GetOhosOverlayApi() {
       reinterpret_cast<decltype(result.member)>(dlsym(library, #symbol))
     LOAD(attach, OhosOverlayAttachContent);
     LOAD(detach, OhosOverlayDetachContent);
+    LOAD(disconnect, OhosOverlayDisconnectContent);
     LOAD(connect, OhosOverlayConnect);
     LOAD(register_video, OhosOverlayRegisterVideo);
     LOAD(unregister_video, OhosOverlayUnregisterVideo);
 #undef LOAD
-    if (!result.attach || !result.detach || !result.connect ||
-        !result.register_video || !result.unregister_video)
+    if (!result.attach || !result.detach || !result.disconnect ||
+        !result.connect || !result.register_video || !result.unregister_video)
       return OhosOverlayApi{};
     return result;
   }();

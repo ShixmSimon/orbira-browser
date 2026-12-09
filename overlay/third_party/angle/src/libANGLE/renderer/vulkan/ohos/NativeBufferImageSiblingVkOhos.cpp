@@ -11,6 +11,7 @@
 
 #include <native_buffer/native_buffer.h>
 
+#include <mutex>
 #include <set>
 #include <sstream>
 
@@ -94,9 +95,11 @@ angle::Result GetProperties(vk::ErrorContext *context,
                             NativeBufferFormatPropertiesOHOS *formatProperties)
 {
     VkDevice device = context->getRenderer()->getDevice();
-    static PFN_GetNativeBufferPropertiesOHOS getProperties =
-        reinterpret_cast<PFN_GetNativeBufferPropertiesOHOS>(
-            vkGetDeviceProcAddr(device, "vkGetNativeBufferPropertiesOHOS"));
+    // Resolve per VkDevice rather than caching in a function-local static:
+    // device-level Vulkan dispatch pointers are tied to the VkDevice lifetime
+    // and can become stale if the display/device is recreated after loss.
+    auto getProperties = reinterpret_cast<PFN_GetNativeBufferPropertiesOHOS>(
+        vkGetDeviceProcAddr(device, "vkGetNativeBufferPropertiesOHOS"));
     ANGLE_VK_CHECK(context, getProperties != nullptr, VK_ERROR_EXTENSION_NOT_PRESENT);
 
     *formatProperties       = {};
@@ -122,14 +125,27 @@ VkFormat ImportFormat(const NativeBufferFormatPropertiesOHOS &formatProperties, 
     {
         case NATIVEBUFFER_PIXEL_FMT_YCBCR_420_SP:
             return VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
+        case NATIVEBUFFER_PIXEL_FMT_RGB_565:
+            return VK_FORMAT_R5G6B5_UNORM_PACK16;
         case NATIVEBUFFER_PIXEL_FMT_RGBA_8888:
         case NATIVEBUFFER_PIXEL_FMT_RGBX_8888:
             return VK_FORMAT_R8G8B8A8_UNORM;
         case NATIVEBUFFER_PIXEL_FMT_BGRA_8888:
             return VK_FORMAT_B8G8R8A8_UNORM;
+        case NATIVEBUFFER_PIXEL_FMT_RGBA_1010102:
+            return VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+        case NATIVEBUFFER_PIXEL_FMT_RGBA16_FLOAT:
+            return VK_FORMAT_R16G16B16A16_SFLOAT;
         default:
             return VK_FORMAT_UNDEFINED;
     }
+}
+
+bool IsSupportedExternalYuvFormat(int32_t ohosFormat)
+{
+    return ohosFormat == NATIVEBUFFER_PIXEL_FMT_YCBCR_P010 ||
+           ohosFormat == NATIVEBUFFER_PIXEL_FMT_YCRCB_P010 ||
+           ohosFormat == NATIVEBUFFER_PIXEL_FMT_YCRCB_420_SP;
 }
 
 // The YUV-to-RGB conversion the buffer asks for. Chromium tags each video
@@ -219,7 +235,7 @@ egl::Error NativeBufferImageSiblingVkOhos::ValidateNativeBuffer(vk::Renderer *re
     NativeBufferFormatPropertiesOHOS formatProperties = {};
     formatProperties.format                           = VK_FORMAT_UNDEFINED;
     if (ImportFormat(formatProperties, config.format) == VK_FORMAT_UNDEFINED &&
-        config.format != NATIVEBUFFER_PIXEL_FMT_YCBCR_P010)
+        !IsSupportedExternalYuvFormat(config.format))
     {
         // Formats the driver does name are only known once it is asked; the
         // ones this port allocates are all covered above.
@@ -255,6 +271,9 @@ angle::Result NativeBufferImageSiblingVkOhos::initImpl(DisplayVk *displayVk)
     NativeBufferPropertiesOHOS bufferProperties;
     NativeBufferFormatPropertiesOHOS formatProperties;
     ANGLE_TRY(GetProperties(displayVk, mNativeBuffer, &bufferProperties, &formatProperties));
+    ANGLE_VK_CHECK(displayVk,
+                   bufferProperties.allocationSize != 0 && bufferProperties.memoryTypeBits != 0,
+                   VK_ERROR_INVALID_EXTERNAL_HANDLE);
 
     const VkFormat importFormat = ImportFormat(formatProperties, config.format);
     // An opaque driver format (P010 on Maleoon: the layout is the driver's,
@@ -266,19 +285,45 @@ angle::Result NativeBufferImageSiblingVkOhos::initImpl(DisplayVk *displayVk)
     ANGLE_VK_CHECK(displayVk, importFormat != VK_FORMAT_UNDEFINED || isExternal,
                    VK_ERROR_FORMAT_NOT_SUPPORTED);
 
+    // Match Android's RGBX handling: preserve opaque alpha semantics through
+    // GL_RGBX8_ANGLE while keeping VK_FORMAT_R8G8B8A8_UNORM as the backing
+    // Vulkan format.
     const vk::Format &vkFormat =
-        renderer->getFormat(isExternal ? angle::FormatID::NONE
-                                       : vk::GetFormatIDFromVkFormat(importFormat));
+        isExternal ? renderer->getFormat(angle::FormatID::NONE)
+                   : (config.format == NATIVEBUFFER_PIXEL_FMT_RGBX_8888
+                          ? renderer->getFormat(GL_RGBX8_ANGLE)
+                          : renderer->getFormat(vk::GetFormatIDFromVkFormat(importFormat)));
     const angle::Format &imageFormat = vkFormat.getActualRenderableImageFormat();
-    mFormat = isExternal ? gl::Format(GL_RGB10_A2_EXT) : gl::Format(vkFormat.getIntendedGLFormat());
+    const bool isTenBitExternal =
+        config.format == NATIVEBUFFER_PIXEL_FMT_YCBCR_P010 ||
+        config.format == NATIVEBUFFER_PIXEL_FMT_YCRCB_P010;
+    mFormat = isExternal ? gl::Format(isTenBitExternal ? GL_RGB10_A2_EXT : GL_RGB8)
+                         : gl::Format(vkFormat.getIntendedGLFormat());
     mYUV    = isExternal || imageFormat.isYUV;
+
+    const angle::FormatID intendedFormatID = vkFormat.getIntendedFormatID();
+    angle::FormatID actualFormatID =
+        vkFormat.getActualImageFormatID(vk::ImageFormatSupport::SampleOnly);
+    if (renderer->getFeatures().preferBGR565ToRGB565.enabled &&
+        intendedFormatID == angle::FormatID::R5G6B5_UNORM &&
+        actualFormatID == angle::FormatID::B5G6R5_UNORM)
+    {
+        actualFormatID = angle::FormatID::R5G6B5_UNORM;
+    }
 
     VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     if ((config.usage & NATIVEBUFFER_USAGE_HW_TEXTURE) != 0 || mYUV)
     {
         usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+        // Allow framebuffer fetch / advanced blend on non-YUV sampled buffers,
+        // matching Android's AHB VkImageUsage mapping.
+        if (!mYUV)
+        {
+            usage |= VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
+        }
     }
-    if ((config.usage & NATIVEBUFFER_USAGE_HW_RENDER) != 0 && !mYUV)
+    if ((config.usage & NATIVEBUFFER_USAGE_HW_RENDER) != 0 && !mYUV &&
+        renderer->hasImageFormatFeatureBits(actualFormatID, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT))
     {
         usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     }
@@ -337,26 +382,33 @@ angle::Result NativeBufferImageSiblingVkOhos::initImpl(DisplayVk *displayVk)
     mImage = new vk::ImageHelper();
     mImage->setTilingMode(VK_IMAGE_TILING_OPTIMAL);
 
-    const angle::FormatID intendedFormatID = vkFormat.getIntendedFormatID();
-    const angle::FormatID actualFormatID =
-        vkFormat.getActualImageFormatID(vk::ImageFormatSupport::SampleOnly);
     // YUV images are sampled through their conversion only; RGBA ones may
     // be given sRGB views.
     const vk::ImageFormatReinterpretability formatReinterpretability =
         mYUV ? vk::ImageFormatReinterpretability::None
              : vk::ImageFormatReinterpretability::ColorspaceOverrides;
     VkImageCreateFlags imageCreateFlags = vk::kVkImageCreateFlagsNone;
+    if (renderer->getFeatures().supportsMultisampledRenderToSingleSampled.enabled &&
+        (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0)
+    {
+        imageCreateFlags |= VK_IMAGE_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT;
+    }
     VkImageFormatListCreateInfoKHR imageFormatListInfoStorage;
     vk::ImageHelper::ImageFormats imageFormats;
     const void *imageCreateInfoPNext = vk::ImageHelper::DeriveCreateInfoPNext(
         displayVk, intendedFormatID, actualFormatID, &externalMemoryImageCreateInfo,
         &imageFormatListInfoStorage, &imageFormats, formatReinterpretability, &imageCreateFlags);
 
-    ANGLE_TRY(mImage->initExternal(
+    angle::Result initResult = mImage->initExternal(
         displayVk, gl::TextureType::_2D, vkExtents, intendedFormatID, actualFormatID, 1, usage,
         imageCreateFlags, vk::ImageAccess::ExternalPreInitialized, imageCreateInfoPNext,
         gl::OwnerLevel(0), 1, 1, false, false, vk::TileMemory::Prohibited, conversionDesc,
-        nullptr, formatReinterpretability));
+        nullptr, formatReinterpretability);
+    if (initResult != angle::Result::Continue)
+    {
+        release(renderer);
+        return initResult;
+    }
 
     ImportNativeBufferInfoOHOS importInfo = {};
     importInfo.sType                      = kStructureTypeImportNativeBufferInfo;
@@ -374,32 +426,51 @@ angle::Result NativeBufferImageSiblingVkOhos::initImpl(DisplayVk *displayVk)
     externalMemoryRequirements.alignment            = 0;
     externalMemoryRequirements.memoryTypeBits       = bufferProperties.memoryTypeBits;
 
-    ANGLE_TRY(mImage->initExternalMemory(displayVk, renderer->getMemoryProperties(),
-                                         externalMemoryRequirements, 1, &dedicatedAllocInfoPtr,
-                                         vk::kForeignDeviceQueueIndex,
-                                         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT));
+    initResult = mImage->initExternalMemory(displayVk, renderer->getMemoryProperties(),
+                                            externalMemoryRequirements, 1, &dedicatedAllocInfoPtr,
+                                            vk::kForeignDeviceQueueIndex,
+                                            VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (initResult != angle::Result::Continue)
+    {
+        release(renderer);
+        return initResult;
+    }
 
     {
         // Once per pixel format: what the driver said about it and what the
-        // import made of it.
+        // import made of it. Guard across threads and avoid querying format
+        // feature bits with FormatID::NONE when using an external format.
+        static std::mutex logMutex;
         static std::set<int32_t> logged;
-        if (logged.insert(config.format).second)
+        bool shouldLog = false;
         {
+            std::lock_guard<std::mutex> lock(logMutex);
+            shouldLog = logged.insert(config.format).second;
+        }
+        if (shouldLog)
+        {
+            const bool sampledSupport =
+                isExternal
+                    ? ((formatProperties.formatFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0)
+                    : renderer->hasImageFormatFeatureBits(actualFormatID,
+                                                          VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT);
+            const bool ycbcrLinearSupport =
+                isExternal
+                    ? ((formatProperties.formatFeatures &
+                        VK_FORMAT_FEATURE_SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER_BIT) != 0)
+                    : renderer->hasImageFormatFeatureBits(
+                          actualFormatID,
+                          VK_FORMAT_FEATURE_SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER_BIT);
             WARN() << "OHOS native buffer import: pixel format " << config.format
                    << ", driver format " << formatProperties.format << " external 0x" << std::hex
                    << formatProperties.externalFormat << " features 0x"
                    << formatProperties.formatFeatures << std::dec << " model "
                    << formatProperties.suggestedYcbcrModel << " range "
                    << formatProperties.suggestedYcbcrRange << "; imported as " << importFormat
-                   << " YUV " << mYUV << " sampled "
-                   << renderer->hasImageFormatFeatureBits(actualFormatID,
-                                                          VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)
-                   << " ycbcr-linear "
-                   << renderer->hasImageFormatFeatureBits(
-                          actualFormatID,
-                          VK_FORMAT_FEATURE_SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER_BIT)
-                   << " memoryTypeBits 0x" << std::hex << bufferProperties.memoryTypeBits
-                   << std::dec << " size " << bufferProperties.allocationSize;
+                   << " YUV " << mYUV << " sampled " << sampledSupport << " ycbcr-linear "
+                   << ycbcrLinearSupport << " memoryTypeBits 0x" << std::hex
+                   << bufferProperties.memoryTypeBits << std::dec << " size "
+                   << bufferProperties.allocationSize;
         }
     }
 

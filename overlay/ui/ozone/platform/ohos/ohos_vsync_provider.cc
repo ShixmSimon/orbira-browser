@@ -49,9 +49,10 @@ constexpr base::TimeDelta kPeriodRecheckEvery = base::Seconds(1);
 // the render service's next VSync.
 constexpr base::TimeDelta kBeginFramePhaseOffset = base::Milliseconds(2);
 
-// HarmonyOS runs an app at 60 Hz unless it asks for more, which leaves a
-// 120 Hz panel showing every frame twice.
-constexpr int32_t kMinFrameRate = 60;
+// Allow LTPO panels to step down to 24/30 Hz for cinema/video playback while
+// still boosting up to 120 Hz for scrolling and UI animations.
+constexpr int32_t kMinFrameRate = 24;
+constexpr int32_t kLegacyMinFrameRate = 60;
 constexpr int32_t kMaxFrameRate = 120;
 
 // NATIVE_ERROR_INVALID_ARGUMENTS from native_window/graphic_error_code.h:
@@ -196,8 +197,8 @@ bool OhosVSyncProvider::IsHWClock() const {
 
 void OhosVSyncProvider::SetPreferredFrameInterval(base::TimeDelta interval) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  // Viz supplies an interval chosen for content cadence within 60..120 Hz.
-  // Round fractional video cadences (e.g. 59.94) for the native integer API.
+  // Viz supplies an interval chosen for content cadence within 24..120 Hz.
+  // Round fractional video cadences (e.g. 23.976 / 59.94) for the native integer API.
   preferred_frame_rate_ =
       interval.is_positive()
           ? static_cast<int32_t>(std::lround(std::clamp(
@@ -213,7 +214,13 @@ void OhosVSyncProvider::SetPreferredFrameInterval(base::TimeDelta interval) {
 
 void OhosVSyncProvider::ApplyFrameRate(int32_t expected) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  if (!native_vsync_ || rate_control_failed_ || expected == applied_frame_rate_) {
+  const int32_t min_rate =
+      expected ? (legacy_min_frame_rate_ ? kLegacyMinFrameRate : kMinFrameRate)
+               : 0;
+  const int32_t target_rate =
+      expected ? std::clamp(expected, min_rate, kMaxFrameRate) : 0;
+  if (!native_vsync_ || rate_control_failed_ ||
+      target_rate == applied_frame_rate_) {
     return;
   }
   const base::TimeTicks now = base::TimeTicks::Now();
@@ -222,36 +229,44 @@ void OhosVSyncProvider::ApplyFrameRate(int32_t expected) {
     return;
   }
   OH_NativeVSync_ExpectedRateRange range = {
-      expected ? kMinFrameRate : 0, expected ? kMaxFrameRate : 0, expected};
-  const int result =
-      OH_NativeVSync_SetExpectedFrameRateRange(native_vsync_, &range);
+      min_rate, target_rate ? kMaxFrameRate : 0, target_rate};
+  int result = OH_NativeVSync_SetExpectedFrameRateRange(native_vsync_, &range);
   if (result != 0 && result != kNativeErrorInvalidArguments) {
     // Not a verdict on the request: leave it unapplied and try again a
     // little later, when the next frame asks.
     last_transient_failure_ = now;
     if (++transient_failures_ <= 3 || transient_failures_ % 100 == 0) {
-      LOG(WARNING) << "OHOS VSync: rate request failed expected=" << expected
+      LOG(WARNING) << "OHOS VSync: rate request failed expected=" << target_rate
                    << " result=" << result << "; retrying ("
                    << transient_failures_ << ")";
     }
     return;
   }
   last_transient_failure_ = base::TimeTicks();
+  int32_t effective_rate = target_rate;
+  if (result == kNativeErrorInvalidArguments && !legacy_min_frame_rate_ &&
+      target_rate > 0) {
+    legacy_min_frame_rate_ = true;
+    effective_rate =
+        std::clamp(target_rate, kLegacyMinFrameRate, kMaxFrameRate);
+    range = {kLegacyMinFrameRate, kMaxFrameRate, effective_rate};
+    result = OH_NativeVSync_SetExpectedFrameRateRange(native_vsync_, &range);
+  }
   if (result != 0) {
     // The range was rejected: this system does not take it. Stop asking
     // every frame and keep the previous high-rate policy as the
     // compatibility fallback for this provider.
     rate_control_failed_ = true;
     OH_NativeVSync_ExpectedRateRange fallback = {
-        kMinFrameRate, kMaxFrameRate, kMaxFrameRate};
+        kLegacyMinFrameRate, kMaxFrameRate, kMaxFrameRate};
     const int fallback_result =
         OH_NativeVSync_SetExpectedFrameRateRange(native_vsync_, &fallback);
-    LOG(WARNING) << "OHOS VSync: rate request failed expected=" << expected
+    LOG(WARNING) << "OHOS VSync: rate request failed expected=" << target_rate
                  << " result=" << result
                  << "; legacy 120 Hz request result=" << fallback_result;
     return;
   }
-  applied_frame_rate_ = expected;
+  applied_frame_rate_ = effective_rate;
   {
     base::AutoLock lock(lock_);
     // A requested rate is not necessarily granted on the very next callback.
@@ -259,10 +274,12 @@ void OhosVSyncProvider::ApplyFrameRate(int32_t expected) {
     recheck_period_until_ = base::TimeTicks::Now() + base::Seconds(1);
     last_period_read_ = base::TimeTicks();
   }
-  TRACE_EVENT_INSTANT("viz", "OhosVSyncRateRequest", "expected_hz", expected);
-  LOG(WARNING) << "OHOS VSync: requested rate=" << expected
+  TRACE_EVENT_INSTANT("viz", "OhosVSyncRateRequest", "expected_hz",
+                      effective_rate);
+  LOG(WARNING) << "OHOS VSync: requested rate=" << effective_rate
                << " range=" << range.min << ".." << range.max
-               << (expected ? " (content policy)" : " (idle, request released)");
+               << (effective_rate ? " (content policy)"
+                                  : " (idle, request released)");
 }
 
 void OhosVSyncProvider::PollIdle() {
@@ -283,6 +300,10 @@ void OhosVSyncProvider::ReleaseFrameRateIfIdle() {
 // static
 void OhosVSyncProvider::OnVSync(long long timestamp_ns, void* data) {
   auto* const target = static_cast<CallbackTarget*>(data);
+  if (timestamp_ns <= 0) {
+    target->Release();
+    return;
+  }
   // The timestamp shares CLOCK_MONOTONIC with base::TimeTicks.
   target->Run(base::TimeTicks() + base::Nanoseconds(timestamp_ns));
   // Drops the reference RequestFrameIfIdle() took for this request.
@@ -301,9 +322,6 @@ void OhosVSyncProvider::OnVSyncOnAnyThread(base::TimeTicks timebase) {
     keep_requesting = now - last_query_ < kKeepRequestingFor;
     recheck_period = now < recheck_period_until_ ||
                      now - last_period_read_ >= kPeriodRecheckEvery;
-    if (recheck_period) {
-      last_period_read_ = now;
-    }
   }
   if (recheck_period) {
     const base::TimeDelta hardware_interval = ReadHardwareInterval();
@@ -311,6 +329,7 @@ void OhosVSyncProvider::OnVSyncOnAnyThread(base::TimeTicks timebase) {
       bool changed;
       {
         base::AutoLock lock(lock_);
+        last_period_read_ = now;
         changed = (interval_ - hardware_interval).magnitude() >
                   base::Milliseconds(0.5);
         interval_ = hardware_interval;

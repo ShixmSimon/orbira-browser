@@ -54,6 +54,7 @@ class OhosVideoSurface
                    base::RepeatingClosure frame_available,
                    bool release_on_worker);
   ~OhosVideoSurface();
+  void StopListeningLocked() EXCLUSIVE_LOCKS_REQUIRED(release_lock_);
   static void OnFrameAvailable(void* context);
   struct BufferToRelease {
     RAW_PTR_EXCLUSION OHNativeWindowBuffer* buffer;

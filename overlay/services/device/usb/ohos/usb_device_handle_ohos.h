@@ -24,7 +24,6 @@ class UsbDeviceHandleOhos : public UsbDeviceHandleUsbfs {
   ~UsbDeviceHandleOhos() override;
 
   void FinishClose() override;
-  void ClosePipe();
 
   const int pipe_id_;
 };

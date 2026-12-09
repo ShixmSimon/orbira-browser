@@ -70,7 +70,6 @@ void UseDownloadDirectory(Profile* profile, const base::FilePath& directory) {
   PrefService* prefs = profile->GetOriginalProfile()->GetPrefs();
   prefs->SetFilePath(prefs::kDownloadDefaultDirectory, directory);
   prefs->SetFilePath(prefs::kSaveFileDefaultDirectory, directory);
-  prefs->SetBoolean(prefs::kPromptForDownload, false);
   // Downloads would fail with FILE_FAILED into a missing directory.
   base::ThreadPool::PostTask(
       FROM_HERE,

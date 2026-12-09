@@ -29,6 +29,7 @@
 #include "media/base/video_frame_converter.h"
 #include "media/gpu/media_gpu_export.h"
 #include "media/video/video_encode_accelerator.h"
+#include "ui/gfx/color_space.h"
 
 namespace media {
 
@@ -117,7 +118,8 @@ class MEDIA_GPU_EXPORT OhosVideoEncodeAccelerator final
   void FeedInput();
   bool FeedInputBuffer(const CodecBuffer& input,
                        const VideoFrame& frame,
-                       base::TimeDelta timestamp);
+                       base::TimeDelta timestamp,
+                       bool force_keyframe);
   void DrainOutput();
   // Generates a timestamp that advances at the configured frame rate, since
   // the encoder's rate control reads pts and real capture timestamps jitter.
@@ -134,6 +136,8 @@ class MEDIA_GPU_EXPORT OhosVideoEncodeAccelerator final
   bool error_occurred_ = false;
   Bitrate effective_bitrate_;
   uint32_t effective_framerate_ = 0;
+  gfx::ColorSpace encoder_color_space_ = gfx::ColorSpace::CreateREC709();
+  size_t output_buffer_size_ = 0;
 
   // Declared before `codec_` so it is destroyed after it: the codec's threads
   // dereference the relay until OH_VideoEncoder_Destroy() returns.

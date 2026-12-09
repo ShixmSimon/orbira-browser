@@ -2,6 +2,7 @@
 #include "chrome/browser/ohos/adblock/adblock.h"
 
 #include <fcntl.h>
+#include <limits.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <algorithm>
@@ -298,9 +299,9 @@ base::File OpenImport(const std::string& path) {
   // The protocol requires acquiring the FD before acknowledgement. Only these
   // bounded local metadata operations are synchronous; all reads/parse are on
   // the worker. Reject symlink parents as well as the final directory entry.
-  char* resolved = realpath(d.c_str(), nullptr);
-  const bool canonical = resolved && d == resolved;
-  free(resolved);
+  char resolved[PATH_MAX];
+  const bool canonical =
+      realpath(d.c_str(), resolved) != nullptr && d == resolved;
   if (!canonical)
     return {};
   int directory =

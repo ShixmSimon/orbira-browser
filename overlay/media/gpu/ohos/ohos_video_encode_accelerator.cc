@@ -5,6 +5,7 @@
 #include "media/gpu/ohos/ohos_video_encode_accelerator.h"
 
 #include <multimedia/player_framework/native_avbuffer.h>
+#include <multimedia/player_framework/native_avcapability.h>
 #include <multimedia/player_framework/native_avcodec_videoencoder.h>
 #include <multimedia/player_framework/native_averrors.h>
 #include <multimedia/player_framework/native_avformat.h>
@@ -27,6 +28,7 @@
 #include "base/strings/string_number_conversions.h"
 #include "media/base/color_plane_layout.h"
 #include "media/base/video_codecs.h"
+#include "media/base/video_color_space.h"
 #include "media/base/video_frame_layout.h"
 #include "media/base/video_types.h"
 #include "media/gpu/ohos/ohos_codec_util.h"
@@ -44,6 +46,83 @@ using EncoderType = VideoEncodeAccelerator::Config::EncoderType;
 // matching NdkVideoEncodeAccelerator. WebRTC and WebCodecs request key frames
 // explicitly when they need them.
 constexpr uint32_t kDefaultGopLength = 3000;
+constexpr unsigned int kRequiredOutputBufferCount = 2u;
+constexpr size_t kMinOutputBufferSize = 512 * 1024;
+constexpr size_t kMaxOutputBufferSize = 16 * 1024 * 1024;
+
+bool IsSupportedInputFormat(VideoPixelFormat format) {
+  switch (format) {
+    case PIXEL_FORMAT_I420:
+    case PIXEL_FORMAT_NV12:
+    case PIXEL_FORMAT_NV21:
+    case PIXEL_FORMAT_YV12:
+    case PIXEL_FORMAT_I420A:
+    case PIXEL_FORMAT_ABGR:
+    case PIXEL_FORMAT_ARGB:
+    case PIXEL_FORMAT_XBGR:
+    case PIXEL_FORMAT_XRGB:
+      return true;
+    default:
+      return false;
+  }
+}
+
+size_t FindStartCode(base::span<const uint8_t> data,
+                     size_t from,
+                     size_t* start_code_len) {
+  for (size_t i = from; i + 2 < data.size(); ++i) {
+    if (data[i] == 0x00 && data[i + 1] == 0x00) {
+      if (data[i + 2] == 0x01) {
+        *start_code_len = 3;
+        return i;
+      }
+      if (i + 3 < data.size() && data[i + 2] == 0x00 && data[i + 3] == 0x01) {
+        *start_code_len = 4;
+        return i;
+      }
+    }
+  }
+  return data.size();
+}
+
+bool IsH264ParamSetNal(uint8_t header) {
+  const uint8_t nal_type = header & 0x1Fu;
+  return nal_type == 7u || nal_type == 8u;
+}
+
+bool StartsWithParameterSets(base::span<const uint8_t> data) {
+  size_t start_len = 0;
+  const size_t pos = FindStartCode(data, 0, &start_len);
+  if (pos != 0 || pos + start_len >= data.size()) {
+    return false;
+  }
+  return IsH264ParamSetNal(data[pos + start_len]);
+}
+
+// Extracts leading Annex B parameter set NAL units (H.264 SPS/PPS) when
+// CODEC_DATA and SYNC_FRAME share one output buffer.
+std::vector<uint8_t> ExtractLeadingParameterSets(
+    base::span<const uint8_t> data) {
+  std::vector<uint8_t> param_sets;
+  size_t cursor = 0;
+  while (cursor < data.size()) {
+    size_t start_len = 0;
+    const size_t nalu_start = FindStartCode(data, cursor, &start_len);
+    if (nalu_start >= data.size() || nalu_start + start_len >= data.size()) {
+      break;
+    }
+    if (!IsH264ParamSetNal(data[nalu_start + start_len])) {
+      break;
+    }
+    size_t next_start_len = 0;
+    const size_t next_nalu =
+        FindStartCode(data, nalu_start + start_len, &next_start_len);
+    const auto nalu = data.subspan(nalu_start, next_nalu - nalu_start);
+    param_sets.insert(param_sets.end(), nalu.begin(), nalu.end());
+    cursor = next_nalu;
+  }
+  return param_sets;
+}
 
 int32_t ReadIntOr(OH_AVFormat* format, const char* key, int32_t fallback) {
   int32_t value = 0;
@@ -108,6 +187,14 @@ EncoderStatus OhosVideoEncodeAccelerator::Initialize(
   config_ = config;
   log_ = std::move(media_log);
 
+  if (config.storage_type == Config::StorageType::kGpuMemoryBuffer) {
+    return {EncoderStatus::Codes::kEncoderUnsupportedConfig,
+            "GpuMemoryBuffer input is not supported"};
+  }
+  if (!IsSupportedInputFormat(config.input_format)) {
+    return {EncoderStatus::Codes::kUnsupportedFrameFormat,
+            "Unsupported input pixel format"};
+  }
   if (VideoCodecProfileToVideoCodec(config.output_profile) !=
           VideoCodec::kH264 ||
       !VideoCodecProfileToOhosProfile(config.output_profile)) {
@@ -135,8 +222,18 @@ EncoderStatus OhosVideoEncodeAccelerator::Initialize(
             "External rate control is not supported"};
   }
 
+  if (OH_AVCapability* cap = OH_AVCodec_GetCapabilityByCategory(
+          OH_AVCODEC_MIMETYPE_VIDEO_AVC, /*isEncoder=*/true, HARDWARE);
+      cap && !OH_AVCapability_IsVideoSizeSupported(
+                 cap, config.input_visible_size.width(),
+                 config.input_visible_size.height())) {
+    return {EncoderStatus::Codes::kEncoderUnsupportedConfig,
+            "Input size exceeds hardware encoder capabilities"};
+  }
+
   effective_bitrate_ = config.bitrate;
   effective_framerate_ = config.framerate;
+  encoder_color_space_ = gfx::ColorSpace::CreateREC709();
 
   EncoderStatus status = CreateCodec();
   if (!status.is_ok()) {
@@ -147,14 +244,20 @@ EncoderStatus OhosVideoEncodeAccelerator::Initialize(
     return status;
   }
 
-  const size_t bitstream_buffer_size = EstimateBitstreamBufferSize(
+  const size_t estimated = EstimateBitstreamBufferSize(
       config_.bitrate, config_.framerate, config_.input_format,
       config_.input_visible_size);
+  const size_t uncompressed_nv12 =
+      VideoFrame::AllocationSize(PIXEL_FORMAT_NV12, config_.input_visible_size);
+  output_buffer_size_ =
+      std::clamp(std::max(estimated, uncompressed_nv12), kMinOutputBufferSize,
+                 std::max(estimated, kMaxOutputBufferSize));
   task_runner_->PostTask(
       FROM_HERE,
       base::BindOnce(&Client::RequireBitstreamBuffers,
-                     client_ptr_factory_->GetWeakPtr(), 1u,
-                     config_.input_visible_size, bitstream_buffer_size));
+                     client_ptr_factory_->GetWeakPtr(),
+                     kRequiredOutputBufferCount, config_.input_visible_size,
+                     output_buffer_size_));
   return {EncoderStatus::Codes::kOk};
 }
 
@@ -184,6 +287,9 @@ void OhosVideoEncodeAccelerator::RequestEncodingParametersChange(
     uint32_t framerate,
     const std::optional<gfx::Size>& size) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  if (error_occurred_ || !codec_) {
+    return;
+  }
   if (size.has_value()) {
     NotifyErrorStatus({EncoderStatus::Codes::kEncoderUnsupportedConfig,
                        "Changing the frame size is not supported"});
@@ -356,6 +462,8 @@ EncoderStatus OhosVideoEncodeAccelerator::CreateCodec() {
       VideoCodecProfileToOhosProfile(config_.output_profile).value());
   OH_AVFormat_SetIntValue(format.get(), OH_MD_KEY_I_FRAME_INTERVAL,
                           i_frame_interval_ms);
+  SetOhosColorimetry(format.get(),
+                     VideoColorSpace::FromGfxColorSpace(encoder_color_space_));
 
   OH_AVErrCode result = OH_VideoEncoder_Configure(codec_.get(), format.get());
   if (result != AV_ERR_OK) {
@@ -380,13 +488,16 @@ EncoderStatus OhosVideoEncodeAccelerator::CreateCodec() {
 void OhosVideoEncodeAccelerator::ReadInputLayout() {
   const gfx::Size& size = config_.input_visible_size;
   ScopedOhosAVFormat format(OH_VideoEncoder_GetInputDescription(codec_.get()));
-  // Without stride keys the codec expects tightly packed planes.
+  // Without stride keys the codec expects tightly packed planes; NV12 chroma
+  // rows require even alignment for odd dimensions.
+  const int32_t even_width = (size.width() + 1) & ~1;
+  const int32_t even_height = (size.height() + 1) & ~1;
   input_stride_ =
-      std::max(ReadIntOr(format.get(), OH_MD_KEY_VIDEO_STRIDE, size.width()),
-               size.width());
+      std::max(ReadIntOr(format.get(), OH_MD_KEY_VIDEO_STRIDE, even_width),
+               even_width);
   input_slice_height_ = std::max(
-      ReadIntOr(format.get(), OH_MD_KEY_VIDEO_SLICE_HEIGHT, size.height()),
-      size.height());
+      ReadIntOr(format.get(), OH_MD_KEY_VIDEO_SLICE_HEIGHT, even_height),
+      even_height);
 }
 
 void OhosVideoEncodeAccelerator::NotifyEncoderInfo(
@@ -413,28 +524,22 @@ void OhosVideoEncodeAccelerator::FeedInput() {
     CodecBuffer input = free_inputs_.front();
     free_inputs_.pop_front();
 
-    // Only CPU-visible frames can be converted; the supported profiles never
-    // advertise shared-image input, so a texture frame is a client error.
-    if (pending.frame->HasSharedImage()) {
+    // Only CPU-mappable frames can be converted; shared-image/DMA/opaque
+    // frames cannot be mapped directly on CPU here.
+    const auto storage = pending.frame->storage_type();
+    if (pending.frame->HasSharedImage() ||
+        pending.frame->HasMappableSharedImage() ||
+        (storage != VideoFrame::STORAGE_UNOWNED_MEMORY &&
+         storage != VideoFrame::STORAGE_OWNED_MEMORY &&
+         storage != VideoFrame::STORAGE_SHMEM)) {
       NotifyErrorStatus({EncoderStatus::Codes::kUnsupportedFrameFormat,
-                         "Shared image frames are not supported"});
+                         "Only mappable VideoFrames are supported"});
       return;
-    }
-
-    if (pending.key_frame) {
-      ScopedOhosAVFormat format(OH_AVFormat_Create());
-      if (format) {
-        OH_AVFormat_SetIntValue(format.get(), OH_MD_KEY_REQUEST_I_FRAME, 1);
-        if (OH_VideoEncoder_SetParameter(codec_.get(), format.get()) !=
-            AV_ERR_OK) {
-          MEDIA_LOG(WARNING, log_) << "AVCodecKit rejected a key frame request";
-        }
-      }
     }
 
     const base::TimeDelta timestamp =
         RecordFrameTimestamp(pending.frame->timestamp());
-    if (!FeedInputBuffer(input, *pending.frame, timestamp)) {
+    if (!FeedInputBuffer(input, *pending.frame, timestamp, pending.key_frame)) {
       return;
     }
   }
@@ -442,7 +547,8 @@ void OhosVideoEncodeAccelerator::FeedInput() {
 
 bool OhosVideoEncodeAccelerator::FeedInputBuffer(const CodecBuffer& input,
                                                  const VideoFrame& frame,
-                                                 base::TimeDelta timestamp) {
+                                                 base::TimeDelta timestamp,
+                                                 bool force_keyframe) {
   uint8_t* address = OH_AVBuffer_GetAddr(input.buffer);
   const int32_t capacity = OH_AVBuffer_GetCapacity(input.buffer);
   if (!address || capacity <= 0) {
@@ -455,6 +561,11 @@ bool OhosVideoEncodeAccelerator::FeedInputBuffer(const CodecBuffer& input,
   const size_t stride = static_cast<size_t>(input_stride_);
   const gfx::Size uv_plane_size = VideoFrame::PlaneSizeInSamples(
       PIXEL_FORMAT_NV12, VideoFrame::Plane::kUV, visible_size);
+  if (static_cast<size_t>(uv_plane_size.width()) * 2u > stride) {
+    NotifyErrorStatus({EncoderStatus::Codes::kInvalidInputFrame,
+                       "Input stride is narrower than UV row"});
+    return false;
+  }
 
   base::CheckedNumeric<size_t> y_plane_len = stride;
   y_plane_len *= static_cast<size_t>(input_slice_height_);
@@ -506,6 +617,7 @@ bool OhosVideoEncodeAccelerator::FeedInputBuffer(const CodecBuffer& input,
                        "Could not wrap the codec input buffer"});
     return false;
   }
+  destination->set_color_space(encoder_color_space_);
 
   EncoderStatus convert_status =
       video_frame_converter_.ConvertAndScale(frame, *destination);
@@ -513,6 +625,18 @@ bool OhosVideoEncodeAccelerator::FeedInputBuffer(const CodecBuffer& input,
     NotifyErrorStatus({EncoderStatus::Codes::kFormatConversionError,
                        std::string(convert_status.message())});
     return false;
+  }
+
+  if (force_keyframe) {
+    ScopedOhosAVFormat format(OH_AVFormat_Create());
+    if (format) {
+      OH_AVFormat_SetIntValue(format.get(), OH_MD_KEY_REQUEST_I_FRAME, 1);
+      if (OH_AVBuffer_SetParameter(input.buffer, format.get()) != AV_ERR_OK &&
+          OH_VideoEncoder_SetParameter(codec_.get(), format.get()) !=
+              AV_ERR_OK) {
+        MEDIA_LOG(WARNING, log_) << "AVCodecKit rejected a key frame request";
+      }
+    }
   }
 
   OH_AVCodecBufferAttr attr = {};
@@ -560,7 +684,10 @@ void OhosVideoEncodeAccelerator::DrainOutput() {
                        static_cast<size_t>(attr.size));
     }
 
-    if (attr.flags & AVCODEC_BUFFER_FLAGS_CODEC_DATA) {
+    const bool has_codec_data =
+        (attr.flags & AVCODEC_BUFFER_FLAGS_CODEC_DATA) != 0;
+    const bool key_frame = (attr.flags & AVCODEC_BUFFER_FLAGS_SYNC_FRAME) != 0;
+    if (has_codec_data && !key_frame) {
       config_data_.assign(payload.begin(), payload.end());
       OH_VideoEncoder_FreeOutputBuffer(codec_.get(), output.index);
       pending_outputs_.pop_front();
@@ -576,12 +703,20 @@ void OhosVideoEncodeAccelerator::DrainOutput() {
     }
     pending_outputs_.pop_front();
 
+    if (has_codec_data && key_frame) {
+      std::vector<uint8_t> extracted = ExtractLeadingParameterSets(payload);
+      if (!extracted.empty()) {
+        config_data_ = std::move(extracted);
+      }
+    }
+
     BitstreamBuffer bitstream_buffer =
         std::move(available_bitstream_buffers_.back());
     available_bitstream_buffers_.pop_back();
 
-    const bool key_frame = attr.flags & AVCODEC_BUFFER_FLAGS_SYNC_FRAME;
-    const size_t config_size = key_frame ? config_data_.size() : 0u;
+    const bool prepend_config =
+        key_frame && !config_data_.empty() && !StartsWithParameterSets(payload);
+    const size_t config_size = prepend_config ? config_data_.size() : 0u;
     if (config_size + payload.size() > bitstream_buffer.size()) {
       OH_VideoEncoder_FreeOutputBuffer(codec_.get(), output.index);
       NotifyErrorStatus({EncoderStatus::Codes::kEncoderFailedEncode,
@@ -617,6 +752,7 @@ void OhosVideoEncodeAccelerator::DrainOutput() {
 
     BitstreamBufferMetadata metadata(config_size + payload.size(), key_frame,
                                      real_timestamp);
+    metadata.encoded_color_space = encoder_color_space_;
     task_runner_->PostTask(FROM_HERE,
                            base::BindOnce(&Client::BitstreamBufferReady,
                                           client_ptr_factory_->GetWeakPtr(),

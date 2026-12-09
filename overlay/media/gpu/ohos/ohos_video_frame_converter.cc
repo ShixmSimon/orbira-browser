@@ -18,6 +18,7 @@
 #include "gpu/command_buffer/common/sync_token.h"
 #include "gpu/command_buffer/service/scheduler.h"
 #include "gpu/command_buffer/service/shared_context_state.h"
+#include "gpu/command_buffer/service/shared_image/ohos_native_video_retirement.h"
 #include "skia/buildflags.h"
 #if BUILDFLAG(SKIA_USE_DAWN)
 #include "gpu/command_buffer/service/shared_image/ohos_graphite_video_utils.h"
@@ -33,6 +34,7 @@
 #include "ui/gl/gl_fence.h"
 #include "ui/gl/gl_implementation.h"
 #include "ui/gl/gl_surface_egl.h"
+#include "ui/gl/scoped_make_current.h"
 #include "ui/ozone/platform/ohos/ohos_native_pixmap.h"
 
 #if BUILDFLAG(ENABLE_VULKAN)
@@ -59,7 +61,7 @@ OhosVideoFrameConverter::OhosVideoFrameConverter(
 
 OhosVideoFrameConverter::~OhosVideoFrameConverter() {
   DCHECK(gpu_task_runner_->RunsTasksInCurrentSequence());
-  DestroyStub();
+  DestroyStub(/*destroy_wait_sequence=*/true);
 }
 
 void OhosVideoFrameConverter::Initialize(viz::SharedImageFormat format,
@@ -72,9 +74,11 @@ void OhosVideoFrameConverter::Initialize(viz::SharedImageFormat format,
     get_stub_cb_.Reset();
     if (stub_) {
       stub_->AddDestructionObserver(this);
-      wait_sequence_id_ = stub_->channel()->scheduler()->CreateSequence(
+      scheduler_ = stub_->channel()->scheduler();
+      wait_sequence_id_ = scheduler_->CreateSequence(
           gpu::SchedulingPriority::kHigh, stub_->channel()->task_runner());
       sis_ = stub_->channel()->shared_image_stub();
+      context_state_ = sis_ ? sis_->shared_context_state() : nullptr;
     }
   }
   use_vulkan_ = sis_ && sis_->shared_context_state()->GrContextIsVulkan();
@@ -128,20 +132,68 @@ void OhosVideoFrameConverter::Initialize(viz::SharedImageFormat format,
 void OhosVideoFrameConverter::OnWillDestroyStub(bool have_context) {
   // Cancelling the wait sequence can drop the last frame callback's reference.
   auto keep_alive = base::WrapRefCounted(this);
-  DestroyStub();
+  // Keep wait_sequence_id_ alive while GPU context remains valid so frames
+  // released during/after stub teardown still wait for GPU read completion.
+  DestroyStub(/*destroy_wait_sequence=*/!have_context);
 }
 
-void OhosVideoFrameConverter::DestroyStub() {
+void OhosVideoFrameConverter::DestroyStub(bool destroy_wait_sequence) {
   DCHECK(gpu_task_runner_->RunsTasksInCurrentSequence());
   idle_cache_timer_.Stop();
   LogCacheStats();
   image_cache_.Clear();
   sis_ = nullptr;
   if (stub_) {
-    stub_->channel()->scheduler()->DestroySequence(wait_sequence_id_);
     stub_->RemoveDestructionObserver(this);
     stub_ = nullptr;
   }
+  if (destroy_wait_sequence) {
+    DestroyWaitSequence();
+  }
+}
+
+void OhosVideoFrameConverter::DestroyWaitSequence() {
+  DCHECK(gpu_task_runner_->RunsTasksInCurrentSequence());
+  if (scheduler_ && !wait_sequence_id_.is_null()) {
+    scheduler_->DestroySequence(wait_sequence_id_);
+  }
+  wait_sequence_id_ = gpu::SequenceId();
+  scheduler_ = nullptr;
+}
+
+void OhosVideoFrameConverter::RetireGLPixmap(
+    scoped_refptr<gfx::NativePixmap> pixmap) {
+  if (!pixmap || !context_state_ || context_state_->context_lost()) {
+    return;
+  }
+  std::optional<ui::ScopedMakeCurrent> scoped_make_current;
+  if (!context_state_->IsCurrent(nullptr)) {
+    if (!context_state_->context() || !context_state_->surface()) {
+      gpu::ohos_native_video::Quarantine(std::move(pixmap), context_state_);
+      return;
+    }
+    scoped_make_current.emplace(context_state_->context(),
+                                context_state_->surface());
+    if (!scoped_make_current->IsContextCurrent()) {
+      gpu::ohos_native_video::Quarantine(std::move(pixmap), context_state_);
+      return;
+    }
+  }
+  if (gl::GLFence::IsGpuFenceSupported()) {
+    if (auto gl_fence = gl::GLFence::CreateForGpuFence()) {
+      auto fence = gl_fence->GetGpuFenceHandle();
+      if (!fence.is_null()) {
+        gpu::ohos_native_video::Retire(std::move(pixmap), context_state_,
+                                        std::move(fence));
+        return;
+      }
+    }
+  }
+  if (gl::g_current_gl_context) {
+    gl::g_current_gl_context->glFinishFn();
+    return;
+  }
+  gpu::ohos_native_video::Quarantine(std::move(pixmap), context_state_);
 }
 
 void OhosVideoFrameConverter::Reset(uint32_t generation) {
@@ -339,7 +391,10 @@ void OhosVideoFrameConverter::OnVideoFrameReleased(
     const gpu::SyncToken& sync_token) {
   DCHECK(gpu_task_runner_->RunsTasksInCurrentSequence());
   shared_image->UpdateDestructionSyncToken(sync_token);
-  if (!stub_) {
+  if (!scheduler_ || wait_sequence_id_.is_null()) {
+    if (!use_vulkan_ && !use_graphite_ && reusable_buffer_id) {
+      RetireGLPixmap(std::move(pixmap));
+    }
     return;
   }
   // A mailbox release means submitted work, not necessarily completed work.
@@ -347,7 +402,7 @@ void OhosVideoFrameConverter::OnVideoFrameReleased(
   // Also wait for the external update if a frame was dropped without readers.
   // Keep the converter alive until the wait completes: decoder destruction
   // alone must not destroy the sequence and release an in-flight frame early.
-  stub_->channel()->scheduler()->ScheduleTask(gpu::Scheduler::Task(
+  scheduler_->ScheduleTask(gpu::Scheduler::Task(
       wait_sequence_id_,
       base::BindOnce(&OhosVideoFrameConverter::OnVideoFrameReadComplete,
                      base::WrapRefCounted(this), generation, reusable_buffer_id,
@@ -366,6 +421,11 @@ void OhosVideoFrameConverter::OnVideoFrameReadComplete(
     idle_cache_timer_.Start(
         FROM_HERE, kIdleImportCacheTimeout, this,
         &OhosVideoFrameConverter::ClearIdleCache);
+  }
+  if (!use_vulkan_ && !use_graphite_ && reusable_buffer_id) {
+    // Cached GL SharedImages may outlive the per-frame pixmap; ensure any GL
+    // readers have retired before returning the decoder buffer lease.
+    RetireGLPixmap(std::move(pixmap));
   }
   // Only the per-frame pixmap owns the queue lease. Dropping it posts the
   // release to the decoder even while the cached import remains alive.

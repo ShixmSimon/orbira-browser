@@ -155,7 +155,11 @@ void UpdateOhosDisplayBrightness(std::optional<OhosDisplayBrightness> value) {
   base::RepeatingClosure changed;
   {
     base::AutoLock lock(Brightness().lock);
-    if (Brightness().value == value)
+    // Retain the last published baseline when the content output envelope
+    // shifts by less than 1 nit (e.g. ambient/thermal sdrNits dimming with
+    // steady headroom), avoiding redundant DisplayColorSpaces/GPU reshapes
+    // without letting slow ramps silently drift.
+    if (!OhosDisplayBrightnessContentChanged(Brightness().value, value))
       return;
     Brightness().value = value;
     changed = Brightness().changed;
@@ -316,6 +320,21 @@ void ApplyOhosDisplayBrightness(gfx::DisplayColorSpaces& spaces) {
     spaces.SetSDRMaxLuminanceNits(color.white_millinits / 1000.f);
     spaces.SetHDRMaxLuminanceRelative(
         static_cast<float>(color.peak_millinits) / color.white_millinits);
+    return;
+  }
+  auto* command = base::CommandLine::ForCurrentProcess();
+  uint32_t white_millinits = 0;
+  uint32_t peak_millinits = 0;
+  if (base::StringToUint(
+          command->GetSwitchValueASCII("ohos-hdr-white-millinits"),
+          &white_millinits) &&
+      base::StringToUint(
+          command->GetSwitchValueASCII("ohos-hdr-peak-millinits"),
+          &peak_millinits) &&
+      white_millinits > 0 && peak_millinits >= white_millinits) {
+    spaces.SetSDRMaxLuminanceNits(white_millinits / 1000.f);
+    spaces.SetHDRMaxLuminanceRelative(
+        static_cast<float>(peak_millinits) / white_millinits);
   }
 }
 bool OhosDynamicOutputLuminance() {

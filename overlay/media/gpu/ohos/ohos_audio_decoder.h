@@ -21,7 +21,7 @@
 #include "base/task/sequenced_task_runner.h"
 #include "media/base/audio_decoder.h"
 #include "media/base/audio_decoder_config.h"
-#include "media/base/audio_timestamp_helper.h"
+#include "media/base/audio_discard_helper.h"
 #include "media/base/callback_registry.h"
 #include "media/base/cdm_context.h"
 #include "media/base/channel_layout.h"
@@ -82,12 +82,26 @@ class MEDIA_GPU_EXPORT OhosAudioDecoder final : public AudioDecoder {
     RAW_PTR_EXCLUSION OH_AVBuffer* buffer;
   };
 
-  // What the codec says it produces; read from its output description.
+  // What the codec says it produces; read from stream-changed or output desc.
   struct OutputFormat {
     SampleFormat sample_format;
     ChannelLayout channel_layout;
     int channels;
     int sample_rate;
+    int raw_ohos_format;
+  };
+
+  struct RawOutputFormatSnapshot {
+    std::optional<int32_t> sample_rate;
+    std::optional<int32_t> channels;
+    std::optional<int32_t> sample_format;
+    std::optional<int64_t> channel_layout;
+  };
+
+  enum class QueueResult {
+    kOk,
+    kNoKey,
+    kError,
   };
 
   enum class State {
@@ -117,7 +131,7 @@ class MEDIA_GPU_EXPORT OhosAudioDecoder final : public AudioDecoder {
                                      void* user_data);
 
   void OnCodecError(uint32_t generation, int32_t error_code);
-  void OnStreamChanged(uint32_t generation);
+  void OnStreamChanged(uint32_t generation, RawOutputFormatSnapshot snapshot);
   void OnNeedInputBuffer(uint32_t generation, CodecBuffer input);
   void OnNewOutputBuffer(uint32_t generation, CodecBuffer output);
 
@@ -128,9 +142,13 @@ class MEDIA_GPU_EXPORT OhosAudioDecoder final : public AudioDecoder {
   bool FlushAndRestartCodec();
   void PumpInput();
   void OnCdmEvent(CdmContext::Event event);
-  bool QueueInput(const CodecBuffer& input, const DecoderBuffer& buffer);
-  bool UpdateOutputFormat();
-  void DeliverOutput(const OH_AVCodecBufferAttr& attr, OH_AVBuffer* buffer);
+  QueueResult QueueInput(const CodecBuffer& input, const DecoderBuffer& buffer);
+  bool UpdateOutputFormat(const RawOutputFormatSnapshot* snapshot = nullptr);
+  void EnsureDiscardHelper();
+  size_t ScaledCodecDelayFrames(int sample_rate) const;
+  scoped_refptr<AudioBuffer> CopyOutput(const OH_AVCodecBufferAttr& attr,
+                                        OH_AVBuffer* buffer);
+  void OnDrainComplete();
   void EnterErrorState(const char* reason);
   void AbortPendingDecodes(DecoderStatus status);
 
@@ -160,14 +178,12 @@ class MEDIA_GPU_EXPORT OhosAudioDecoder final : public AudioDecoder {
 
   base::circular_deque<CodecBuffer> free_inputs_;
   base::circular_deque<PendingDecode> pending_decodes_;
+  base::circular_deque<AudioDiscardHelper::TimeInfo> input_time_infos_;
   DecodeCB eos_decode_cb_;
   std::optional<OutputFormat> output_format_;
-  // Output timestamps run on from the first input after a start or reset, by
-  // the frames delivered, as Android's MediaCodecAudioDecoder does: a codec's
-  // own presentation times need not survive a flush.
-  std::unique_ptr<AudioTimestampHelper> timestamp_helper_;
-  // The rate `timestamp_helper_` counts frames at.
-  int timestamp_sample_rate_ = 0;
+  // Manages output timestamps, encoder delay trimming, and discard padding.
+  std::unique_ptr<AudioDiscardHelper> discard_helper_;
+  int discard_sample_rate_ = 0;
   bool logged_first_output_ = false;
 
   SEQUENCE_CHECKER(sequence_checker_);

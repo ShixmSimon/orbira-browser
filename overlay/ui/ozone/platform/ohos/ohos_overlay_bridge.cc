@@ -178,6 +178,28 @@ bool Convert(const OhosOverlayPlane& input, Plane& out) {
 }
 }  // namespace
 
+namespace ui::ohos_overlay {
+bool IsEligibleVideoBuffer(void* native_buffer, uint32_t flags) {
+  auto* buffer = static_cast<OH_NativeBuffer*>(native_buffer);
+  if (!buffer)
+    return false;
+  OH_NativeBuffer_Config config = {};
+  OH_NativeBuffer_GetConfig(buffer, &config);
+  if (config.format != NATIVEBUFFER_PIXEL_FMT_YCBCR_420_SP &&
+      config.format != NATIVEBUFFER_PIXEL_FMT_YCBCR_P010) {
+    return false;
+  }
+  Color color;
+  if (!ReadColor(buffer, color, flags))
+    return false;
+  if (color.transfer == Transfer::kPq &&
+      config.format != NATIVEBUFFER_PIXEL_FMT_YCBCR_P010) {
+    return false;
+  }
+  return true;
+}
+}  // namespace ui::ohos_overlay
+
 struct OhosOverlayHost {
   explicit OhosOverlayHost(std::unique_ptr<Backend> b)
       : owner(pthread_self()), backend(std::move(b)), session(*backend) {}

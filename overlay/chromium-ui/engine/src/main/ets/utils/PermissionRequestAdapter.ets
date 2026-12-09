@@ -60,15 +60,24 @@ export class PermissionRequestAdapter {
   // it reports INVALID for as long as the coarse one is NOT_DETERMINED.
   private static readonly kLocationGate: Permissions =
     'ohos.permission.APPROXIMATELY_LOCATION';
+  private static readonly kCameraPermission: Permissions =
+    'ohos.permission.CAMERA';
+  private static readonly kMicrophonePermission: Permissions =
+    'ohos.permission.MICROPHONE';
+  private static readonly kObservedPermissions: Permissions[] = [
+    PermissionRequestAdapter.kLocationGate,
+    PermissionRequestAdapter.kCameraPermission,
+    PermissionRequestAdapter.kMicrophonePermission
+  ];
 
   private static locationWatcher:
     Callback<abilityAccessCtrl.PermissionStateChangeInfo> | undefined = undefined;
 
   /**
    * Follows the permission instead of sampling it. Chromium's copy is only as
-   * good as the last report, and the user can revoke location in Settings
+   * good as the last report, and the user can revoke location/media in Settings
    * while a page is watching it -- nothing else in the shell would notice, and
-   * the page would go on being told it may locate.
+   * the page would go on being told it may use it.
    *
    * Idempotent: a repeated subscription with the same arguments throws 12100004.
    */
@@ -84,7 +93,7 @@ export class PermissionRequestAdapter {
       };
     try {
       abilityAccessCtrl.createAtManager().on('selfPermissionStateChange',
-        [PermissionRequestAdapter.kLocationGate], watcher);
+        PermissionRequestAdapter.kObservedPermissions, watcher);
       PermissionRequestAdapter.locationWatcher = watcher;
     } catch (error) {
       // Losing the subscription costs freshness, not correctness: the state is
@@ -102,11 +111,34 @@ export class PermissionRequestAdapter {
     PermissionRequestAdapter.locationWatcher = undefined;
     try {
       abilityAccessCtrl.createAtManager().off('selfPermissionStateChange',
-        [PermissionRequestAdapter.kLocationGate], watcher);
+        PermissionRequestAdapter.kObservedPermissions, watcher);
     } catch (error) {
       hilog.warn(0x0000, 'OhosPerm', 'stopObservingLocation threw: %{public}s',
         String(error));
     }
+  }
+
+  static permissionState(permission: Permissions): SystemPermissionState {
+    try {
+      const status = abilityAccessCtrl.createAtManager()
+        .getSelfPermissionStatus(permission);
+      const state = PermissionRequestAdapter.toSystemState(status);
+      hilog.info(0x0000, 'OhosPerm', 'permissionState(%{public}s)=%{public}s status=%{public}d',
+        permission, state, status);
+      return state;
+    } catch (error) {
+      hilog.warn(0x0000, 'OhosPerm', 'permissionState(%{public}s) threw: %{public}s',
+        permission, String(error));
+      return 'notDetermined';
+    }
+  }
+
+  static cameraState(): SystemPermissionState {
+    return PermissionRequestAdapter.permissionState(PermissionRequestAdapter.kCameraPermission);
+  }
+
+  static microphoneState(): SystemPermissionState {
+    return PermissionRequestAdapter.permissionState(PermissionRequestAdapter.kMicrophonePermission);
   }
 
   /**
@@ -115,18 +147,7 @@ export class PermissionRequestAdapter {
    * site grant could achieve, so the site prompt is skipped entirely.
    */
   static locationState(): SystemPermissionState {
-    try {
-      const status = abilityAccessCtrl.createAtManager()
-        .getSelfPermissionStatus(PermissionRequestAdapter.kLocationGate);
-      const state = PermissionRequestAdapter.toSystemState(status);
-      hilog.info(0x0000, 'OhosPerm', 'locationState=%{public}s status=%{public}d',
-        state, status);
-      return state;
-    } catch (error) {
-      hilog.warn(0x0000, 'OhosPerm', 'locationState threw: %{public}s',
-        String(error));
-      return 'notDetermined';
-    }
+    return PermissionRequestAdapter.permissionState(PermissionRequestAdapter.kLocationGate);
   }
 
   /**

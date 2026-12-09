@@ -68,16 +68,31 @@ struct Host {
   ArkUI_NodeHandle node = nullptr;
   ArkUI_RenderNodeHandle render = nullptr;
   ArkUI_NativeNodeAPI_1* api = nullptr;
+  uv_loop_t* loop = nullptr;
   uv_timer_t timer{};
+  struct PollWatcher {
+    uv_poll_t handle{};
+    Host* host = nullptr;
+    int fd = -1;
+    bool active = false;
+  };
+  struct WakeHandle {
+    uv_async_t handle{};
+    Host* host = nullptr;
+  };
+  PollWatcher* poll_watcher = nullptr;
+  WakeHandle* wake = nullptr;
   OhosOverlayHost* session = nullptr;
   HostChannel channel;
   uint64_t owner_token = 0;
   uint64_t parent = 0;
-  bool detached = false;    // protected by mutex
+  bool detached = false;             // protected by mutex
+  bool disconnect_requested = false; // protected by mutex
   bool closing = false;
   bool processed = true;
   uint64_t sequence = 0;
   std::unique_ptr<WireMessage> pending;
+  std::shared_ptr<Buffer> pending_buffers[2];
   std::deque<std::unique_ptr<WireMessage>> outgoing;
   std::shared_ptr<Buffer> current[2];
   uint64_t video_token = 0;
@@ -105,11 +120,62 @@ struct Host {
     std::unique_ptr<Lease> lease(static_cast<Lease*>(data));
     lease->host->Reply(WireOp::kReleased, lease->sequence, lease->plane);
   }
+  void ClosePollWatcher() {
+    if (!poll_watcher)
+      return;
+    auto* watcher = poll_watcher;
+    poll_watcher = nullptr;
+    watcher->host = nullptr;
+    if (watcher->active) {
+      uv_poll_stop(&watcher->handle);
+      watcher->active = false;
+    }
+    uv_close(reinterpret_cast<uv_handle_t*>(&watcher->handle),
+             [](uv_handle_t* h) {
+               delete static_cast<PollWatcher*>(h->data);
+             });
+  }
+  void EnsurePollWatcher() {
+    const int fd = channel.socket();
+    if (fd < 0 || !loop)
+      return;
+    if (poll_watcher && poll_watcher->fd == fd)
+      return;
+    ClosePollWatcher();
+    auto* watcher = new PollWatcher{};
+    watcher->handle.data = watcher;
+    watcher->host = this;
+    watcher->fd = fd;
+    if (uv_poll_init(loop, &watcher->handle, fd) != 0) {
+      delete watcher;
+      return;
+    }
+    if (uv_poll_start(&watcher->handle, UV_READABLE,
+                      [](uv_poll_t* h, int, int) {
+                        auto* p = static_cast<PollWatcher*>(h->data);
+                        if (p && p->host)
+                          p->host->Tick();
+                      }) != 0) {
+      uv_close(reinterpret_cast<uv_handle_t*>(&watcher->handle),
+               [](uv_handle_t* h) {
+                 delete static_cast<PollWatcher*>(h->data);
+               });
+      return;
+    }
+    watcher->active = true;
+    poll_watcher = watcher;
+  }
+  void UpdateTimerRate(bool active) {
+    uv_timer_set_repeat(&timer, active ? 4 : 50);
+  }
   void Disconnect() {
+    ClosePollWatcher();
     channel.Disconnect();
     closing = true;
     outgoing.clear();
     pending.reset();
+    pending_buffers[0].reset();
+    pending_buffers[1].reset();
     current[0].reset();
     current[1].reset();
     // Close is performed by Tick, outside Session::Poll's lease destructor.
@@ -192,9 +258,13 @@ struct Host {
   }
   void Submit() {
     const auto& p = pending->packet;
-    auto primary = ImportParcel(*pending, false);
-    auto video = !p.has_video ? nullptr : p.video_color
-        ? ImportParcel(*pending, true) : GetVideo(p);
+    if (!pending_buffers[0])
+      pending_buffers[0] = ImportParcel(*pending, false);
+    if (p.has_video && !pending_buffers[1])
+      pending_buffers[1] =
+          p.video_color ? ImportParcel(*pending, true) : GetVideo(p);
+    auto& primary = pending_buffers[0];
+    auto& video = pending_buffers[1];
     OhosOverlayResult result = OHOS_OVERLAY_UNSUPPORTED;
     if (primary && (!p.has_video || video)) {
       OhosOverlayFrame frame{};
@@ -220,16 +290,16 @@ struct Host {
       convert(frame.primary, p.primary, first.get());
       if (video)
         convert(frame.video, p.video, second.get());
-      // Parent geometry is viewport-relative, never window-global. ArkUI's
-      // ContentSlot owns its position, clip, visibility and shell stacking.
-      OH_ArkUI_RenderNodeUtils_SetSize(
-          render,
-          static_cast<int32_t>(p.primary.destination.x +
-                               p.primary.destination.width),
-          static_cast<int32_t>(p.primary.destination.y +
-                               p.primary.destination.height));
       result = OhosOverlaySubmit(session, &frame);
       if (result == OHOS_OVERLAY_ACCEPTED) {
+        // Parent geometry is viewport-relative, never window-global. ArkUI's
+        // ContentSlot owns its position, clip, visibility and shell stacking.
+        OH_ArkUI_RenderNodeUtils_SetSize(
+            render,
+            static_cast<int32_t>(p.primary.destination.x +
+                                 p.primary.destination.width),
+            static_cast<int32_t>(p.primary.destination.y +
+                                 p.primary.destination.height));
         first.release();
         second.release();
         current[0] = std::move(primary);
@@ -240,19 +310,25 @@ struct Host {
       }
     }
     if (result == OHOS_OVERLAY_BUSY)
-      return;  // Retain descriptors; retry after releases.
+      return;  // Retain imported buffers/descriptors; retry after releases.
     if (result != OHOS_OVERLAY_ACCEPTED)
       Reply(WireOp::kRejected, p.sequence, 0, result);
+    pending_buffers[0].reset();
+    pending_buffers[1].reset();
     pending.reset();
   }
   void Tick() {
     bool should_detach;
+    bool should_disconnect;
     {
       std::lock_guard<std::mutex> lock(mutex);
       should_detach = detached;
+      should_disconnect = std::exchange(disconnect_requested, false);
     }
     if (should_detach) {
       channel.Stop();
+      Disconnect();
+    } else if (should_disconnect) {
       Disconnect();
     }
     if (channel.PeerLost())
@@ -260,6 +336,8 @@ struct Host {
     if (closing) {
       current[0].reset();
       current[1].reset();
+      pending_buffers[0].reset();
+      pending_buffers[1].reset();
       pending.reset();
       OhosOverlayClose(session);
     }
@@ -270,6 +348,7 @@ struct Host {
       processed = true;
     }
     if (closing && status.state == 3) {
+      ClosePollWatcher();
       channel.Disconnect();
       OhosOverlayDestroy(session);
       session = nullptr;
@@ -285,6 +364,7 @@ struct Host {
             processed = true;
             sequence = video_token = 0;
             outgoing.clear();
+            UpdateTimerRate(false);
             HostLog("GPU channel drained; overlay host ready to reconnect");
             return;
           }
@@ -292,6 +372,14 @@ struct Host {
         }
         channel.Stop();
         hosts.erase(id);
+      }
+      if (wake) {
+        wake->host = nullptr;
+        uv_close(reinterpret_cast<uv_handle_t*>(&wake->handle),
+                 [](uv_handle_t* h) {
+                   delete static_cast<WakeHandle*>(h->data);
+                 });
+        wake = nullptr;
       }
       OH_ArkUI_NodeContent_RemoveNode(content, node);
       OH_ArkUI_RenderNodeUtils_RemoveRenderNode(node, render);
@@ -302,44 +390,59 @@ struct Host {
                [](uv_handle_t* h) { delete static_cast<Host*>(h->data); });
       return;
     }
-    if (closing)
+    if (closing) {
+      UpdateTimerRate(true);
       return;
+    }
     channel.Activate();
-    if (channel.socket() < 0)
+    EnsurePollWatcher();
+    if (channel.socket() < 0) {
+      UpdateTimerRate(false);
       return;
+    }
     while (!outgoing.empty()) {
       if (!SendWireMessage(channel.socket(), *outgoing.front())) {
         if (errno != EAGAIN && errno != EWOULDBLOCK)
           Disconnect();
+        UpdateTimerRate(true);
         return;
       }
       outgoing.pop_front();
     }
-    if (!processed)
+    if (!processed) {
+      UpdateTimerRate(true);
       return;
+    }
     if (!pending) {
       auto msg = std::make_unique<WireMessage>();
       if (!ReceiveWireMessage(channel.socket(), msg.get())) {
         if (errno != EAGAIN && errno != EWOULDBLOCK)
           Disconnect();
+        UpdateTimerRate(closing || !outgoing.empty() ||
+                        status.outstanding_allocations > 0);
         return;
       }
       if (msg->packet.sequence <= sequence) {
         Disconnect();
+        UpdateTimerRate(true);
         return;
       }
       sequence = msg->packet.sequence;
       if (msg->packet.operation == WireOp::kClose) {
         Disconnect();
+        UpdateTimerRate(true);
         return;
       }
       if (msg->packet.operation != WireOp::kFrame) {
         Disconnect();
+        UpdateTimerRate(true);
         return;
       }
       pending = std::move(msg);
     }
     Submit();
+    UpdateTimerRate(closing || pending || !processed || !outgoing.empty() ||
+                    status.outstanding_allocations > 0);
   }
 };
 }  // namespace
@@ -352,6 +455,8 @@ extern "C" int OhosOverlayRegisterVideo(uint64_t token,
                                         void (*release)(void*)) {
   if (!token || !native || !release ||
       (flags & ~OHOS_OVERLAY_SDR_TAGS_PRISTINE))
+    return 0;
+  if (!IsEligibleVideoBuffer(native, flags))
     return 0;
   std::lock_guard<std::mutex> lock(mutex);
   if (hosts.empty() || videos.size() >= 64 || videos.count(token))
@@ -379,7 +484,10 @@ extern "C" int OhosOverlayConnect(const char* id) {
   auto it = hosts.find(id);
   if (it == hosts.end() || it->second->detached)
     return -1;
-  return it->second->channel.Connect();
+  const int fd = it->second->channel.Connect();
+  if (fd >= 0 && it->second->wake)
+    uv_async_send(&it->second->wake->handle);
+  return fd;
 }
 extern "C" int OhosOverlayAttachContent(uint32_t version,
                                         const char* id,
@@ -440,11 +548,29 @@ extern "C" int OhosOverlayAttachContent(uint32_t version,
   host->api->setAttribute(host->node, NODE_CLIP, &item);
   OH_ArkUI_RenderNodeUtils_SetClipToBounds(host->render, 1);
   // Establish the polling owner before creating asynchronous RS resources.
-  if (uv_timer_init(static_cast<uv_loop_t*>(loop), &host->timer)) {
+  host->loop = static_cast<uv_loop_t*>(loop);
+  if (uv_timer_init(host->loop, &host->timer)) {
     cleanup();
     return 0;
   }
   host->timer.data = host.get();
+  host->wake = new Host::WakeHandle{};
+  host->wake->handle.data = host->wake;
+  host->wake->host = host.get();
+  if (uv_async_init(host->loop, &host->wake->handle,
+                    [](uv_async_t* h) {
+                      auto* w = static_cast<Host::WakeHandle*>(h->data);
+                      if (w && w->host)
+                        w->host->Tick();
+                    }) != 0) {
+    delete host->wake;
+    host->wake = nullptr;
+    cleanup();
+    uv_close(reinterpret_cast<uv_handle_t*>(&host->timer),
+             [](uv_handle_t* h) { delete static_cast<Host*>(h->data); });
+    host.release();
+    return 0;
+  }
   const uint64_t token = (static_cast<uint64_t>(gettid()) << 32) | 1;
   const uint64_t parent = ResolveOwnedRenderNode(token, host->render);
   host->owner_token = token;
@@ -454,6 +580,12 @@ extern "C" int OhosOverlayAttachContent(uint32_t version,
           static_cast<unsigned long long>(parent), !!host->session);
   if (!host->session) {
     cleanup();
+    host->wake->host = nullptr;
+    uv_close(reinterpret_cast<uv_handle_t*>(&host->wake->handle),
+             [](uv_handle_t* h) {
+               delete static_cast<Host::WakeHandle*>(h->data);
+             });
+    host->wake = nullptr;
     uv_close(reinterpret_cast<uv_handle_t*>(&host->timer),
              [](uv_handle_t* h) { delete static_cast<Host*>(h->data); });
     host.release();
@@ -462,7 +594,7 @@ extern "C" int OhosOverlayAttachContent(uint32_t version,
   host->timer.data = host.get();
   uv_timer_start(
       &host->timer, [](uv_timer_t* t) { static_cast<Host*>(t->data)->Tick(); },
-      0, 4);
+      0, 50);
   {
     std::lock_guard<std::mutex> lock(mutex);
     hosts.emplace(id, host.get());
@@ -477,6 +609,20 @@ extern "C" void OhosOverlayDetachContent(const char* id) {
     return;
   std::lock_guard<std::mutex> lock(mutex);
   auto it = hosts.find(id);
-  if (it != hosts.end())
+  if (it != hosts.end()) {
     it->second->detached = true;
+    if (it->second->wake)
+      uv_async_send(&it->second->wake->handle);
+  }
+}
+extern "C" void OhosOverlayDisconnectContent(const char* id) {
+  if (!id)
+    return;
+  std::lock_guard<std::mutex> lock(mutex);
+  auto it = hosts.find(id);
+  if (it != hosts.end()) {
+    it->second->disconnect_requested = true;
+    if (it->second->wake)
+      uv_async_send(&it->second->wake->handle);
+  }
 }

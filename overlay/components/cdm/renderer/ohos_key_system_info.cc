@@ -59,7 +59,10 @@ EmeConfig::Rule OhosKeySystemInfo::GetRobustnessConfigRule(
     const std::string& /*key_system*/,
     EmeMediaType /*media_type*/,
     const std::string& requested_robustness,
-    const bool* /*hw_secure_requirement*/) const {
+    const bool* hw_secure_requirement) const {
+  if (hw_secure_requirement && *hw_secure_requirement) {
+    return EmeConfig::UnsupportedRule();
+  }
   // DRM Kit's software level. Pages that name a robustness for every key
   // system alike use Widevine's names; the software ones mean the same here.
   if (requested_robustness.empty() ||

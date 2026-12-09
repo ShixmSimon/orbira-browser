@@ -51,6 +51,7 @@
 #include "base/memory/raw_ptr.h"
 #include "base/memory/ref_counted_memory.h"
 #include "base/memory/scoped_refptr.h"
+#include "base/memory/self_deleting.h"
 #include "base/no_destructor.h"
 #include "base/memory/weak_ptr.h"
 #include "base/strings/string_split.h"
@@ -177,6 +178,7 @@
 #include "chrome/browser/ui/views/frame/browser_view.h"
 #include "chrome/browser/ui/views/side_panel/side_panel.h"
 #include "chrome/browser/ui/views/toolbar/app_menu.h"
+#include "chrome/browser/ui/web_applications/app_browser_controller.h"
 #include "chrome/browser/ui/web_applications/web_app_menu_model.h"
 #include "chrome/browser/web_applications/web_app_command_scheduler.h"
 #include "components/webapps/browser/installable/installable_metrics.h"
@@ -185,7 +187,6 @@
 #include "chrome/browser/web_applications/web_app_provider.h"
 #include "chrome/browser/web_applications/web_app_registrar.h"
 #include "chrome/browser/ui/web_applications/web_app_dialog_utils.h"  // nogncheck
-#include "chrome/browser/web_applications/web_app_tab_helper.h"
 #include "base/scoped_multi_source_observation.h"
 #include "components/find_in_page/find_notification_details.h"
 #include "components/find_in_page/find_result_observer.h"
@@ -193,6 +194,7 @@
 #include "components/find_in_page/find_types.h"
 #include "components/printing/browser/print_to_pdf/pdf_print_result.h"
 #include "components/printing/browser/print_to_pdf/pdf_print_utils.h"
+#include "content/public/browser/browser_thread.h"
 #include "content/public/browser/media_capture_devices.h"
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/navigation_entry.h"
@@ -203,6 +205,7 @@
 #include "content/public/browser/page_navigator.h"
 #include "content/public/browser/document_service.h"
 #include "content/public/browser/render_frame_host.h"
+#include "services/metrics/public/cpp/ukm_source_id.h"
 #include "content/public/browser/render_process_host.h"
 #include "content/public/browser/render_widget_host.h"
 #include "content/public/browser/render_widget_host_view.h"
@@ -352,20 +355,23 @@ struct RuntimeBridgeState {
   bool app_focus_applied GUARDED_BY(lock) = false;
   std::map<gfx::AcceleratedWidget, bool> window_visibility GUARDED_BY(lock);
   std::map<gfx::AcceleratedWidget, bool> window_focus GUARDED_BY(lock);
+  std::set<gfx::AcceleratedWidget> observed_browser_widgets GUARDED_BY(lock);
   // Whether the page in each window was fullscreen at the last poll, so a
   // change is reported once. See IsPageFullscreen().
   std::map<gfx::AcceleratedWidget, bool> page_fullscreen GUARDED_BY(lock);
   // How much of the bottom of each window's page the shell covers with its
   // own floating bar, in DIP. See ApplyViewportInsets().
   std::map<gfx::AcceleratedWidget, int> viewport_bottom_inset GUARDED_BY(lock);
-  // The shell's top bar height and minimum (collapsed) height, in DIP; see
-  // GetAuraShellTopControlsHeight() and GetAuraShellTopControlsMinHeight().
-  int top_controls_height GUARDED_BY(lock) = 0;
-  int top_controls_min_height GUARDED_BY(lock) = 0;
-  // The shell's bottom bar that hides with the top one, in DIP, counted into
-  // the top controls; see GetAuraShellTopControlsHeight(). Not part of
-  // viewport_bottom_inset, which is what stays covered however it scrolls.
-  int bottom_controls_height GUARDED_BY(lock) = 0;
+  struct BrowserControlsMetrics {
+    int top_height = 0;
+    int top_min_height = 0;
+    int bottom_height = 0;
+    float last_shown_ratio = -1.0f;
+  };
+  // Per-window shell bar metrics, in DIP, keyed by browser widget so one
+  // window's shell chrome never bleeds into secondary/incognito/PWA windows.
+  std::map<gfx::AcceleratedWidget, BrowserControlsMetrics> browser_controls
+      GUARDED_BY(lock);
   // The last page each window's controls were shown for, by the navigation
   // entry's unique id: a new page starts with both bars showing.
   std::map<gfx::AcceleratedWidget, int> controls_shown_for_entry
@@ -382,6 +388,26 @@ struct RuntimeBridgeState {
   // moment on every load and refresh (the "bar jumps" report, 2026-10-21).
   base::TimeTicks controls_ratio_hold_until GUARDED_BY(lock);
   bool pending_shutdown GUARDED_BY(lock) = false;
+
+  BrowserControlsMetrics GetControlsLocked(gfx::AcceleratedWidget widget) const
+      EXCLUSIVE_LOCKS_REQUIRED(lock) {
+    if (auto it = browser_controls.find(widget); it != browser_controls.end()) {
+      return it->second;
+    }
+    if (widget == gfx::kNullAcceleratedWidget) {
+      if (browser_controls.size() == 1) {
+        return browser_controls.begin()->second;
+      }
+      return {};
+    }
+    if (ui::IsOhosPrimaryLogicalWindow(widget)) {
+      if (auto it = browser_controls.find(gfx::kNullAcceleratedWidget);
+          it != browser_controls.end()) {
+        return it->second;
+      }
+    }
+    return {};
+  }
 
   bool IsCameraForeground() const EXCLUSIVE_LOCKS_REQUIRED(lock) {
     return app_visible &&
@@ -435,6 +461,33 @@ gfx::AcceleratedWidget GetBrowserWidget(BrowserWindowInterface* browser) {
   return native_window && native_window->GetHost()
              ? native_window->GetHost()->GetAcceleratedWidget()
              : gfx::kNullAcceleratedWidget;
+}
+
+// Installed web apps have their own surface and no Lumie toolbar or dock.
+bool IsWebAppBrowser(BrowserWindowInterface* browser) {
+  return browser &&
+         (browser->GetType() == BrowserWindowInterface::Type::TYPE_APP ||
+          browser->GetType() == BrowserWindowInterface::Type::TYPE_APP_POPUP);
+}
+
+// A desktop shortcut identifies the installed window, even before its first tab
+// is inserted and after its page navigates outside the app's scope.
+void PopulateWebAppIdentity(BrowserWindowInterface* browser,
+                            AuraShellWindowMetadata& metadata) {
+  metadata.is_pwa = IsWebAppBrowser(browser);
+  if (!metadata.is_pwa) {
+    return;
+  }
+  const auto* controller = web_app::AppBrowserController::From(browser);
+  if (!controller) {
+    return;
+  }
+  metadata.app_id = controller->app_id();
+  auto* provider = web_app::WebAppProvider::GetForWebApps(browser->GetProfile());
+  if (provider && provider->on_registry_ready().is_signaled()) {
+    metadata.start_url =
+        provider->registrar_unsafe().GetAppStartUrl(metadata.app_id).spec();
+  }
 }
 
 BrowserWindowInterface* FindBrowserForWidget(gfx::AcceleratedWidget widget) {
@@ -986,12 +1039,17 @@ std::set<std::string>& PermissionsAlreadyRequested() {
   return *requested;
 }
 
-// Keyed by the request id the shell echoes back, so a caller that asked for a
-// specific permission is answered when that request finishes rather than when
-// any of them does.
-std::map<int, base::OnceClosure>& PendingPermissionRequests() {
-  static base::NoDestructor<std::map<int, base::OnceClosure>> pending;
+// Keyed by the request id the shell echoes back, so every caller waiting on a
+// specific permission is answered once that request finishes.
+std::map<int, std::vector<base::OnceClosure>>& PendingPermissionRequests() {
+  static base::NoDestructor<std::map<int, std::vector<base::OnceClosure>>>
+      pending;
   return *pending;
+}
+
+std::map<std::string, int>& InFlightPermissionRequests() {
+  static base::NoDestructor<std::map<std::string, int>> in_flight;
+  return *in_flight;
 }
 
 int& NextPermissionRequestId() {
@@ -1001,16 +1059,19 @@ int& NextPermissionRequestId() {
 
 // Ask the shell for the permissions this content setting needs. Each is asked
 // for at most once per run; re-prompting for one the user declined is nagging.
-//
-// Whether the process already holds one is left to the shell. The NDK can read
-// that (OH_AT_CheckSelfPermission) but lives in libability_runtime, which this
-// target does not link, and the check buys nothing:
-// requestPermissionsFromUser returns a granted permission immediately without
-// showing anything, and does not re-prompt for a denied one either.
+// If another caller already started the OS prompt for one of these permissions,
+// queue `done` behind that in-flight request so we never answer early while
+// the HarmonyOS prompt is still on screen.
 void RequestOhosPermissionsFor(ContentSettingsType content_type,
                                base::OnceClosure done = base::OnceClosure()) {
   base::ListValue wanted;
+  std::optional<int> in_flight_request_id;
   for (const char* permission : OhosPermissionsFor(content_type)) {
+    if (auto it = InFlightPermissionRequests().find(permission);
+        it != InFlightPermissionRequests().end()) {
+      in_flight_request_id = it->second;
+      continue;
+    }
     if (!PermissionsAlreadyRequested().insert(permission).second) {
       continue;
     }
@@ -1018,13 +1079,30 @@ void RequestOhosPermissionsFor(ContentSettingsType content_type,
   }
   if (wanted.empty()) {
     if (done) {
-      std::move(done).Run();
+      if (in_flight_request_id) {
+        PendingPermissionRequests()[*in_flight_request_id].push_back(
+            std::move(done));
+      } else {
+        if (::system_permission_settings::GetOhosSystemPermission(
+                content_type) ==
+            ::system_permission_settings::SystemPermission::kNotDetermined) {
+          ::system_permission_settings::SetOhosSystemPermission(
+              content_type,
+              ::system_permission_settings::SystemPermission::kDenied);
+        }
+        std::move(done).Run();
+      }
     }
     return;
   }
   const int request_id = ++NextPermissionRequestId();
+  for (const base::Value& entry : wanted) {
+    if (const std::string* permission = entry.GetIfString()) {
+      InFlightPermissionRequests()[*permission] = request_id;
+    }
+  }
   if (done) {
-    PendingPermissionRequests()[request_id] = std::move(done);
+    PendingPermissionRequests()[request_id].push_back(std::move(done));
   }
   base::DictValue event;
   event.Set("event", "permissionsRequested");
@@ -1182,6 +1260,12 @@ class OhosWebPermissionWatcher : public content_settings::Observer,
       const ContentSettingsPattern& secondary_pattern,
       ContentSettingsTypeSet content_type_set) override {
     for (ContentSettingsType content_type : kOhosBackedPermissions) {
+      // Camera and mic are registered with system_permission_settings so the
+      // media permission flow awaits RequestOhosPermissionsFor() directly.
+      if (content_type == ContentSettingsType::MEDIASTREAM_CAMERA ||
+          content_type == ContentSettingsType::MEDIASTREAM_MIC) {
+        continue;
+      }
       if (content_type_set.Contains(content_type) &&
           AnySiteAllows(content_type)) {
         RequestOhosPermissionsFor(content_type);
@@ -1464,6 +1548,48 @@ std::string ShellTabId(content::WebContents* contents) {
   }
   const SessionID id = sessions::SessionTabHelper::IdForTab(contents);
   return id.is_valid() ? base::NumberToString(id.id()) : std::string();
+}
+
+std::string ShellBackNavigationId(content::WebContents* contents) {
+  if (contents->IsBeingDestroyed()) {
+    return {};
+  }
+  const auto* entry = contents->GetController().GetLastCommittedEntry();
+  auto* frame = contents->GetPrimaryMainFrame();
+  if (!entry || !frame || !frame->IsActive() || !frame->IsRenderFrameLive()) {
+    return {};
+  }
+  // A reload can reuse the history entry. The primary page's source ID
+  // comes from the last committed cross-document navigation.
+  const ukm::SourceId document_id = frame->GetPageUkmSourceId();
+  if (document_id == ukm::kInvalidSourceId) {
+    return {};
+  }
+  return base::StrCat({base::NumberToString(entry->GetUniqueID()), ":",
+                       base::NumberToString(document_id)});
+}
+
+bool MatchesShellBackTarget(content::WebContents* active,
+                            const base::DictValue& command) {
+  if (!command.Find("tabId")) {
+    return true;
+  }
+  const std::string* tab = command.FindString("tabId");
+  if (!active || !tab || tab->empty() || *tab != ShellTabId(active)) {
+    return false;
+  }
+  if (command.Find("navigationId")) {
+    const std::string* navigation = command.FindString("navigationId");
+    if (!navigation || navigation->empty() ||
+        *navigation != ShellBackNavigationId(active)) {
+      return false;
+    }
+  }
+  if (command.Find("url")) {
+    const std::string* url = command.FindString("url");
+    return url && *url == ShellVisibleUrl(active->GetVisibleURL());
+  }
+  return true;
 }
 
 content::WebContents* FindTabById(TabStripModel* tabs,
@@ -1980,25 +2106,28 @@ ExtensionPopupAnchor ExtensionPopupAnchorFor(BrowserWindowInterface* browser,
     return {rect, views::BubbleBorder::TOP_RIGHT};
   }
 
-  // Nothing reported -- a phone, no toolbar to point at. Anchor a constant
-  // distance above the real screen bottom, so the popup's bottom does not move
-  // when the dock is hidden or pinned. The dock is drawn above the popup and
-  // must be cleared. The bubble's offscreen adjustment -- which fits it into a
-  // work area that shrinks by the dock -- is off for BOTTOM_CENTER (see
-  // ExtensionPopup's constructor). The browser window is not used here because
-  // its bottom can follow the dock.
-  const gfx::Rect screen_bounds =
-      display::Screen::Get()
-          ->GetDisplayNearestPoint(window.CenterPoint())
-          .bounds();
-  // What the dock covers: dock extent (60vp classic, 48vp chrome) + float
-  // margin (16vp) + bottom safe area (28vp) = 92vp. A constant, not the live
-  // inset -- the inset also includes the page viewport's own bottom inset and
-  // changes with the dock's visibility.
-  constexpr int kDockCover = 92;
-  const int reserved = kDockCover;
-  return {gfx::Rect(window.CenterPoint().x(),
-                   screen_bounds.bottom() - reserved, 0, 0),
+  // Nothing reported -- a phone, with no toolbar to point at: a point at
+  // the middle of the window's width, just above whatever the shell draws
+  // over the bottom of the page (setViewportInsets), so the popup opens
+  // upward from there, centred. It used to hang from a strip across the
+  // bottom edge, which put it against the left side and under the shell's
+  // bottom bar.
+  int bottom_inset = 0;
+  {
+    RuntimeBridgeState& state = GetState();
+    base::AutoLock lock(state.lock);
+    auto inset = state.viewport_bottom_inset.find(widget);
+    if (inset != state.viewport_bottom_inset.end()) {
+      bottom_inset = inset->second;
+    }
+    // A dock that hides with the page is not in the inset; it is showing
+    // when an extension button on it is tapped, so open above it.
+    if (!IsWebAppBrowser(browser)) {
+      bottom_inset += state.GetControlsLocked(widget).bottom_height;
+    }
+  }
+  return {gfx::Rect(window.CenterPoint().x(), window.bottom() - bottom_inset,
+                    0, 0),
           views::BubbleBorder::BOTTOM_CENTER};
 }
 
@@ -2765,11 +2894,6 @@ void SendTabThumbnails(gfx::AcceleratedWidget widget,
 
 // --- Tab groups. ----------------------------------------------------------
 
-// Both defined further down, with the recently-closed helpers.
-sessions::TabRestoreService* RestoreServiceFor(BrowserWindowInterface* browser);
-void RememberOpenerOfClosedTab(sessions::TabRestoreService* service,
-                               content::WebContents* opener);
-
 // How the shell closes a tab. CLOSE_USER_GESTURE alone closes it and forgets
 // it: nothing reaches TabRestoreService, so the tab is missing from recently
 // closed and cannot be restored, which is what the group's undo depends on.
@@ -2871,15 +2995,15 @@ void GroupTabsById(TabStripModel* tabs, const base::DictValue& command) {
 
 // Close a tab the shell named, and afterwards go where it asked.
 void CloseTabById(gfx::AcceleratedWidget widget,
-                  BrowserWindowInterface* browser,
                   TabStripModel* tabs,
                   const base::DictValue& command) {
   content::WebContents* target = FindTabById(tabs, command.FindString("id"));
-  if (!target) {
+  if (!target ||
+      (command.Find("tabId") && target != tabs->GetActiveWebContents())) {
     return;
   }
-  const std::optional<int> index = tabs->GetIndexOfWebContents(target);
-  if (!index) {
+  const int index = tabs->GetIndexOfWebContents(target);
+  if (index == TabStripModel::kNoTab) {
     return;
   }
   // Read before the close: the tab is gone by the time it returns, and with
@@ -2896,19 +3020,16 @@ void CloseTabById(gfx::AcceleratedWidget widget,
                        ui::PAGE_TRANSITION_TYPED, 0);
     return;
   }
-  // Read before the close, and paired with the entry it produces, so undoing
-  // the close can put the reader back where they were.
-  content::WebContents* had_opener = chrome::ohos::PageOpenerOf(target);
-  tabs->CloseWebContentsAt(*index, kCloseAndRemember);
-  RememberOpenerOfClosedTab(RestoreServiceFor(browser), had_opener);
+  tabs->CloseWebContentsAt(index, kCloseAndRemember);
   if (!opener) {
     // Whatever Chromium picked. Its rule -- the tab to the right, or the one
     // that opened this one if it knows -- is the same rule every browser
     // uses and there is no reason to have a different one.
     return;
   }
-  if (const std::optional<int> back = tabs->GetIndexOfWebContents(opener)) {
-    tabs->ActivateTabAt(*back);
+  const int back = tabs->GetIndexOfWebContents(opener);
+  if (back != TabStripModel::kNoTab) {
+    tabs->ActivateTabAt(back);
   }
 }
 
@@ -2978,33 +3099,42 @@ void ToggleReaderMode(content::WebContents* contents) {
 // Windows are left out on purpose: the shell has one window per browser and
 // nothing to restore a window into.
 
-// Who opened the tab behind each recently-closed entry.
-//
-// The opener does not travel with the entry. TabRestoreService builds it from
-// the live tab through PopulateTab(), which copies navigations, the user
-// agent and a few other things but not the tab's session extra data -- that
-// is only filled in when an entry is read back from the session file, which
-// is the restart case rather than this one. So the pair is kept here, keyed
-// by the entry the close produced, for as long as that entry exists.
-//
-// Only closes the engine performs are recorded. A page closing itself with
-// window.close() is not, which is the honest limit: the shell's undo is what
-// this is for, and that always comes through here.
+// Keep the live opener under the exact history entry for a same-run undo.
 std::map<int, base::WeakPtr<content::WebContents>>& OpenersByClosedEntry() {
   static base::NoDestructor<std::map<int, base::WeakPtr<content::WebContents>>>
       map;
   return *map;
 }
 
-// Call with the opener read before the close; pairs it with whatever entry
-// the close just produced.
-void RememberOpenerOfClosedTab(sessions::TabRestoreService* service,
-                               content::WebContents* opener) {
-  if (!service || !opener || service->entries().empty()) {
+void NotifyRestorableTabClosures(gfx::AcceleratedWidget widget,
+                                TabStripModel* tabs,
+                                const TabStripModelChange& change) {
+  if (change.type() != TabStripModelChange::kRemoved ||
+      tabs->profile()->IsOffTheRecord()) {
     return;
   }
-  OpenersByClosedEntry()[service->entries().front()->id.id()] =
-      opener->GetWeakPtr();
+  // After beforeunload, Chromium pairs each removed WebContents with the
+  // entry created for it. Other tabs (including identical URLs in another
+  // window) can close while a beforeunload dialog is open.
+  for (const auto& removed : change.GetRemove()->contents) {
+    if (!removed.session_id || !removed.session_id->is_valid()) {
+      continue;
+    }
+    const std::string tab_id = ShellTabId(removed.contents);
+    if (tab_id.empty()) {
+      continue;
+    }
+    const int closed_id = removed.session_id->id();
+    if (auto* opener = chrome::ohos::PageOpenerOf(removed.contents)) {
+      OpenersByClosedEntry()[closed_id] = opener->GetWeakPtr();
+    }
+    base::DictValue event;
+    event.Set("event", "tabClosed");
+    event.Set("incognito", false);
+    event.Set("tabId", tab_id);
+    event.Set("closedId", base::NumberToString(closed_id));
+    DispatchRuntimeEvent(widget, std::move(event));
+  }
 }
 
 sessions::TabRestoreService* RestoreServiceFor(
@@ -3095,20 +3225,19 @@ void RestoreRecentlyClosed(BrowserWindowInterface* browser,
     return;
   }
   auto remembered = OpenersByClosedEntry().find(entry.id());
-  content::WebContents* opener =
-      remembered != OpenersByClosedEntry().end() ? remembered->second.get()
-                                                 : nullptr;
+  base::WeakPtr<content::WebContents> opener;
   if (remembered != OpenersByClosedEntry().end()) {
+    opener = remembered->second;
     OpenersByClosedEntry().erase(remembered);
   }
-  service->RestoreEntryById(context, entry,
-                            WindowOpenDisposition::NEW_FOREGROUND_TAB);
+  const auto restored = service->RestoreEntryById(
+      context, entry, WindowOpenDisposition::kNewForegroundTab);
   // The restored tab is the active one, and it is a new tab with a new id, so
   // the relation has to be made again rather than found. Skipped when the
   // opener has itself been closed in the meantime.
-  if (opener) {
+  if (opener && restored && !restored->empty()) {
     chrome::ohos::RecordPageOpener(
-        browser->GetTabStripModel()->GetActiveWebContents(), opener);
+        browser->GetTabStripModel()->GetActiveWebContents(), opener.get());
   }
 }
 
@@ -3495,6 +3624,7 @@ std::string BuildBrowserStateJson(std::string_view ui_family,
   state.Set("uiFamily", std::string(ui_family));
   state.Set("ready", false);
   state.Set("tabCount", 0);
+  state.Set("tabCloseReceipts", true);
   state.Set("activeTabIndex", -1);
   state.Set("sidePanelVisible", false);
   state.Set("sidePanelEntryId", "");
@@ -3519,15 +3649,18 @@ std::string BuildBrowserStateJson(std::string_view ui_family,
   // tab.
   state.Set("canCloseOnBack", false);
   state.Set("canGoForward", false);
-  state.Set("isPwaWindow", false);
+  AuraShellWindowMetadata app_metadata;
+  PopulateWebAppIdentity(browser, app_metadata);
+  const bool is_pwa_window = app_metadata.is_pwa;
+  state.Set("isPwaWindow", is_pwa_window);
   // Whether newIncognitoWindow will do anything on this device. False on
   // phones, where --single-process rules out a second profile entirely.
   state.Set("incognitoSupported",
             !content::RenderProcessHost::run_renderer_in_process());
   state.Set("isIncognito", browser && browser->GetProfile() &&
                                browser->GetProfile()->IsOffTheRecord());
-  state.Set("pwaAppId", "");
-  state.Set("pwaStartUrl", "");
+  state.Set("pwaAppId", app_metadata.app_id);
+  state.Set("pwaStartUrl", app_metadata.start_url);
   state.Set("bookmarked", false);
 
   TabStripModel* tabs = browser ? browser->GetTabStripModel() : nullptr;
@@ -3539,10 +3672,6 @@ std::string BuildBrowserStateJson(std::string_view ui_family,
   }
 
   state.Set("ready", true);
-  const bool is_pwa_window =
-      browser->GetType() == BrowserWindowInterface::Type::TYPE_APP ||
-      browser->GetType() == BrowserWindowInterface::Type::TYPE_APP_POPUP;
-  state.Set("isPwaWindow", is_pwa_window);
   state.Set("tabCount", tabs->count());
   state.Set("activeTabIndex", tabs->active_index());
   const BrowserTargetState target =
@@ -3680,6 +3809,10 @@ std::string BuildBrowserStateJson(std::string_view ui_family,
                    << " committed=" << UrlForLog(committed);
       url = committed;
     }
+    const std::string navigation_id = ShellBackNavigationId(active);
+    if (!navigation_id.empty()) {
+      state.Set("activeNavigationId", navigation_id);
+    }
     state.Set("bookmarked", IsUrlBookmarked(browser->GetProfile(), url));
     const std::string visible_url = ShellVisibleUrl(url);
     state.Set("url", visible_url);
@@ -3726,18 +3859,8 @@ std::string BuildBrowserStateJson(std::string_view ui_family,
       state.Set("backUrl", entry_url(here - 1));
       state.Set("forwardUrl", entry_url(here + 1));
     }
-    if (is_pwa_window) {
+    if (is_pwa_window && app_metadata.start_url.empty()) {
       state.Set("pwaStartUrl", url.spec());
-      if (const webapps::AppId* app_id =
-              web_app::WebAppTabHelper::GetAppId(active)) {
-        state.Set("pwaAppId", *app_id);
-        if (web_app::WebAppProvider* provider =
-                web_app::WebAppProvider::GetForWebApps(browser->GetProfile())) {
-          state.Set(
-              "pwaStartUrl",
-              provider->registrar_unsafe().GetAppStartUrl(*app_id).spec());
-        }
-      }
     }
   }
 
@@ -4443,7 +4566,8 @@ class BrowserStateWatcher : public TabStripModelObserver,
                             public zoom::ZoomObserver,
                             public dom_distiller::DistillabilityObserver {
  public:
-  explicit BrowserStateWatcher(TabStripModel* tabs) : tabs_(tabs), startup_(tabs) {
+  BrowserStateWatcher(TabStripModel* tabs, gfx::AcceleratedWidget widget)
+      : tabs_(tabs), widget_(widget), startup_(tabs) {
     tabs_->AddObserver(this);
     Follow(tabs_->GetActiveWebContents());
     WatchEveryTab();
@@ -4461,6 +4585,7 @@ class BrowserStateWatcher : public TabStripModelObserver,
   void OnTabStripModelChanged(TabStripModel* tab_strip_model,
                               const TabStripModelChange& change,
                               const TabStripSelectionChange& selection) override {
+    NotifyRestorableTabClosures(widget_, tab_strip_model, change);
     Follow(tab_strip_model->GetActiveWebContents());
     WatchEveryTab();
     RequestBrowserStateUpdate();
@@ -4601,6 +4726,7 @@ class BrowserStateWatcher : public TabStripModelObserver,
   }
 
   const raw_ptr<TabStripModel> tabs_;
+  const gfx::AcceleratedWidget widget_;
   StartupHandoff startup_;
   raw_ptr<zoom::ZoomController> zoom_ = nullptr;
 };
@@ -4631,13 +4757,13 @@ void BrowserStateWatcher::OnTabStripModelDestroyed(
 
 // Starts watching `tabs` if nothing does yet. Every rebuild calls this for
 // every window, so a new window is watched from its first one.
-void WatchBrowserState(TabStripModel* tabs) {
+void WatchBrowserState(TabStripModel* tabs, gfx::AcceleratedWidget widget) {
   if (!tabs) {
     return;
   }
   auto& watchers = GetBrowserStateWatchers();
   if (!watchers.contains(tabs)) {
-    watchers.emplace(tabs, std::make_unique<BrowserStateWatcher>(tabs));
+    watchers.emplace(tabs, std::make_unique<BrowserStateWatcher>(tabs, widget));
   }
 }
 
@@ -4668,7 +4794,6 @@ void UpdateBrowserStateOnUiThread(uint64_t generation,
   GetStateUpdateScheduler().last_run = base::TimeTicks::Now();
   std::string ui_family;
   std::map<gfx::AcceleratedWidget, int> bottom_insets;
-  int top_controls_height = 0;
   {
     RuntimeBridgeState& state = GetState();
     base::AutoLock lock(state.lock);
@@ -4677,7 +4802,6 @@ void UpdateBrowserStateOnUiThread(uint64_t generation,
     }
     ui_family = state.ui_family;
     bottom_insets = state.viewport_bottom_inset;
-    top_controls_height = state.top_controls_height;
   }
 
   const bool mobile = IsMobileUiFamily(ui_family);
@@ -4690,20 +4814,31 @@ void UpdateBrowserStateOnUiThread(uint64_t generation,
   if (GlobalBrowserCollection* browsers =
           GlobalBrowserCollection::GetInstance()) {
     browsers->ForEach(
-        [&snapshots, &page_fullscreen, &ui_family, &bottom_insets,
-         top_controls_height](
+        [&snapshots, &page_fullscreen, &ui_family, &bottom_insets](
             BrowserWindowInterface* browser) {
           const gfx::AcceleratedWidget widget = GetBrowserWidget(browser);
           if (widget != gfx::kNullAcceleratedWidget) {
             const auto inset = bottom_insets.find(widget);
             TabStripModel* tabs = browser->GetTabStripModel();
-            WatchBrowserState(tabs);
+            WatchBrowserState(tabs, widget);
             UpdateShellAccessibility(widget,
                                      tabs ? tabs->GetActiveWebContents() : nullptr);
             if (inset != bottom_insets.end() && tabs) {
               ApplyViewportInsets(tabs->GetActiveWebContents(), inset->second);
             }
-            if (top_controls_height > 0 && tabs) {
+            if (tabs && IsWebAppBrowser(browser)) {
+              // A tab moved into an app can retain its old page transform.
+              ApplyTopControlsOffset(tabs->GetActiveWebContents(), 0.0f);
+            }
+            int widget_top_controls_height = 0;
+            {
+              RuntimeBridgeState& state = GetState();
+              base::AutoLock lock(state.lock);
+              widget_top_controls_height =
+                  state.GetControlsLocked(widget).top_height;
+            }
+            if (widget_top_controls_height > 0 && tabs &&
+                !IsWebAppBrowser(browser)) {
               content::WebContents* active = tabs->GetActiveWebContents();
               content::RenderWidgetHostView* view =
                   active ? active->GetRenderWidgetHostView() : nullptr;
@@ -4762,10 +4897,42 @@ void UpdateBrowserStateOnUiThread(uint64_t generation,
   // pageFullscreenChanged, once per change. Read with the rest of the state
   // rather than observed, so it cannot miss a change the page made while
   // the shell was not listening, and costs one bool per window per poll.
+  std::set<gfx::AcceleratedWidget> live_widgets;
+  for (const auto& [widget, _] : snapshots) {
+    live_widgets.insert(widget);
+  }
   std::vector<std::pair<gfx::AcceleratedWidget, bool>> fullscreen_changed;
+  std::optional<bool> camera_foreground_changed;
   {
     RuntimeBridgeState& state = GetState();
     base::AutoLock lock(state.lock);
+    const bool was_camera_foreground = state.IsCameraForeground();
+    for (gfx::AcceleratedWidget widget : live_widgets) {
+      state.observed_browser_widgets.insert(widget);
+    }
+    for (auto it = state.observed_browser_widgets.begin();
+         it != state.observed_browser_widgets.end();) {
+      if (!live_widgets.contains(*it)) {
+        const gfx::AcceleratedWidget closed_widget = *it;
+        it = state.observed_browser_widgets.erase(it);
+        state.window_visibility.erase(closed_widget);
+        state.window_focus.erase(closed_widget);
+        state.page_fullscreen.erase(closed_widget);
+        state.last_browser_state_json.erase(closed_widget);
+        state.viewport_bottom_inset.erase(closed_widget);
+        state.controls_shown_for.erase(closed_widget);
+        state.controls_shown_for_entry.erase(closed_widget);
+      } else {
+        ++it;
+      }
+    }
+    const bool is_camera_foreground = state.IsCameraForeground();
+    if (was_camera_foreground != is_camera_foreground) {
+      if (!is_camera_foreground) {
+        ui::SetOhosApplicationVisible(false);
+      }
+      camera_foreground_changed = is_camera_foreground;
+    }
     for (const auto& [widget, fullscreen] : page_fullscreen) {
       auto [previous, inserted] =
           state.page_fullscreen.try_emplace(widget, false);
@@ -4774,6 +4941,10 @@ void UpdateBrowserStateOnUiThread(uint64_t generation,
         fullscreen_changed.emplace_back(widget, fullscreen);
       }
     }
+  }
+  if (camera_foreground_changed.has_value()) {
+    content::MediaCaptureDevices::SetApplicationForegroundForOhos(
+        *camera_foreground_changed);
   }
   for (const auto& [widget, fullscreen] : fullscreen_changed) {
     LOG(WARNING) << "OHOS page fullscreen: " << fullscreen;
@@ -4899,7 +5070,7 @@ void PollBrowserStateOnUiThread(uint64_t generation) {
     RuntimeBridgeState& state = GetState();
     base::AutoLock lock(state.lock);
     if (!state.ui_task_runner || state.browser_generation != generation ||
-        !state.app_visible) {
+        !state.IsCameraForeground()) {
       StatePollGeneration() = 0;
       return;
     }
@@ -4926,7 +5097,7 @@ void EnsureStatePoll(uint64_t generation) {
   {
     RuntimeBridgeState& state = GetState();
     base::AutoLock lock(state.lock);
-    if (!state.app_visible) {
+    if (!state.IsCameraForeground()) {
       return;
     }
   }
@@ -4961,7 +5132,7 @@ void NavigateOnUiThread(gfx::AcceleratedWidget widget,
   }
 
   content::OpenURLParams params(
-      url, content::Referrer(), WindowOpenDisposition::CURRENT_TAB,
+      url, content::Referrer(), WindowOpenDisposition::kCurrentTab,
       transition, /*is_renderer_initiated=*/false);
   browser->OpenURL(params, {});
 }
@@ -5403,26 +5574,35 @@ void ExecuteBrowserCommandOnUiThread(gfx::AcceleratedWidget widget,
     return;
   }
 
-#if BUILDFLAG(OS_LEVEL_GEOLOCATION_PERMISSION_SUPPORTED)
   if (*name == "systemPermissionState") {
-    // The shell reports the app's own location permission: at startup, and
-    // again whenever a request it ran changes it.
-    const std::string* location = command.FindString("location");
-    if (location) {
-      ::system_permission_settings::SystemPermission state =
-          ::system_permission_settings::SystemPermission::kNotDetermined;
-      if (*location == "allowed") {
-        state = ::system_permission_settings::SystemPermission::kAllowed;
-      } else if (*location == "denied") {
-        state = ::system_permission_settings::SystemPermission::kDenied;
+    auto parse_permission_state = [](const std::string& value) {
+      if (value == "allowed") {
+        return ::system_permission_settings::SystemPermission::kAllowed;
       }
+      if (value == "denied") {
+        return ::system_permission_settings::SystemPermission::kDenied;
+      }
+      return ::system_permission_settings::SystemPermission::kNotDetermined;
+    };
+#if BUILDFLAG(OS_LEVEL_GEOLOCATION_PERMISSION_SUPPORTED)
+    if (const std::string* location = command.FindString("location")) {
       ::system_permission_settings::SetOhosSystemPermission(
-          ContentSettingsType::GEOLOCATION, state);
+          ContentSettingsType::GEOLOCATION, parse_permission_state(*location));
       SystemGeolocationSourceOhos::NotifyPermissionChanged();
+    }
+#endif
+    if (const std::string* camera = command.FindString("camera")) {
+      ::system_permission_settings::SetOhosSystemPermission(
+          ContentSettingsType::MEDIASTREAM_CAMERA,
+          parse_permission_state(*camera));
+    }
+    if (const std::string* microphone = command.FindString("microphone")) {
+      ::system_permission_settings::SetOhosSystemPermission(
+          ContentSettingsType::MEDIASTREAM_MIC,
+          parse_permission_state(*microphone));
     }
     return;
   }
-#endif
 
   if (*name == "permissionResult") {
     const base::ListValue* granted_values = command.FindList("granted");
@@ -5453,11 +5633,33 @@ void ExecuteBrowserCommandOnUiThread(gfx::AcceleratedWidget widget,
       }
     }
     if (const std::optional<int> request_id = command.FindInt("requestId")) {
+      for (const auto& [perm_name, in_flight_id] :
+           InFlightPermissionRequests()) {
+        if (in_flight_id != *request_id) {
+          continue;
+        }
+        if (std::optional<ContentSettingsType> type =
+                ContentTypeForOhosPermission(perm_name);
+            type &&
+            ::system_permission_settings::GetOhosSystemPermission(*type) ==
+                ::system_permission_settings::SystemPermission::
+                    kNotDetermined) {
+          ::system_permission_settings::SetOhosSystemPermission(
+              *type, ::system_permission_settings::SystemPermission::kDenied);
+        }
+      }
+      std::erase_if(InFlightPermissionRequests(), [id = *request_id](const auto& item) {
+        return item.second == id;
+      });
       auto pending = PendingPermissionRequests().find(*request_id);
       if (pending != PendingPermissionRequests().end()) {
-        base::OnceClosure done = std::move(pending->second);
+        std::vector<base::OnceClosure> callbacks = std::move(pending->second);
         PendingPermissionRequests().erase(pending);
-        std::move(done).Run();
+        for (auto& done : callbacks) {
+          if (done) {
+            std::move(done).Run();
+          }
+        }
       }
     }
     // Nothing to retry on a denial: the permission stays on the asked-once
@@ -5630,7 +5832,7 @@ void ExecuteBrowserCommandOnUiThread(gfx::AcceleratedWidget widget,
   }
   if (*name == "startupProbe") {
     if (tabs && widget != gfx::kNullAcceleratedWidget) {
-      WatchBrowserState(tabs);
+      WatchBrowserState(tabs, widget);
       GetBrowserStateWatchers().at(tabs)->RequestStartup(widget, command);
     }
     return;
@@ -5699,6 +5901,22 @@ void ExecuteBrowserCommandOnUiThread(gfx::AcceleratedWidget widget,
     }
     return;
   }
+  if (HandleShellExtensionUpdateCommand(*name, widget, browser, command)) {
+    return;
+  }
+  content::WebContents* active = tabs ? tabs->GetActiveWebContents() : nullptr;
+  if ((*name == "handleBack" || *name == "back" || *name == "home" ||
+       *name == "closeTabById") &&
+      !MatchesShellBackTarget(active, command)) {
+    if (*name == "handleBack") {
+      base::DictValue event;
+      event.Set("event", "backHandled");
+      event.Set("handled", true);
+      event.Set("requestId", command.FindInt("requestId").value_or(0));
+      DispatchRuntimeEvent(widget, std::move(event));
+    }
+    return;
+  }
   if (!browser || !tabs) {
     LOG(ERROR) << "OHOS Aura shell command has no active browser: " << *name;
     return;
@@ -5710,7 +5928,6 @@ void ExecuteBrowserCommandOnUiThread(gfx::AcceleratedWidget widget,
     return;
   }
 
-  content::WebContents* active = tabs->GetActiveWebContents();
   if (*name == "findInPage" && active) {
     const std::string* text = command.FindString("text");
     auto* helper = find_in_page::FindTabHelper::FromWebContents(active);
@@ -5867,12 +6084,13 @@ void ExecuteBrowserCommandOnUiThread(gfx::AcceleratedWidget widget,
     {
       RuntimeBridgeState& state = GetState();
       base::AutoLock lock(state.lock);
-      state.top_controls_height = top;
-      state.top_controls_min_height = min_top;
-      state.bottom_controls_height = bottom;
+      auto& controls = state.browser_controls[widget];
+      controls.top_height = top;
+      controls.top_min_height = min_top;
+      controls.bottom_height = bottom;
+      controls.last_shown_ratio = -1.0f;
       state.controls_shown_for[widget] = reinterpret_cast<uintptr_t>(
           active ? active->GetRenderWidgetHostView() : nullptr);
-      state.last_shown_ratio = -1.0f;
       bottom_inset = state.viewport_bottom_inset[widget];
     }
     LOG(WARNING) << "OHOS browser controls: top=" << top << " min=" << min_top
@@ -6098,7 +6316,7 @@ void ExecuteBrowserCommandOnUiThread(gfx::AcceleratedWidget widget,
         if (BrowserWindowInterface* incognito =
                 CreateBrowserWindow(std::move(create_params))) {
           incognito->OpenGURL(GURL("chrome://newtab/"),
-                              WindowOpenDisposition::NEW_FOREGROUND_TAB);
+                              WindowOpenDisposition::kNewForegroundTab);
 
         }
       }
@@ -6114,8 +6332,8 @@ void ExecuteBrowserCommandOnUiThread(gfx::AcceleratedWidget widget,
     const std::optional<tab_groups::TabGroupId> group =
         FindGroupById(tabs, command.FindString("groupId"));
     const WindowOpenDisposition disposition =
-        background ? WindowOpenDisposition::NEW_BACKGROUND_TAB
-                   : WindowOpenDisposition::NEW_FOREGROUND_TAB;
+        background ? WindowOpenDisposition::kNewBackgroundTab
+                   : WindowOpenDisposition::kNewForegroundTab;
     if (group) {
       // Into the named group, at its end. PAGE_TRANSITION_LINK rather than
       // TYPED: this came from a link in a page, and the transition is what
@@ -6143,12 +6361,8 @@ void ExecuteBrowserCommandOnUiThread(gfx::AcceleratedWidget widget,
                                     ui::PAGE_TRANSITION_TYPED,
                                     /*is_renderer_initiated=*/false);
       content::WebContents* opened = browser->OpenURL(params, {});
-      // Continuing a page from another device: the same article, in the same
-      // place, in a window of a different width -- so a fraction of the
-      // document rather than a pixel offset.
-      if (const std::optional<double> ratio =
-              command.FindDouble("scrollRatio")) {
-        chrome::ohos::RestoreScrollRatioOnce(opened, *ratio);
+      if (command.Find("scrollRatio")) {
+        chrome::ohos::RestorePagePosition(opened, url, command);
       }
     }
   } else if (*name == "pageDragFinished") {
@@ -6199,11 +6413,14 @@ void ExecuteBrowserCommandOnUiThread(gfx::AcceleratedWidget widget,
     if (left_fullscreen) {
       fullscreen->ExitFullscreenModeForTab(active);
     }
-    const bool closed_dialog =
-        !left_fullscreen && CloseTopBrowserDialog(browser);
-    const bool page_handled = !left_fullscreen && !closed_dialog && active &&
-                              active->SignalCloseWatcherIfActive();
-    event.Set("handled", left_fullscreen || closed_dialog || page_handled);
+    const bool fullscreen_only =
+        command.FindBool("fullscreenOnly").value_or(false);
+    const bool consumed = left_fullscreen || fullscreen_only;
+    const bool closed_dialog = !consumed && CloseTopBrowserDialog(browser);
+    const bool page_handled =
+        !consumed && !closed_dialog && active &&
+        active->SignalCloseWatcherIfActive();
+    event.Set("handled", consumed || closed_dialog || page_handled);
     if (left_fullscreen) {
       event.Set("by", "fullscreen");
     } else if (closed_dialog || page_handled) {
@@ -6251,19 +6468,21 @@ void ExecuteBrowserCommandOnUiThread(gfx::AcceleratedWidget widget,
       }
     }
   } else if (*name == "closeTabById") {
-    CloseTabById(widget, browser, tabs, command);
+    CloseTabById(widget, tabs, command);
   } else if (*name == "activateTab") {
     if (const std::optional<int> index = ReadTabIndex(tabs, command)) {
       tabs->ActivateTabAt(*index);
     }
   } else if (*name == "closeTab") {
+    // A delayed tap can name a tab that another action already closed.
+    if (const std::string* id = command.FindString("id"); id && !id->empty()) {
+      CloseTabById(widget, tabs, command);
+      return;
+    }
     const int index =
         ReadTabIndex(tabs, command).value_or(tabs->active_index());
     if (tabs->ContainsIndex(index) && tabs->count() > 1) {
-      content::WebContents* had_opener =
-          chrome::ohos::PageOpenerOf(tabs->GetWebContentsAt(index));
       tabs->CloseWebContentsAt(index, kCloseAndRemember);
-      RememberOpenerOfClosedTab(RestoreServiceFor(browser), had_opener);
     } else if (active) {
       NavigateOnUiThread(widget, GURL("chrome://newtab/"),
                        ui::PAGE_TRANSITION_TYPED, 0);
@@ -6483,19 +6702,24 @@ content::WebContents* GetAuraShellAccessibilityContents(
 // the gesture bar. Counted into the top controls, the renderer grows the
 // page by both; the page offset and the ratio the shell sees are worked out
 // for the top bar alone, below.
-int GetAuraShellTopControlsHeight() {
+int GetAuraShellTopControlsHeight(gfx::NativeWindow window) {
+  const gfx::AcceleratedWidget widget =
+      window && window->GetHost() ? window->GetHost()->GetAcceleratedWidget()
+                                  : gfx::kNullAcceleratedWidget;
   RuntimeBridgeState& state = GetState();
   base::AutoLock lock(state.lock);
-  return DipToPixels(state.top_controls_height +
-                     (state.top_controls_height > 0
-                          ? state.bottom_controls_height
-                          : 0));
+  const auto controls = state.GetControlsLocked(widget);
+  return DipToPixels(controls.top_height +
+                     (controls.top_height > 0 ? controls.bottom_height : 0));
 }
 
-int GetAuraShellTopControlsMinHeight() {
+int GetAuraShellTopControlsMinHeight(gfx::NativeWindow window) {
+  const gfx::AcceleratedWidget widget =
+      window && window->GetHost() ? window->GetHost()->GetAcceleratedWidget()
+                                  : gfx::kNullAcceleratedWidget;
   RuntimeBridgeState& state = GetState();
   base::AutoLock lock(state.lock);
-  return DipToPixels(state.top_controls_min_height);
+  return DipToPixels(state.GetControlsLocked(widget).top_min_height);
 }
 
 namespace {
@@ -6517,11 +6741,19 @@ void ApplyTopControlsOffset(content::WebContents* contents, float ratio) {
   if (!window) {
     return;
   }
+  BrowserWindowInterface* browser = FindBrowserForWebContents(contents);
+  const gfx::AcceleratedWidget widget =
+      browser ? GetBrowserWidget(browser)
+              : (window->GetHost() ? window->GetHost()->GetAcceleratedWidget()
+                                   : gfx::kNullAcceleratedWidget);
   int top_dip = 0;
   {
     RuntimeBridgeState& state = GetState();
     base::AutoLock lock(state.lock);
-    top_dip = state.top_controls_height;
+    top_dip = state.GetControlsLocked(widget).top_height;
+  }
+  if (IsWebAppBrowser(browser)) {
+    top_dip = 0;
   }
   const int height = DipToPixels(top_dip);
   const float scale = window->layer()->device_scale_factor();
@@ -6808,9 +7040,12 @@ gfx::Insets ModalDialogInsetsForWidget(gfx::AcceleratedWidget widget) {
   }
   // The dock is not in the inset: it hides with the page, and is held
   // showing while a dialog is up (OnAuraShellWebContentsBlocked).
-  bottom += state.bottom_controls_height;
-  return gfx::Insets::TLBR(std::max(0, state.top_controls_height), 0,
-                           std::max(0, bottom), 0);
+  const auto controls = state.GetControlsLocked(widget);
+  if (!web_app) {
+    bottom += controls.bottom_height;
+  }
+  return gfx::Insets::TLBR(web_app ? 0 : std::max(0, controls.top_height),
+                           0, std::max(0, bottom), 0);
 }
 
 }  // namespace
@@ -6827,13 +7062,15 @@ gfx::Insets GetAuraShellModalDialogInsetsForWindow(gfx::NativeWindow window) {
 
 void OnAuraShellWebContentsBlocked(content::WebContents* contents,
                                    bool blocked) {
-  if (!contents) {
+  BrowserWindowInterface* browser = FindBrowserForWebContents(contents);
+  if (!contents || IsWebAppBrowser(browser)) {
     return;
   }
+  const gfx::AcceleratedWidget widget = GetBrowserWidget(browser);
   {
     RuntimeBridgeState& state = GetState();
     base::AutoLock lock(state.lock);
-    if (state.top_controls_height <= 0) {
+    if (state.GetControlsLocked(widget).top_height <= 0) {
       return;
     }
   }
@@ -6847,6 +7084,12 @@ void OnAuraShellWebContentsBlocked(content::WebContents* contents,
 
 void OnAuraShellTopControlsShownRatio(content::WebContents* contents,
                                       float renderer_ratio) {
+  BrowserWindowInterface* browser = FindBrowserForWebContents(contents);
+  if (IsWebAppBrowser(browser)) {
+    ApplyTopControlsOffset(contents, 0.0f);
+    return;
+  }
+  const gfx::AcceleratedWidget widget = GetBrowserWidget(browser);
   // The renderer's ratio is of the top bar and the dock together (see
   // GetAuraShellTopControlsHeight()), from minTop over their sum up to 1.
   // The shell's is of its top bar alone, from minTop over the top bar up to
@@ -6857,13 +7100,14 @@ void OnAuraShellTopControlsShownRatio(content::WebContents* contents,
   {
     RuntimeBridgeState& state = GetState();
     base::AutoLock lock(state.lock);
-    const float top = state.top_controls_height;
-    const float total = top + state.bottom_controls_height;
+    const auto controls = state.GetControlsLocked(widget);
+    const float top = controls.top_height;
+    const float total = top + controls.bottom_height;
     // All the way down to the minimum, in the renderer's terms.
     hidden = top > 0 &&
-             renderer_ratio <= state.top_controls_min_height / total + 0.001f;
-    if (state.bottom_controls_height > 0 && top > 0) {
-      const float min = state.top_controls_min_height;
+             renderer_ratio <= controls.top_min_height / total + 0.001f;
+    if (controls.bottom_height > 0 && top > 0) {
+      const float min = controls.top_min_height;
       const float renderer_min = min / total;
       const float normalised =
           renderer_min < 1.0f
@@ -6895,15 +7139,16 @@ void OnAuraShellTopControlsShownRatio(content::WebContents* contents,
   {
     RuntimeBridgeState& state = GetState();
     base::AutoLock lock(state.lock);
-    if (state.top_controls_height <= 0 || ratio == state.last_shown_ratio) {
+    auto it = state.browser_controls.find(widget);
+    if (it == state.browser_controls.end() || it->second.top_height <= 0 ||
+        ratio == it->second.last_shown_ratio) {
       return;
     }
-    if (state.last_shown_ratio < 0.0f) {
+    if (it->second.last_shown_ratio < 0.0f) {
       LOG(WARNING) << "OHOS browser controls: first shown ratio " << ratio;
     }
-    state.last_shown_ratio = ratio;
+    it->second.last_shown_ratio = ratio;
   }
-  BrowserWindowInterface* browser = FindBrowserForWebContents(contents);
   if (!browser || browser->GetTabStripModel()->GetActiveWebContents() !=
                       contents) {
     return;
@@ -7059,6 +7304,7 @@ void NotifyAuraShellBrowserStopped() {
   state.activation_epoch.clear();
   state.window_visibility.clear();
   state.window_focus.clear();
+  state.observed_browser_widgets.clear();
   state.app_focus_applied = false;
   state.default_browser_state_callback.Reset();
   state.is_default_browser.reset();
@@ -7411,6 +7657,11 @@ void RestoreAuraShellPopupWindow(gfx::AcceleratedWidget widget) {
 
 std::optional<AuraShellWindowMetadata> GetAuraShellWindowMetadata(
     gfx::AcceleratedWidget widget) {
+  // An ArkUI listener registration can synchronously replay visible windows
+  // from the N-API thread. BrowserWindowInterface and Views belong to UI.
+  if (!content::BrowserThread::CurrentlyOn(content::BrowserThread::UI)) {
+    return std::nullopt;
+  }
   BrowserWindowInterface* browser = FindBrowserForWidget(widget);
   if (!browser) {
     return std::nullopt;
@@ -7429,9 +7680,7 @@ std::optional<AuraShellWindowMetadata> GetAuraShellWindowMetadata(
     }
     return metadata;
   }
-  metadata.is_pwa =
-      browser->GetType() == BrowserWindowInterface::Type::TYPE_APP ||
-      browser->GetType() == BrowserWindowInterface::Type::TYPE_APP_POPUP;
+  PopulateWebAppIdentity(browser, metadata);
   metadata.is_web_popup =
       browser->GetType() == BrowserWindowInterface::Type::TYPE_POPUP;
   bool desktop_popup = false;
@@ -7457,27 +7706,33 @@ std::optional<AuraShellWindowMetadata> GetAuraShellWindowMetadata(
     return metadata;
   }
   metadata.url = active->GetVisibleURL().spec();
-  metadata.start_url = metadata.url;
-  metadata.title = base::UTF16ToUTF8(active->GetTitle());
-  if (metadata.is_pwa) {
-    if (const webapps::AppId* app_id =
-            web_app::WebAppTabHelper::GetAppId(active)) {
-      metadata.app_id = *app_id;
-      if (web_app::WebAppProvider* provider =
-              web_app::WebAppProvider::GetForWebApps(browser->GetProfile())) {
-        metadata.start_url =
-            provider->registrar_unsafe().GetAppStartUrl(*app_id).spec();
-      }
-    }
+  if (metadata.start_url.empty()) {
+    metadata.start_url = metadata.url;
   }
+  metadata.title = base::UTF16ToUTF8(active->GetTitle());
   return metadata;
 }
 
 // "shell", "native", or empty for the old rule. Read far more often than it
-// is written, and written once before the browser starts.
-std::string& BrowserChromeMode() {
+// is written.
+base::Lock& ChromeSettingsLock() {
+  static base::NoDestructor<base::Lock> lock;
+  return *lock;
+}
+
+std::string& BrowserChromeModeStorage() {
   static base::NoDestructor<std::string> mode;
   return *mode;
+}
+
+std::string GetBrowserChromeMode() {
+  base::AutoLock lock(ChromeSettingsLock());
+  return BrowserChromeModeStorage();
+}
+
+void SetBrowserChromeMode(const std::string& mode) {
+  base::AutoLock lock(ChromeSettingsLock());
+  BrowserChromeModeStorage() = mode;
 }
 
 // Keyboard shortcuts whose UI the shell owns. Chromium still resolves the key
@@ -7569,7 +7824,7 @@ bool DispatchAuraShellLinkHovered(content::WebContents* contents,
 }
 
 void UpdateAuraShellBrowserChrome(const std::string& browser_chrome) {
-  BrowserChromeMode() = browser_chrome;
+  SetBrowserChromeMode(browser_chrome);
 }
 
 // The settings switch, which is a different thing from the screen changing
@@ -7581,10 +7836,13 @@ void SetAuraShellBrowserChrome(const std::string& mode) {
   if (mode != "shell" && mode != "native") {
     return;
   }
-  if (BrowserChromeMode() == mode) {
-    return;
+  {
+    base::AutoLock lock(ChromeSettingsLock());
+    if (BrowserChromeModeStorage() == mode) {
+      return;
+    }
+    BrowserChromeModeStorage() = mode;
   }
-  BrowserChromeMode() = mode;
   // Reuses the path that already hides and restores the frame when the screen
   // changes: BrowserView and ToolbarView remember what they hid, so coming
   // back is not lossy and the tabs are untouched.
@@ -7628,7 +7886,7 @@ bool ShellDrawsSurface(std::string_view name) {
 }
 
 bool IsAuraShellChromeHiddenByShell() {
-  const std::string& mode = BrowserChromeMode();
+  const std::string mode = GetBrowserChromeMode();
   if (mode == "shell") {
     return true;
   }
@@ -7973,40 +8231,48 @@ void UpdateAuraShellFreeWindowMode(bool enabled) {
 }
 
 // File-local: the header exposes the two accessors, not the storage.
-static std::u16string& UiMenuLabel() {
+static std::u16string& UiMenuLabelStorage() {
   static base::NoDestructor<std::u16string> label;
   return *label;
 }
 
-static std::u16string& ProductName() {
+static std::u16string& ProductNameStorage() {
   static base::NoDestructor<std::u16string> name;
   return *name;
 }
 
 void SetAuraShellProductName(const std::string& name) {
-  ProductName() = base::UTF8ToUTF16(name);
+  base::AutoLock lock(ChromeSettingsLock());
+  ProductNameStorage() = base::UTF8ToUTF16(name);
 }
 
 std::u16string WithAuraShellProductName(std::u16string text) {
-  if (!ProductName().empty()) {
-    base::ReplaceSubstringsAfterOffset(&text, 0, u"Chromium", ProductName());
+  std::u16string product;
+  {
+    base::AutoLock lock(ChromeSettingsLock());
+    product = ProductNameStorage();
+  }
+  if (!product.empty()) {
+    base::ReplaceSubstringsAfterOffset(&text, 0, u"Chromium", product);
   }
   return text;
 }
 
 void SetAuraShellUiMenuLabel(const std::string& label) {
-  UiMenuLabel() = base::UTF8ToUTF16(label);
+  base::AutoLock lock(ChromeSettingsLock());
+  UiMenuLabelStorage() = base::UTF8ToUTF16(label);
 }
 
 std::u16string AuraShellUiMenuLabel() {
-  return UiMenuLabel();
+  base::AutoLock lock(ChromeSettingsLock());
+  return UiMenuLabelStorage();
 }
 
 bool IsAuraShellNativeChromeChosen() {
   // Only the explicit setting counts. Unset means a phone, where the native
   // UI is simply what there is and the shell has no setting to come back
   // to, so offering the way back would lead nowhere.
-  return BrowserChromeMode() == "native";
+  return GetBrowserChromeMode() == "native";
 }
 
 void RequestAuraShellBrowserChrome(const std::string& mode) {
@@ -8041,6 +8307,9 @@ void SetAuraShellBrowserVisible(gfx::AcceleratedWidget widget, bool visible) {
       }
     } else {
       state.window_visibility[widget] = visible;
+      state.app_visible = std::ranges::any_of(
+          state.window_visibility,
+          [](const auto& item) { return item.second; });
       if (!visible) {
         state.window_focus[widget] = false;
       }
@@ -8178,8 +8447,9 @@ class ShellShareService
     : public content::DocumentService<blink::mojom::ShareService> {
  public:
   ShellShareService(content::RenderFrameHost& frame,
-                    mojo::PendingReceiver<blink::mojom::ShareService> receiver)
-      : DocumentService(frame, std::move(receiver)) {}
+                    mojo::PendingReceiver<blink::mojom::ShareService> receiver,
+                    base::SelfDeletingPassKey key)
+      : DocumentService(frame, std::move(receiver), key) {}
 
   void Share(const std::string& title,
              const std::string& text,
@@ -8203,6 +8473,9 @@ class ShellShareService
     DispatchRuntimeEvent(GetBrowserWidget(browser), std::move(event));
     std::move(callback).Run(blink::mojom::ShareError::OK);
   }
+
+ private:
+  ~ShellShareService() override = default;
 };
 
 }  // namespace
@@ -8211,7 +8484,7 @@ void BindAuraShellShareService(
     content::RenderFrameHost* frame,
     mojo::PendingReceiver<blink::mojom::ShareService> receiver) {
   // DocumentService owns itself and goes with the document.
-  new ShellShareService(*frame, std::move(receiver));
+  base::MakeSelfDeleting<ShellShareService>(*frame, std::move(receiver));
 }
 
 namespace {
@@ -8376,10 +8649,10 @@ class ShellDateTimeChooser
  public:
   ShellDateTimeChooser(
       content::RenderFrameHost& frame,
-      mojo::PendingReceiver<blink::mojom::DateTimeChooser> receiver)
-      : DocumentService(frame, std::move(receiver)) {}
+      mojo::PendingReceiver<blink::mojom::DateTimeChooser> receiver,
+      base::SelfDeletingPassKey key)
+      : DocumentService(frame, std::move(receiver), key) {}
 
-  ~ShellDateTimeChooser() override { Finish(false, 0); }
 
   void OpenDateTimeDialog(blink::mojom::DateTimeDialogValuePtr value,
                           OpenDateTimeDialogCallback callback) override {
@@ -8445,6 +8718,8 @@ class ShellDateTimeChooser
   }
 
  private:
+  ~ShellDateTimeChooser() override { Finish(false, 0); }
+
   void Finish(bool success, double value) {
     if (request_id_) {
       DateTimePickerRequests().erase(request_id_);
@@ -8493,7 +8768,7 @@ void BindAuraShellDateTimeChooser(
     content::RenderFrameHost* frame,
     mojo::PendingReceiver<blink::mojom::DateTimeChooser> receiver) {
   // DocumentService owns itself and goes with the document.
-  new ShellDateTimeChooser(*frame, std::move(receiver));
+  base::MakeSelfDeleting<ShellDateTimeChooser>(*frame, std::move(receiver));
 }
 
 void CompleteShellDateTimePicker(const base::DictValue& command) {
@@ -8710,8 +8985,18 @@ void LaunchShellWebApp(const base::DictValue& command) {
                  << (app_id ? *app_id : std::string());
     return;
   }
-  provider->scheduler().LaunchApp(*app_id, std::nullopt, base::DoNothing(),
-                                  apps::LaunchSource::kFromOtherApp);
+  provider->scheduler().LaunchApp(
+      *app_id, std::nullopt,
+      base::BindOnce([](base::WeakPtr<BrowserWindowInterface> browser,
+                        base::WeakPtr<content::WebContents>,
+                        apps::LaunchContainer) {
+        // The initial Show can precede browser registration. Replay only the
+        // exact window returned by this launch if it still needs a surface.
+        if (IsWebAppBrowser(browser.get())) {
+          ui::ReplayOhosAuxiliaryWindowState(GetBrowserWidget(browser.get()));
+        }
+      }),
+      apps::LaunchSource::kFromOtherApp);
 }
 
 // getWebApps { requestId } -> webApps { requestId, apps: [{ appId, title,
@@ -9002,21 +9287,13 @@ std::map<int, base::WeakPtr<ShellNfc>>& ShellNfcSessions() {
 class ShellNfc : public content::DocumentService<device::mojom::NFC> {
  public:
   ShellNfc(content::RenderFrameHost& frame,
-           mojo::PendingReceiver<device::mojom::NFC> receiver)
-      : DocumentService(frame, std::move(receiver)),
+           mojo::PendingReceiver<device::mojom::NFC> receiver,
+           base::SelfDeletingPassKey key)
+      : DocumentService(frame, std::move(receiver), key),
         session_id_(NextShellPickerRequestId()) {
     ShellNfcSessions()[session_id_] = weak_factory_.GetWeakPtr();
   }
 
-  ~ShellNfc() override {
-    ShellNfcSessions().erase(session_id_);
-    if (!watch_ids_.empty()) {
-      Dispatch("nfcScanStop", base::DictValue());
-    }
-    FinishWatches(Cancelled());
-    FinishWrite(Cancelled());
-    FinishReadOnly(Cancelled());
-  }
 
   // device::mojom::NFC:
   void SetClient(mojo::PendingRemote<device::mojom::NFCClient> client) override {
@@ -9143,6 +9420,16 @@ class ShellNfc : public content::DocumentService<device::mojom::NFC> {
   }
 
  private:
+  ~ShellNfc() override {
+    ShellNfcSessions().erase(session_id_);
+    if (!watch_ids_.empty()) {
+      Dispatch("nfcScanStop", base::DictValue());
+    }
+    FinishWatches(Cancelled());
+    FinishWrite(Cancelled());
+    FinishReadOnly(Cancelled());
+  }
+
   static device::mojom::NDEFErrorPtr Cancelled() {
     return device::mojom::NDEFError::New(
         device::mojom::NDEFErrorType::OPERATION_CANCELLED,
@@ -9197,7 +9484,7 @@ class ShellNfc : public content::DocumentService<device::mojom::NFC> {
 void BindAuraShellNfc(content::RenderFrameHost* frame,
                       mojo::PendingReceiver<device::mojom::NFC> receiver) {
   // DocumentService owns itself and goes with the document.
-  new ShellNfc(*frame, std::move(receiver));
+  base::MakeSelfDeleting<ShellNfc>(*frame, std::move(receiver));
 }
 
 // nfcScanStarted { requestId, errorType?, message? } / nfcTagRead {

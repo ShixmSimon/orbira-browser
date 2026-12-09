@@ -16,11 +16,16 @@ namespace {
 
 bool GetHomeSubdirectory(const char* name, base::FilePath* result) {
   base::FilePath home;
-  if (!base::PathService::Get(base::DIR_HOME, &home)) {
-    return false;
+  if (base::PathService::Get(base::DIR_HOME, &home) &&
+      home.value() != "/tmp") {
+    *result = home.AppendASCII(name);
+    return true;
   }
-  *result = home.AppendASCII(name);
-  return true;
+  if (GetDefaultUserDataDirectory(&home)) {
+    *result = home.AppendASCII(name);
+    return true;
+  }
+  return false;
 }
 
 }  // namespace

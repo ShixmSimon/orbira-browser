@@ -1,8 +1,10 @@
-# OHOS V8 source overlays
+# OHOS V8 patches (Chromium 158)
 
-These three files are based on V8 revision
-`b3d6849efaf11696198e15b32290e6d6b0d540c1`, pinned by Chromium 154.0.8037.97.
-Keep their upstream content synchronized when changing the V8 DEPS revision.
+On `hmos-158-adapter` (V8 revision `87d7094b57ea42ac78cc43b88db46808eca9829f`,
+pinned by Chromium `158.0.8127.107`), `patches/migration-158/v8.patch` and
+`patches/ohos-runtime-v8-subrepo-158.patch` are the single source of truth for
+V8 source changes. Duplicate whole-file copies in `overlay/v8/` were removed so
+overlay sync cannot overwrite future V8 security/minor updates.
 
 On OHOS, an emulated address subspace can map shared buffers within its owned
 reservation. Private/shared allocations use the same region allocator, and

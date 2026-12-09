@@ -25,7 +25,7 @@ import { SystemServiceEmitter, SystemServiceHandler } from './SystemServiceBridg
 const DOMAIN: number = 0x0000;
 const TAG: string = 'FontScale';
 
-let emitScale: SystemServiceEmitter | null = null;
+const emitScales: Set<SystemServiceEmitter> = new Set();
 let currentScale: number = 1;
 let watching: boolean = false;
 
@@ -41,10 +41,13 @@ class FontScaleWatcher extends EnvironmentCallback {
     }
     currentScale = scale;
     hilog.info(DOMAIN, TAG, 'system font scale %{public}f', scale);
-    if (emitScale !== null) {
-      const data: Record<string, Object> = { 'scale': scale };
-      emitScale('scale', data);
-    }
+    const data: Record<string, Object> = { 'scale': scale };
+    emitScales.forEach((emitter: SystemServiceEmitter): void => {
+      try {
+        emitter('scale', data);
+      } catch {
+      }
+    });
   }
 
   onMemoryLevel(_level: AbilityConstant.MemoryLevel): void {
@@ -52,8 +55,11 @@ class FontScaleWatcher extends EnvironmentCallback {
 }
 
 export class FontScaleService implements SystemServiceHandler {
+  private readonly emitter: SystemServiceEmitter;
+
   constructor(context: common.UIAbilityContext, emit: SystemServiceEmitter) {
-    emitScale = emit;
+    this.emitter = emit;
+    emitScales.add(emit);
     if (watching) {
       return;
     }
@@ -64,6 +70,10 @@ export class FontScaleService implements SystemServiceHandler {
     } catch (error) {
       hilog.warn(DOMAIN, TAG, 'cannot watch the font scale: %{public}s', String(error));
     }
+  }
+
+  dispose(): void {
+    emitScales.delete(this.emitter);
   }
 
   async handle(method: string, _args: Record<string, Object>): Promise<Object | undefined> {

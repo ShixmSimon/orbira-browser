@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -115,6 +116,23 @@ NativeChildExitRegistry& GetNativeChildExitRegistry() {
   return *registry;
 }
 
+void PruneExitedNativeChildrenLocked(
+    std::map<ProcessHandle, NativeChildExitInfo>& children,
+    ProcessHandle keep_pid) {
+  if (children.size() <= 128) {
+    return;
+  }
+  for (auto it = children.begin();
+       it != children.end() && children.size() > 128;) {
+    if (it->first != keep_pid && it->second.exited &&
+        !it->second.pidfd.is_valid()) {
+      it = children.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
 void OnNativeChildProcessExit(int32_t pid, int32_t signal) {
   NativeChildExitRegistry& registry = GetNativeChildExitRegistry();
   {
@@ -124,6 +142,7 @@ void OnNativeChildProcessExit(int32_t pid, int32_t signal) {
     child.signal_time = TimeTicks::Now();
     child.exited = true;
     child.pidfd.reset();
+    PruneExitedNativeChildrenLocked(registry.children, pid);
   }
   LOG(WARNING) << "OHOS native child exit pid=" << pid << " signal=" << signal;
 }
@@ -196,6 +215,7 @@ void TrackNativeChild(ProcessHandle pid, TimeTicks launch_started) {
       child.pidfd = std::move(pidfd);
       child.exited = already_exited;
     }
+    PruneExitedNativeChildrenLocked(registry.children, pid);
   }
   LOG(WARNING) << "OHOS native child tracking pid=" << pid
                << " pidfd=" << has_pidfd;
@@ -432,8 +452,7 @@ Process LaunchProcessOhos(const std::vector<std::string>& argv,
 
   if (options.wait) {
     ScopedBlockingCall scoped_blocking_call(FROM_HERE, BlockingType::MAY_BLOCK);
-    const pid_t waited_pid = HANDLE_EINTR(waitpid(pid, nullptr, 0));
-    DPCHECK(waited_pid == pid);
+    WaitForOhosNativeChildExit(pid, TimeDelta::Max());
   }
   return Process(pid);
 }
@@ -473,6 +492,91 @@ std::optional<bool> HasOhosNativeChildExited(ProcessHandle handle) {
     return std::nullopt;
   }
   return PollNativeChildExit(found->second, handle);
+}
+
+std::optional<bool> WaitForOhosNativeChildExit(ProcessHandle handle,
+                                               TimeDelta timeout) {
+  ScopedFD dup_pidfd;
+  {
+    NativeChildExitRegistry& registry = GetNativeChildExitRegistry();
+    AutoLock lock(registry.lock);
+    auto found = registry.children.find(handle);
+    if (found == registry.children.end()) {
+      return std::nullopt;
+    }
+    if (found->second.exited) {
+      return true;
+    }
+    if (found->second.pidfd.is_valid()) {
+      const int dup_fd =
+          HANDLE_EINTR(fcntl(found->second.pidfd.get(), F_DUPFD_CLOEXEC, 0));
+      if (dup_fd >= 0) {
+        dup_pidfd.reset(dup_fd);
+      } else if (PollNativeChildExit(found->second, handle).value_or(false)) {
+        return true;
+      }
+    }
+  }
+
+  const bool infinite = timeout.is_max();
+  const TimeTicks deadline =
+      infinite ? TimeTicks::Max() : TimeTicks::Now() + timeout;
+  if (dup_pidfd.is_valid()) {
+    for (;;) {
+      int poll_ms = -1;
+      if (!infinite) {
+        const TimeDelta remaining = deadline - TimeTicks::Now();
+        poll_ms = remaining.is_positive()
+                      ? static_cast<int>(remaining.InMilliseconds())
+                      : 0;
+      }
+      struct pollfd descriptor = {
+          .fd = dup_pidfd.get(), .events = POLLIN, .revents = 0};
+      const int res = HANDLE_EINTR(poll(&descriptor, 1, poll_ms));
+      if (res > 0 && (descriptor.revents & (POLLIN | POLLHUP | POLLERR))) {
+        NativeChildExitRegistry& registry = GetNativeChildExitRegistry();
+        AutoLock lock(registry.lock);
+        auto found = registry.children.find(handle);
+        if (found != registry.children.end()) {
+          found->second.exited = true;
+          found->second.pidfd.reset();
+        }
+        return true;
+      }
+      if (res == 0) {
+        return false;
+      }
+      if (res < 0) {
+        return false;
+      }
+    }
+  }
+
+  // Fallback when pidfd_open was unavailable: poll kill(handle, 0) cleanly
+  // without waitpid(ECHILD).
+  for (;;) {
+    {
+      NativeChildExitRegistry& registry = GetNativeChildExitRegistry();
+      AutoLock lock(registry.lock);
+      auto found = registry.children.find(handle);
+      if (found != registry.children.end() && found->second.exited) {
+        return true;
+      }
+    }
+    if (kill(handle, 0) < 0 && errno == ESRCH) {
+      NativeChildExitRegistry& registry = GetNativeChildExitRegistry();
+      AutoLock lock(registry.lock);
+      auto found = registry.children.find(handle);
+      if (found != registry.children.end()) {
+        found->second.exited = true;
+      }
+      return true;
+    }
+    if (!infinite && TimeTicks::Now() >= deadline) {
+      return false;
+    }
+    usleep(20000);
+  }
 }
 
 bool DecodeOhosNativeChildParams(std::string_view encoded,

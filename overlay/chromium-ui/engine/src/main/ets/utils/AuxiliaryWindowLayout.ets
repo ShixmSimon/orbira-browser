@@ -82,14 +82,14 @@ export function layoutAuxiliaryWindow(
   // the largest allowed box is the one that cannot cut it off.
   const wantedWidth = state.width > 0 ? pxToVp(state.width) : maxWidth;
   const wantedHeight = state.height > 0 ? pxToVp(state.height) : maxHeight;
-  const width = Math.floor(Math.min(wantedWidth, maxWidth));
-  const height = Math.floor(Math.min(wantedHeight, maxHeight));
+  const width = Math.max(1, Math.floor(Math.min(wantedWidth, maxWidth)));
+  const height = Math.max(1, Math.floor(Math.min(wantedHeight, maxHeight)));
 
   const keep = previous !== undefined &&
     Math.abs(previous.widthVp - width) <= SIZE_TOLERANCE_VP &&
     Math.abs(previous.heightVp - height) <= SIZE_TOLERANCE_VP;
-  const widthVp = keep ? previous!.widthVp : width;
-  const heightVp = keep ? previous!.heightVp : height;
+  const widthVp = keep ? Math.max(1, Math.min(previous!.widthVp, maxWidth)) : width;
+  const heightVp = keep ? Math.max(1, Math.min(previous!.heightVp, maxHeight)) : height;
   // A modal dialog -- the passkey sheet, the screen-share picker -- sits in
   // the middle of the screen, where a phone puts its own dialogs and a thumb
   // can reach its buttons. A non-modal bar stays along the top edge, out of
@@ -122,13 +122,13 @@ function layoutAnchoredWindow(
 ): AuxiliaryWindowView {
   const maxWidth = Math.max(screen.width, 1);
   const maxHeight = Math.max(screen.height * maxHeightFraction, 1);
-  let width = Math.floor(Math.min(state.width > 0 ? pxToVp(state.width) : 1, maxWidth));
-  let height = Math.floor(Math.min(state.height > 0 ? pxToVp(state.height) : 1, maxHeight));
+  let width = Math.max(1, Math.floor(Math.min(state.width > 0 ? pxToVp(state.width) : 1, maxWidth)));
+  let height = Math.max(1, Math.floor(Math.min(state.height > 0 ? pxToVp(state.height) : 1, maxHeight)));
   if (previous !== undefined &&
     Math.abs(previous.widthVp - width) <= SIZE_TOLERANCE_VP &&
     Math.abs(previous.heightVp - height) <= SIZE_TOLERANCE_VP) {
-    width = previous.widthVp;
-    height = previous.heightVp;
+    width = Math.max(1, Math.min(previous.widthVp, maxWidth));
+    height = Math.max(1, Math.min(previous.heightVp, maxHeight));
   }
   const left = Math.min(Math.max(pxToVp(state.x), 0), Math.max(screen.width - width, 0));
   const top = Math.min(Math.max(pxToVp(state.y), 0), Math.max(screen.height - height, 0));

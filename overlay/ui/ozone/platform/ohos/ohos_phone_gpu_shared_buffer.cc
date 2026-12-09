@@ -18,9 +18,14 @@
 namespace ui::phone_gpu {
 static_assert(kSharedImageRgba8888 == NATIVEBUFFER_PIXEL_FMT_RGBA_8888);
 static_assert(kSharedImageBgra8888 == NATIVEBUFFER_PIXEL_FMT_BGRA_8888);
+static_assert(kSharedImageRgba1010102 == NATIVEBUFFER_PIXEL_FMT_RGBA_1010102);
 static_assert(kSharedImageRgba16Float == NATIVEBUFFER_PIXEL_FMT_RGBA16_FLOAT);
 namespace {
 std::atomic<bool> ready{false};
+bool IsDisconnectedConsumerError(int result) {
+  return result == NATIVE_ERROR_NO_CONSUMER ||
+         result == NATIVE_ERROR_CONSUMER_DISCONNECTED;
+}
 using WriteBuffer = int32_t (*)(OH_NativeBuffer*, OHIPCParcel*);
 using ReadBuffer = int32_t (*)(OHIPCParcel*, OH_NativeBuffer**);
 WriteBuffer Writer() {
@@ -231,9 +236,9 @@ bool SharedBufferColorState::Prepare(void* target,
     const int result = OH_NativeWindow_CleanCache(window);
     LOG(WARNING) << "OHOS phone output: retire HDR buffers before SDR, result="
                  << result;
-    if (result)
+    if (result && !IsDisconnectedConsumerError(result))
       ready.store(false);
-    return result == 0;
+    return result == 0 || IsDisconnectedConsumerError(result);
   });
   if (prepared && !found->second.color.dirty()) {
     OH_NativeWindow_NativeObjectUnreference(window);
@@ -265,7 +270,7 @@ void SharedBufferColorState::Reset() {
     LOG(WARNING)
         << "OHOS phone output: retire HDR buffers after GPU generation, result="
         << result;
-    if (result)
+    if (result && !IsDisconnectedConsumerError(result))
       ready.store(false);
     OH_NativeWindow_NativeObjectUnreference(window);
   }
@@ -302,7 +307,9 @@ SharedBufferLease::~SharedBufferLease() {
   auto* buffer = static_cast<OHNativeWindowBuffer*>(buffer_);
   if (window && buffer && !resolved_) {
     // An unacknowledged GPU may still write. Never Abort/reuse that allocation.
-    if (OH_NativeWindow_NativeWindowDetachBuffer(window, buffer)) {
+    const int detach_result =
+        OH_NativeWindow_NativeWindowDetachBuffer(window, buffer);
+    if (detach_result && !IsDisconnectedConsumerError(detach_result)) {
       // Keep these two references until process exit and disable new leases.
       // The channel bounds outstanding leases; this cannot grow on retries.
       ready.store(false);
@@ -347,19 +354,23 @@ SharedBufferLease::AcquireResult SharedBufferLease::Acquire(void* target, Shared
   int fence = -1;
   const int request_result =
       OH_NativeWindow_NativeWindowRequestBuffer(window, &buffer, &fence);
-  if (request_result == NATIVE_ERROR_NO_BUFFER) {
-    // A busy consumer can hold every buffer beyond SET_TIMEOUT. This says
-    // nothing about the requested format or color metadata. No lease exists,
-    // so let the caller drop this frame and retry the queue on the next one.
+  if (request_result == NATIVE_ERROR_NO_BUFFER ||
+      IsDisconnectedConsumerError(request_result)) {
+    // A busy or disconnecting consumer must not poison HDR capabilities or the
+    // process-global shared allocator.
     if (fence >= 0)
       close(fence);
     LOG(WARNING) << "OHOS shared buffer: queue temporarily unavailable widget="
                  << p.widget << " sequence=" << p.sequence
+                 << " err=" << request_result
                  << " mode=" << static_cast<uint32_t>(p.color.mode);
     return AcquireResult::kUnavailable;
   }
-  if (!BufferStep(p, "request-buffer", request_result))
+  if (!BufferStep(p, "request-buffer", request_result)) {
+    if (fence >= 0)
+      close(fence);
     return AcquireResult::kFailed;
+  }
   window_ = window;
   buffer_ = buffer;
   OH_NativeWindow_NativeObjectReference(window);
@@ -395,7 +406,9 @@ SharedBufferLease::AcquireResult SharedBufferLease::Acquire(void* target, Shared
   }
   return AcquireResult::kAcquired;
 }
-bool SharedBufferLease::Present(int completion_fd) {
+bool SharedBufferLease::Present(int completion_fd, bool* disconnected) {
+  if (disconnected)
+    *disconnected = false;
   if (!window_ || !buffer_ || resolved_ || completion_fd < -1) {
     if (completion_fd >= 0)
       close(completion_fd);
@@ -405,6 +418,8 @@ bool SharedBufferLease::Present(int completion_fd) {
       static_cast<OHNativeWindow*>(window_),
       static_cast<OHNativeWindowBuffer*>(buffer_), completion_fd,
       Region{nullptr, 0});
+  if (disconnected && IsDisconnectedConsumerError(result))
+    *disconnected = true;
   // Flush consumes the fence, including on error (SDK contract).
   resolved_ = result == 0;
   return resolved_;

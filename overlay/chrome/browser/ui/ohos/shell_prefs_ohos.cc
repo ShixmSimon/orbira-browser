@@ -327,6 +327,10 @@ bool WriteShellPref(Profile* profile,
       return false;
     }
     pref_service->SetBoolean(entry->pref_name, value.GetBool());
+    if (key == "downloadAskWhereToSave") {
+      // The process may be killed before the regular delayed pref write.
+      pref_service->CommitPendingWrite();
+    }
     return true;
   }
   if (const CustomPref* entry = FindCustomPref(key)) {

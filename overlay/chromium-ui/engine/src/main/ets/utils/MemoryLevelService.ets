@@ -23,7 +23,9 @@ import { SystemServiceEmitter, SystemServiceHandler } from './SystemServiceBridg
 const DOMAIN: number = 0x0000;
 const TAG: string = 'MemoryLevel';
 
-let emitLevel: SystemServiceEmitter | null = null;
+const emitters: SystemServiceEmitter[] = [];
+let appContext: common.ApplicationContext | null = null;
+let callbackId: number = -1;
 let watching: boolean = false;
 
 class MemoryLevelWatcher extends EnvironmentCallback {
@@ -32,25 +34,51 @@ class MemoryLevelWatcher extends EnvironmentCallback {
 
   onMemoryLevel(level: AbilityConstant.MemoryLevel): void {
     hilog.info(DOMAIN, TAG, 'system memory level %{public}d', level);
-    if (emitLevel === null) {
+    const latest = emitters.length > 0 ? emitters[emitters.length - 1] : null;
+    if (latest === null) {
       return;
     }
     const data: Record<string, Object> = { 'level': level as number };
-    emitLevel('level', data);
+    latest('level', data);
   }
 }
 
 export class MemoryLevelService implements SystemServiceHandler {
+  private readonly emitter: SystemServiceEmitter;
+
   constructor(context: common.UIAbilityContext, emit: SystemServiceEmitter) {
-    emitLevel = emit;
+    this.emitter = emit;
+    emitters.push(emit);
     if (watching) {
       return;
     }
     try {
-      context.getApplicationContext().on('environment', new MemoryLevelWatcher());
+      appContext = context.getApplicationContext();
+      callbackId = appContext.on('environment', new MemoryLevelWatcher());
       watching = true;
     } catch (error) {
       hilog.warn(DOMAIN, TAG, 'cannot watch the memory level: %{public}s', String(error));
+    }
+  }
+
+  dispose(): void {
+    const index = emitters.lastIndexOf(this.emitter);
+    if (index >= 0) {
+      emitters.splice(index, 1);
+    }
+    if (emitters.length === 0 && watching && appContext !== null && callbackId >= 0) {
+      const id = callbackId;
+      const ctx = appContext;
+      watching = false;
+      callbackId = -1;
+      appContext = null;
+      try {
+        ctx.off('environment', id).catch((error: Object) => {
+          hilog.warn(DOMAIN, TAG, 'cannot unwatch the memory level: %{public}s', String(error));
+        });
+      } catch (error) {
+        hilog.warn(DOMAIN, TAG, 'cannot unwatch the memory level: %{public}s', String(error));
+      }
     }
   }
 

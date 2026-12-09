@@ -39,6 +39,10 @@ config("compiler") {
     "HAVE_SYS_UIO_H",
   ]
 
+  if (ohos_enable_remote_debugging) {
+    defines += [ "OHOS_ENABLE_REMOTE_DEBUGGING" ]
+  }
+
   if (is_arkweb) {
     defines += [ "ENABLE_ARKWEB" ]
   }

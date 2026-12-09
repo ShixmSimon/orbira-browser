@@ -260,6 +260,12 @@ export interface TabThumbnail {
   pngBase64: string;
 }
 
+// Delivered to the window that owned the tab after a restorable close.
+export interface TabClosedEvent extends ShellServiceEvent {
+  tabId: string;
+  closedId: string;
+}
+
 // getRecentlyClosed, newest first. Tabs only, and never incognito ones.
 export interface RecentlyClosedEvent extends ShellServiceEvent {
   requestId: number;
@@ -910,10 +916,19 @@ export interface OpenedInGroupEvent {
   id: string;
 }
 
-// Where the reader is in the page, pushed once each time scrolling stops.
+// Positions from an embedded vertical reader may include scrollRatio.
+export interface PageReadingPosition {
+  tabId?: string;
+  scrollRatio?: number;
+  imageIndex?: number;
+  imageOffset?: number;
+  imageKey?: number;
+}
+
+// Where the reader is in the page, pushed after scrolling settles.
 // For HarmonyOS app continuation: onContinue is synchronous and wants an
 // answer at once, so the shell keeps the last of these rather than asking.
-export interface PageScrollSettledEvent {
+export interface PageScrollSettledEvent extends PageReadingPosition {
   event: 'pageScrollSettled';
   url: string;
   scrollX: number;
@@ -925,7 +940,7 @@ export interface PageScrollSettledEvent {
 // The answer to getPageContinuation, for when the pushed value is too old to
 // use. Reading the position means asking the renderer, so it arrives a frame
 // or two after the request.
-export interface PageContinuationEvent {
+export interface PageContinuationEvent extends PageReadingPosition {
   event: 'pageContinuation';
   requestId: number;
   url: string;
@@ -968,7 +983,8 @@ export interface BackHandledEvent {
   // What took it, when handled: 'fullscreen' when the page was fullscreen
   // and has left it, 'browserDialog' when one of the browser's own bubbles
   // or dialogs was open and was closed (an extension's "added" bubble, a
-  // permission prompt), 'page' when the page took it.
+  // permission prompt), 'page' when the page took it. A stale target or
+  // already-finished fullscreen exit consumes the press without a reason.
   by?: 'fullscreen' | 'browserDialog' | 'page';
 }
 

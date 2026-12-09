@@ -23,12 +23,9 @@ namespace chrome::ohos {
 // Chromium's. --ohos-download-ui=shell|native overrides that either way.
 bool ShouldShellDrawDownloadUi();
 
-// Points the download and "save page as" directories at the one the shell
-// passed in --ohos-download-dir, and turns off the "where to save" prompt,
-// since the phone has no desktop file dialog to answer it. Takes a plain path
-// or a HarmonyOS "file://docs/..." URI. Applies whatever directory is pending
-// (the switch, or a later SetShellDownloadDirectory) that has not been applied
-// yet, to the original profile; cheap to call often.
+// Applies a pending --ohos-download-dir or SetShellDownloadDirectory request
+// to the original profile's download and "save page as" directories. Accepts
+// a plain path or a HarmonyOS "file://docs/..." URI. Safe to call repeatedly.
 void ApplyShellDownloadDirectory(Profile* profile);
 
 // The same at run time, for the setDownloadDirectory command: HarmonyOS only

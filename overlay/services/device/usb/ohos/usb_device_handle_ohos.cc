@@ -38,16 +38,7 @@ UsbDeviceHandleOhos::UsbDeviceHandleOhos(scoped_refptr<UsbDevice> device,
 UsbDeviceHandleOhos::~UsbDeviceHandleOhos() = default;
 
 void UsbDeviceHandleOhos::FinishClose() {
-  ReleaseFileDescriptor(base::BindOnce(&UsbDeviceHandleOhos::ClosePipe, this));
-}
-
-void UsbDeviceHandleOhos::ClosePipe() {
-  base::DictValue command;
-  command.Set("method", "close");
-  command.Set("pipeId", pipe_id_);
-  SendUsbCommandOhos(
-      std::move(command),
-      base::BindOnce([](base::DictValue response) { (void)response; }));
+  ReleaseFileDescriptor(base::BindOnce(&CloseUsbPipeOhos, pipe_id_));
 }
 
 }  // namespace device

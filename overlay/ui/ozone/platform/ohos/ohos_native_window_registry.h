@@ -167,6 +167,12 @@ bool IsOhosAnchoredWindow(gfx::AcceleratedWidget widget);
 std::optional<OhosNativeSurface> WaitForOhosNativeSurface(
     gfx::AcceleratedWidget widget,
     base::TimeDelta timeout);
+// Thread-safe version that acquires an OH_NativeWindow native reference under
+// the registry lock before returning. Caller must unreference surface->window
+// when non-null.
+std::optional<OhosNativeSurface> WaitAndAcquireOhosNativeSurface(
+    gfx::AcceleratedWidget widget,
+    base::TimeDelta timeout);
 gfx::AcceleratedWidget GetOhosAcceleratedWidgetForNativeSurface(
     const std::string& component_id);
 std::optional<std::string> GetOhosNativeSurfaceComponentIdForWidget(
@@ -212,6 +218,9 @@ bool RequestOhosWindowAction(gfx::AcceleratedWidget widget,
                              OhosWindowAction action);
 bool HasOhosWindowActionCallback(gfx::AcceleratedWidget widget);
 void SetOhosLogicalWindowStateCallback(OhosLogicalWindowStateCallback callback);
+// Re-announce the current state without changing focus, visibility or stacking.
+// Only unhosted, visible auxiliary windows need a surface from the shell.
+void ReplayOhosAuxiliaryWindowState(gfx::AcceleratedWidget widget);
 void SetOhosLogicalWindowCloseCallback(gfx::AcceleratedWidget widget,
                                        OhosLogicalWindowCloseCallback callback);
 void SetOhosDragCallback(gfx::AcceleratedWidget widget,

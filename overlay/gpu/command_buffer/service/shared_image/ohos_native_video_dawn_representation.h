@@ -53,7 +53,10 @@ class OhosNativeVideoDawnRepresentation final : public DawnImageRepresentation {
       scoped_refptr<SharedContextState> context,
       wgpu::SharedTextureMemory imported_memory = nullptr) {
     const bool graphite = context && context->IsGraphiteDawnVulkan();
-    if (!context || (!context->GrContextIsGL() && !graphite) || !pixmap ||
+    if (!context ||
+        (!context->GrContextIsGL() && !context->GrContextIsVulkan() &&
+         !graphite) ||
+        !pixmap ||
         !(backing->usage().Has(SHARED_IMAGE_USAGE_WEBGPU_READ) ||
           (graphite && backing->usage().Has(SHARED_IMAGE_USAGE_DISPLAY_READ))) ||
         !device.HasFeature(wgpu::FeatureName::SharedTextureMemoryAHardwareBuffer) ||
@@ -226,8 +229,11 @@ class OhosNativeVideoDawnRepresentation final : public DawnImageRepresentation {
       Fail();
       return;
     }
+    const bool producer_completed =
+        access.fenceCount > 0 && completed.is_null();
     backing_->EndAccess(false, OzoneImageBacking::AccessStream::kWebGPU,
-                         std::move(completed));
+                        std::move(completed), producer_completed,
+                        /*content_modified=*/false);
     ohos_native_video::Retire(pixmap_, context_, std::move(retirement));
     TRACE_EVENT_INSTANT("gpu", "OhosNativeVideoReadSuspend");
   }

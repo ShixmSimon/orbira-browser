@@ -22,6 +22,7 @@ import { image } from '@kit.ImageKit';
 import { i18n } from '@kit.LocalizationKit';
 import { AuraStartupConfig, CHROMIUM_HOME_URL } from '../../utils/DeviceType';
 import { UIManager } from '../../utils/UIManager';
+import { WebWindowFullscreenLayout } from './WebWindowFullscreenLayout';
 import {
   SequencedBrowserCommand,
   SequencedBrowserCommandBatch
@@ -126,6 +127,9 @@ export struct WebWindow {
   private icuDataFd: number = -1;
   private icuDataOffset: number = 0;
   private icuDataLength: number = 0;
+  private hasHostWindowOrigin: boolean = false;
+  private hostWindowLeftPx: number = 0;
+  private hostWindowTopPx: number = 0;
   private hasWindowOrigin: boolean = false;
   private windowOriginX: number = 0;
   private windowOriginY: number = 0;
@@ -138,7 +142,38 @@ export struct WebWindow {
   private componentWidthPx: number = 0;
   private componentHeightPx: number = 0;
   private focusRecoveryTimers: number[] = [];
+  // Native window events arrive even when the shell's reactive appVisible
+  // update is deferred in the background. Both gates must allow presentation.
+  private hostWindowVisible: boolean = true;
+  private readonly hostWindowEvent = (event: window.WindowEventType): void => {
+    this.handleWindowEvent(event);
+  };
+  // Keep the callbacks per surface: Incognito and embedded PWAs can use the same window.
+  private readonly hostFreeWindowModeChange = (): void => this.notifyWindowId();
+  private readonly hostWindowSizeChange = (size: window.Size): void => this.handleWindowSizeChange(size);
+  private readonly hostWindowRectChange = (options: window.RectChangeOptions): void => this.handleWindowRectChange(options);
+  private readonly hostWindowStatusChange = (status: window.WindowStatusType): void => {
+    this.onWindowStatus?.(Number(status));
+    this.restoreXComponentFocus(80);
+  };
+  private readonly hostRotationChange = (info: window.RotationChangeInfo): void => {
+    if (info.type !== window.RotationChangeType.WINDOW_DID_ROTATE) {
+      return;
+    }
+    if (this.rotationSyncTimer >= 0) {
+      clearTimeout(this.rotationSyncTimer);
+    }
+    this.rotationSyncTimer = setTimeout(() => {
+      this.rotationSyncTimer = -1;
+      this.configureSurfaceRotation();
+      this.notifyCurrentBounds();
+    }, 0);
+  };
   private rotationSyncTimer: number = -1;
+  private surfaceResizeTimer: number = -1;
+  private pendingSurfaceRect: WindowRect | null = null;
+  private lastAppliedSurfaceRect: WindowRect | null = null;
+  private lastAppliedSurfaceDensity: number = 0;
   private lastExecutedBrowserCommandRevision: number = 0;
   // For commands from a BrowserCommandChannel: which channel, and the last
   // command of it run. See BrowserCommandChannel.
@@ -293,6 +328,8 @@ export struct WebWindow {
           this.handleComponentAreaChange(newArea);
         })
         .onLoad(() => {
+          // aboutToAppear can run before the component has a window name.
+          this.initWindowListeners();
           this.configureSurfaceRotation();
           this.initNativeContext();
         })
@@ -393,6 +430,8 @@ export struct WebWindow {
       this.executePendingColorSchemeCommand();
       this.nativeContext.OnSurfaceCreated();
       this.notifyWindowId();
+      this.notifyWindowId();
+      this.nativeContext.OnSurfaceCreated();
       this.nativeContext.OnThemeFontChanged(this.themeFontId);
       this.nativeContext.OnVisibilityChanged(this.appVisible);
       this.nativeContext.OnFocusChanged(this.appVisible);
@@ -411,6 +450,9 @@ export struct WebWindow {
   }
 
   private destroyNativeContext(): void {
+    this.clearSurfaceResizeTimer();
+    this.lastAppliedSurfaceRect = null;
+    this.lastAppliedSurfaceDensity = 0;
     this.overlayNative?.DetachOverlayContent?.(this.xComponentId);
     this.overlayNative = null;
     if (this.nativeContext) {
@@ -675,71 +717,53 @@ export struct WebWindow {
   }
 
   private initWindowListeners(): void {
+    if (this.activeWindow) {
+      return;
+    }
     try {
-      const hostContext = this.getUIContext().getHostContext() as common.Context | undefined;
-      if (!hostContext) {
+      // The top window for an ability can be an unrelated popup. Resolve the
+      // ArkUI window containing this specific XComponent, including detached tabs.
+      const windowName = this.getUIContext().getWindowName();
+      if (!windowName) {
         return;
       }
-
-      window.getLastWindow(hostContext).then((win: window.Window) => {
-        this.activeWindow = win;
-        this.lastPwaWindowActive = -1;
-        this.applyPwaWindowDecor(Boolean(AppStorage.get('auraPwaWindowActive') ?? false));
-        this.notifyWindowId();
-        this.notifyCurrentBounds();
-        this.notifyWindowStatus();
+      const win = window.findWindow(windowName);
+      this.activeWindow = win;
+      this.lastPwaWindowActive = -1;
+      this.applyPwaWindowDecor(Boolean(AppStorage.get('auraPwaWindowActive') ?? false));
+      this.notifyWindowId();
+      this.notifyCurrentBounds();
+      this.notifyWindowStatus();
+      try {
+        win.on('freeWindowModeChange', this.hostFreeWindowModeChange);
+      } catch (error) {
+        // Older systems retain the conservative foreground-tab fallback.
+      }
+      win.on('windowSizeChange', this.hostWindowSizeChange);
+      win.on('windowEvent', this.hostWindowEvent);
+      try {
+        this.hostWindowVisible = win.isWindowShowing();
+        this.nativeContext?.OnVisibilityChanged(this.isHostVisible());
+      } catch (visibilityError) {
+      }
+      try {
+        win.on('windowStatusChange', this.hostWindowStatusChange);
+      } catch (statusChangeError) {
         try {
-          win.on('freeWindowModeChange', (): void => this.notifyWindowId());
-        } catch (error) {
-          // Older systems retain the conservative foreground-tab fallback.
+          win.on('windowStatusDidChange', this.hostWindowStatusChange);
+        } catch (statusDidChangeError) {
         }
-        win.on('windowSizeChange', (size: window.Size) => {
-          this.handleWindowSizeChange(size);
-        });
-        win.on('windowEvent', (event: window.WindowEventType) => {
-          this.handleWindowEvent(event);
-        });
-        try {
-          win.on('windowStatusChange', (status: window.WindowStatusType): void => {
-            this.onWindowStatus?.(Number(status));
-            this.restoreXComponentFocus(80);
-          });
-        } catch (statusChangeError) {
-          try {
-            win.on('windowStatusDidChange', (status: window.WindowStatusType): void => {
-              this.onWindowStatus?.(Number(status));
-              this.restoreXComponentFocus(80);
-            });
-          } catch (statusDidChangeError) {
-          }
-        }
-        try {
-          win.on('windowRectChange', (options: window.RectChangeOptions) => {
-            this.handleWindowRectChange(options);
-          });
-        } catch (error) {
-          // Some device classes expose only windowSizeChange.
-        }
-        try {
-          win.on('rotationChange', (info: window.RotationChangeInfo) => {
-            if (info.type !== window.RotationChangeType.WINDOW_DID_ROTATE) {
-              return;
-            }
-            if (this.rotationSyncTimer >= 0) {
-              clearTimeout(this.rotationSyncTimer);
-            }
-            this.rotationSyncTimer = setTimeout(() => {
-              this.rotationSyncTimer = -1;
-              this.configureSurfaceRotation();
-              this.notifyCurrentBounds();
-            }, 0);
-          });
-        } catch (error) {
-          // API 19+ rotation callbacks are unavailable on some device classes.
-        }
-      }).catch((error: Error) => {
-        this.reportError(error);
-      });
+      }
+      try {
+        win.on('windowRectChange', this.hostWindowRectChange);
+      } catch (error) {
+        // Some device classes expose only windowSizeChange.
+      }
+      try {
+        win.on('rotationChange', this.hostRotationChange);
+      } catch (error) {
+        // API 19+ rotation callbacks are unavailable on some device classes.
+      }
     } catch (error) {
       this.reportError(this.normalizeError(error));
     }
@@ -769,17 +793,19 @@ export struct WebWindow {
     if (!this.activeWindow) {
       return;
     }
+    WebWindowFullscreenLayout.set(this.activeWindow, this.xComponentId, false, true)
+      .catch((error: Error): void => console.warn(`WebWindow: restoring fullscreen layout: ${error.message}`));
 
     try {
-      this.activeWindow.off('windowSizeChange');
+      this.activeWindow.off('windowSizeChange', this.hostWindowSizeChange);
     } catch (error) {
     }
     try {
-      this.activeWindow.off('freeWindowModeChange');
+      this.activeWindow.off('freeWindowModeChange', this.hostFreeWindowModeChange);
     } catch (error) {
     }
     try {
-      this.activeWindow.off('windowRectChange');
+      this.activeWindow.off('windowRectChange', this.hostWindowRectChange);
     } catch (error) {
     }
     try {
@@ -787,19 +813,20 @@ export struct WebWindow {
     } catch (error) {
     }
     try {
-      this.activeWindow.off('windowStatusChange');
+      this.activeWindow.off('windowStatusChange', this.hostWindowStatusChange);
     } catch (error) {
     }
     try {
-      this.activeWindow.off('windowStatusDidChange');
+      this.activeWindow.off('windowStatusDidChange', this.hostWindowStatusChange);
     } catch (error) {
     }
     try {
-      this.activeWindow.off('rotationChange');
+      this.activeWindow.off('rotationChange', this.hostRotationChange);
     } catch (error) {
     }
 
     this.clearFocusRecoveryTimers();
+    this.clearSurfaceResizeTimer();
     if (this.rotationSyncTimer >= 0) {
       clearTimeout(this.rotationSyncTimer);
       this.rotationSyncTimer = -1;
@@ -817,7 +844,8 @@ export struct WebWindow {
       // ability exists for -- the main one, or a PWA in its own ability --
       // ends it. The shell learns that the second window went away from its
       // window state, as it learnt that it came.
-      if (this.xComponentId.startsWith('aura_win_')) {
+      if (this.xComponentId.startsWith('aura_win_') ||
+        (this.xComponentId.startsWith('aura_pwa_') && !this.manageWindowDecor)) {
         console.info(`WebWindow: ${this.xComponentId} closed; the ability stays`);
         return;
       }
@@ -836,10 +864,8 @@ export struct WebWindow {
     try {
       switch (action) {
         case 'enterFullscreen':
-          operation = this.activeWindow.setWindowLayoutFullScreen(true);
-          break;
         case 'exitFullscreen':
-          operation = this.activeWindow.setWindowLayoutFullScreen(false);
+          operation = WebWindowFullscreenLayout.set(this.activeWindow, this.xComponentId, action === 'enterFullscreen');
           break;
         case 'maximize':
           operation = this.activeWindow.maximize();
@@ -933,6 +959,11 @@ export struct WebWindow {
       return;
     }
 
+    if (event === window.WindowEventType.WINDOW_ACTIVE && !this.hostWindowVisible) {
+      this.hostWindowVisible = true;
+      this.nativeContext.OnVisibilityChanged(this.isHostVisible());
+    }
+
     if (event === window.WindowEventType.WINDOW_ACTIVE ||
       event === window.WindowEventType.WINDOW_SHOWN) {
       this.notifyWindowId();
@@ -970,6 +1001,9 @@ export struct WebWindow {
   // layout pass reports an area, the whole window stands in, as before.
   private surfaceRectInWindow(windowLeft: number, windowTop: number,
     windowWidth: number, windowHeight: number): WindowRect {
+    this.hasHostWindowOrigin = true;
+    this.hostWindowLeftPx = windowLeft;
+    this.hostWindowTopPx = windowTop;
     if (!this.hasComponentArea) {
       return { x: windowLeft, y: windowTop, width: windowWidth, height: windowHeight };
     }
@@ -1052,17 +1086,77 @@ export struct WebWindow {
     }
   }
 
-  private updateSurfaceRect(rect: WindowRect): void {
+  private clearSurfaceResizeTimer(): void {
+    if (this.surfaceResizeTimer >= 0) {
+      clearTimeout(this.surfaceResizeTimer);
+      this.surfaceResizeTimer = -1;
+    }
+    this.pendingSurfaceRect = null;
+  }
+
+  private applySurfaceRectNow(rect: WindowRect): void {
     if (!this.nativeContext) {
+      return;
+    }
+    const density = this.getDisplayDensity();
+    if (this.lastAppliedSurfaceRect &&
+      this.lastAppliedSurfaceRect.x === rect.x &&
+      this.lastAppliedSurfaceRect.y === rect.y &&
+      this.lastAppliedSurfaceRect.width === rect.width &&
+      this.lastAppliedSurfaceRect.height === rect.height &&
+      this.lastAppliedSurfaceDensity === density) {
       return;
     }
 
     this.hasWindowOrigin = true;
     this.windowOriginX = rect.x;
     this.windowOriginY = rect.y;
-    this.nativeContext.OnSurfaceChanged(rect, this.getDisplayDensity());
+    this.lastAppliedSurfaceRect = {
+      x: rect.x,
+      y: rect.y,
+      width: rect.width,
+      height: rect.height
+    };
+    this.lastAppliedSurfaceDensity = density;
+    this.nativeContext.OnSurfaceChanged(rect, density);
     this.markSurfaceReady();
     this.notifySurfaceOffset();
+  }
+
+  private updateSurfaceRect(rect: WindowRect): void {
+    if (!this.nativeContext) {
+      return;
+    }
+
+    // Apply initial geometry and pure origin moves immediately; debounce rapid
+    // size transitions (rotation/fullscreen animation) to avoid recreating the
+    // Vulkan swapchain 3-4 times in ~100ms.
+    const sameSize = this.lastAppliedSurfaceRect !== null &&
+      this.lastAppliedSurfaceRect.width === rect.width &&
+      this.lastAppliedSurfaceRect.height === rect.height;
+    if (!this.surfaceReady || !this.lastAppliedSurfaceRect || sameSize) {
+      this.clearSurfaceResizeTimer();
+      this.applySurfaceRectNow(rect);
+      return;
+    }
+
+    this.pendingSurfaceRect = {
+      x: rect.x,
+      y: rect.y,
+      width: rect.width,
+      height: rect.height
+    };
+    if (this.surfaceResizeTimer >= 0) {
+      clearTimeout(this.surfaceResizeTimer);
+    }
+    this.surfaceResizeTimer = setTimeout(() => {
+      this.surfaceResizeTimer = -1;
+      const next = this.pendingSurfaceRect;
+      this.pendingSurfaceRect = null;
+      if (next) {
+        this.applySurfaceRectNow(next);
+      }
+    }, 80);
   }
 
   private configureSurfaceRotation(): void {
@@ -1855,6 +1949,13 @@ export struct WebWindow {
       const componentId: string = state.componentId ?? '';
       if (state.widget > 0 && (componentId.startsWith('aura_aux_') ||
         componentId.startsWith('aura_win_') || componentId.startsWith('aura_pwa_'))) {
+        if (componentId.startsWith('aura_aux_') && state.anchored === true &&
+          this.hasHostWindowOrigin) {
+          // Chromium places anchored popups in screen coordinates; ArkUI positions
+          // AuxiliaryWindowLayer relative to the host ability window.
+          state.x -= this.hostWindowLeftPx;
+          state.y -= this.hostWindowTopPx;
+        }
         this.onAuxiliaryWindowState(state);
       }
     } catch (error) {

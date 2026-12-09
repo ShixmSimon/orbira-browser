@@ -3,11 +3,13 @@
 // found in the LICENSE file.
 #include "ui/ozone/platform/ohos/ohos_phone_gpu_presenter.h"
 
+#include <errno.h>
 #include <native_buffer/native_buffer.h>
 #include <native_window/external_window.h>
 #include <poll.h>
 #include <unistd.h>
 
+#include <chrono>
 #include <cstring>
 
 namespace ui::phone_gpu {
@@ -29,12 +31,27 @@ bool Present(void* target, const Frame& frame, const void* pixels) {
 
   OHNativeWindowBuffer* buffer = nullptr;
   int fence = -1;
-  if (OH_NativeWindow_NativeWindowRequestBuffer(window, &buffer, &fence) != 0)
+  if (OH_NativeWindow_NativeWindowRequestBuffer(window, &buffer, &fence) != 0) {
+    if (fence >= 0)
+      close(fence);
     return false;
+  }
   bool ready = true;
   if (fence >= 0) {
-    pollfd item{fence, POLLIN, 0};
-    ready = poll(&item, 1, 200) > 0 && (item.revents & POLLIN);
+    const auto end =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+    for (;;) {
+      const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            end - std::chrono::steady_clock::now())
+                            .count();
+      pollfd item{fence, POLLIN, 0};
+      const int poll_result =
+          poll(&item, 1, left > 0 ? static_cast<int>(left) : 0);
+      if (poll_result < 0 && errno == EINTR)
+        continue;
+      ready = poll_result > 0 && (item.revents & POLLIN);
+      break;
+    }
     close(fence);
   }
   OH_NativeBuffer* native = nullptr;

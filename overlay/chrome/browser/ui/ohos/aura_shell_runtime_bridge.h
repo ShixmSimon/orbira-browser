@@ -240,8 +240,8 @@ void ShutdownAuraShellBrowser();
 // it can hide completely. BrowserWebContentsDelegate reports both to the
 // renderer and forwards the renderer's shown ratio back here, which passes it
 // on to the shell so the bar can follow the page.
-int GetAuraShellTopControlsHeight();
-int GetAuraShellTopControlsMinHeight();
+int GetAuraShellTopControlsHeight(gfx::NativeWindow window = nullptr);
+int GetAuraShellTopControlsMinHeight(gfx::NativeWindow window = nullptr);
 // A phone's dock, which hides with the top bar, is not reported as bottom
 // controls but counted into the top ones; see GetAuraShellTopControlsHeight()
 // in the .cc.

@@ -23,6 +23,8 @@
 
 namespace gpu {
 class ClientSharedImage;
+class Scheduler;
+class SharedContextState;
 class SharedImageStub;
 struct SyncToken;
 }  // namespace gpu
@@ -64,7 +66,9 @@ class OhosVideoFrameConverter
   friend class base::RefCountedDeleteOnSequence<OhosVideoFrameConverter>;
   ~OhosVideoFrameConverter() override;
   void OnWillDestroyStub(bool have_context) override;
-  void DestroyStub();
+  void DestroyStub(bool destroy_wait_sequence);
+  void DestroyWaitSequence();
+  void RetireGLPixmap(scoped_refptr<gfx::NativePixmap> pixmap);
   void OnVideoFrameReleased(uint32_t generation,
                             std::optional<uint32_t> reusable_buffer_id,
                             scoped_refptr<gpu::ClientSharedImage> shared_image,
@@ -87,6 +91,8 @@ class OhosVideoFrameConverter
   bool use_graphite_ = false;
   raw_ptr<gpu::CommandBufferStub> stub_ = nullptr;
   raw_ptr<gpu::SharedImageStub> sis_ = nullptr;
+  raw_ptr<gpu::Scheduler> scheduler_ = nullptr;
+  scoped_refptr<gpu::SharedContextState> context_state_;
   gpu::SequenceId wait_sequence_id_;
   OhosVideoSharedImageCache image_cache_;
   base::OneShotTimer idle_cache_timer_;

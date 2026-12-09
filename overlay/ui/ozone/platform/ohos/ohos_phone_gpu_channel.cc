@@ -23,6 +23,7 @@
 #include "base/synchronization/lock.h"
 #include "base/synchronization/waitable_event.h"
 #include "base/task/thread_pool.h"
+#include "ui/ozone/platform/ohos/ohos_gpu_child_channel.h"
 #include "ui/ozone/platform/ohos/ohos_native_window_registry.h"
 #include "ui/ozone/platform/ohos/ohos_output_color_config.h"
 #include "ui/ozone/platform/ohos/ohos_overlay_api.h"
@@ -97,13 +98,21 @@ void ReceiveFrames(std::shared_ptr<Connection> connection) {
     void* window;
   };
   std::map<uint64_t, ColorState> colors;
-  OhosVSyncProvider timing(GetOhosApplicationWindowId(), true);
+  int32_t bound_window_id = GetOhosApplicationWindowId();
+  auto timing = std::make_unique<OhosVSyncProvider>(bound_window_id, true);
   while (connection->active.load()) {
+    if (bound_window_id <= 0) {
+      const int32_t current_window_id = GetOhosApplicationWindowId();
+      if (current_window_id > 0) {
+        bound_window_id = current_window_id;
+        timing = std::make_unique<OhosVSyncProvider>(bound_window_id, true);
+      }
+    }
     uint32_t magic = 0;
     if (!phone_gpu::PeekPhoneGpuMessage(connection->socket.get(), &magic,
                                         200)) {
       if (errno == ETIMEDOUT) {
-        timing.PollIdle();
+        timing->PollIdle();
         base::AutoLock lock(Browser().lock);
         buffer_colors.Prune();
         continue;
@@ -203,20 +212,27 @@ void ReceiveFrames(std::shared_ptr<Connection> connection) {
                 leases.begin(), leases.end(), [&p](const auto& item) {
                   return item.second.packet.widget == p.widget;
                 });
+            const bool same_color_contract =
+                !probe && p.color_generation != 0 &&
+                active_color != colors.end() &&
+                active_color->second.generation == p.color_generation &&
+                (active_color->second.color == p.color ||
+                 (no_pending &&
+                  active_color->second.color.mode == OhosOutputMode::kHdr10 &&
+                  p.color.mode == OhosOutputMode::kHdr10));
+            const bool window_changed =
+                same_color_contract &&
+                active_color->second.window != surface->window;
+            const bool waiting_drain_for_new_window =
+                window_changed && !no_pending;
             const bool color_valid =
                 probe ? no_pending
                       : (p.color_generation == 0
                              ? active_color == colors.end()
-                             : active_color != colors.end() &&
-                                   active_color->second.generation ==
-                                       p.color_generation &&
-                                   (active_color->second.color == p.color ||
-                                    (no_pending &&
-                                     active_color->second.color.mode ==
-                                         OhosOutputMode::kHdr10 &&
-                                     p.color.mode == OhosOutputMode::kHdr10)) &&
-                                   active_color->second.window ==
-                                       surface->window);
+                             : same_color_contract && !waiting_drain_for_new_window);
+            if (window_changed && no_pending) {
+              buffer_colors.Prune();
+            }
             const bool hdr_valid =
                 p.color.mode == OhosOutputMode::kSdr8 ||
                 (!probe || (!OhosOutputColorFailed() &&
@@ -233,7 +249,8 @@ void ReceiveFrames(std::shared_ptr<Connection> connection) {
             const bool gamut_valid = !probe ||
                 p.color.mode != OhosOutputMode::kP3Sdr10 ||
                 OhosSingleDisplaySupportsP3();
-            if (!sdr_only_probe && (!color_valid || !hdr_valid || !gamut_valid))
+            if (!sdr_only_probe && !waiting_drain_for_new_window &&
+                (!color_valid || !hdr_valid || !gamut_valid))
               reply.result = static_cast<uint32_t>(phone_gpu::Result::kFailed);
             if (!sdr_only_probe && color_valid && hdr_valid && gamut_valid &&
                 leases.size() < 4 &&
@@ -251,7 +268,8 @@ void ReceiveFrames(std::shared_ptr<Connection> connection) {
               reply.width = probe ? surface->bounds.width() : p.width;
               reply.height = probe ? surface->bounds.height() : p.height;
               reply.color = p.color;
-              reply.color_generation = probe ? p.sequence : p.color_generation;
+              reply.color_generation =
+                  (probe || window_changed) ? p.sequence : p.color_generation;
               reply.lease = p.sequence;
               auto buffer = std::make_unique<phone_gpu::SharedBufferLease>();
               using AcquireResult = phone_gpu::SharedBufferLease::AcquireResult;
@@ -320,14 +338,17 @@ void ReceiveFrames(std::shared_ptr<Connection> connection) {
                     static_cast<int>(it->second.packet.height);
             if (surface && surface->window)
               OH_NativeWindow_NativeObjectUnreference(surface->window);
-            if (current && it->second.buffer->Present(request.TakeFence())) {
+            bool disconnected = false;
+            if (current &&
+                it->second.buffer->Present(request.TakeFence(), &disconnected)) {
               reply.result =
                   static_cast<uint32_t>(phone_gpu::Result::kPresented);
               if (!connection->presented.exchange(true)) {
+                NotifyOhosPhoneGpuFirstFramePresented();
                 LOG(WARNING) << "OHOS phone GPU: first frame presented using "
                                 "shared NativeBuffer";
               }
-            } else if (!current) {
+            } else if (!current || disconnected) {
               // Destructor detaches this allocation; no stale frame is flushed.
               reply.result = static_cast<uint32_t>(phone_gpu::Result::kDropped);
             }
@@ -395,8 +416,8 @@ void ReceiveFrames(std::shared_ptr<Connection> connection) {
           LOG(ERROR)
               << "OHOS phone Vulkan: failed; subsequent GPU generations use GL";
         } else if (p.operation == Op::kTiming) {
-          if (p.width >= 30 && p.width <= 120)
-            timing.SetPreferredFrameInterval(base::Seconds(1.0 / p.width));
+          if (p.width >= 24 && p.width <= 120)
+            timing->SetPreferredFrameInterval(base::Seconds(1.0 / p.width));
           reply.result = static_cast<uint32_t>(phone_gpu::Result::kDropped);
         } else {
           break;
@@ -404,7 +425,7 @@ void ReceiveFrames(std::shared_ptr<Connection> connection) {
       }
       base::TimeTicks timebase;
       base::TimeDelta interval;
-      if (timing.GetVSyncParametersIfAvailable(&timebase, &interval)) {
+      if (timing->GetVSyncParametersIfAvailable(&timebase, &interval)) {
         reply.timebase_us = timebase.since_origin().InMicroseconds();
         reply.interval_us = interval.InMicroseconds();
       }
@@ -449,6 +470,7 @@ void ReceiveFrames(std::shared_ptr<Connection> connection) {
     }
     if (reply.result == phone_gpu::Result::kPresented &&
         !connection->presented.exchange(true)) {
+      NotifyOhosPhoneGpuFirstFramePresented();
       LOG(WARNING) << "OHOS phone GPU: first frame presented widget="
                    << frame.widget << " size=" << frame.width << "x"
                    << frame.height;
@@ -458,8 +480,10 @@ void ReceiveFrames(std::shared_ptr<Connection> connection) {
   }
   {
     base::AutoLock lock(Browser().lock);
-    if (Browser().current == connection)
+    if (Browser().current == connection) {
       SetOhosVerifiedPhoneHdrOutput(false);
+      ResetOhosVerifiedOverlayOutputs();
+    }
     if (connection->graphite_requested.load())
       Browser().graphite_failed = true;
     else if (connection->vulkan_requested.load() && !connection->color_retry.load())
@@ -816,7 +840,7 @@ void SetOhosPhoneGpuFrameInterval(uint64_t widget, base::TimeDelta interval) {
   request.packet.width =
       interval.is_positive()
           ? static_cast<uint32_t>(
-                std::clamp(std::lround(1.0 / interval.InSecondsF()), 30l, 120l))
+                std::clamp(std::lround(1.0 / interval.InSecondsF()), 24l, 120l))
           : 120;
   ExchangeShared(&request, &response);
 }

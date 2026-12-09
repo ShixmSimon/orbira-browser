@@ -56,11 +56,32 @@ inline std::optional<ClippedVideoGeometry> ClipVideoGeometry(
       {float(source.x + (left - destination.x) * scale_x),
        float(source.y + (top - destination.y) * scale_y),
        float((right - left) * scale_x), float((bottom - top) * scale_y)}};
-  // Keep floating-point rounding inside the original source allocation.
+  // Keep floating-point rounding inside the original source allocation and
+  // within the primary destination bounds expected by Session::Valid().
+  const float max_dst_x = primary.x + primary.width;
+  const float max_dst_y = primary.y + primary.height;
+  while (result.destination.width > 0.f &&
+         result.destination.x + result.destination.width > max_dst_x) {
+    result.destination.width = std::nextafter(result.destination.width, 0.f);
+  }
+  while (result.destination.height > 0.f &&
+         result.destination.y + result.destination.height > max_dst_y) {
+    result.destination.height = std::nextafter(result.destination.height, 0.f);
+  }
+  const float max_src_x = source.x + source.width;
+  const float max_src_y = source.y + source.height;
   result.source.width =
-      std::min(result.source.width, source.x + source.width - result.source.x);
-  result.source.height = std::min(result.source.height,
-                                  source.y + source.height - result.source.y);
+      std::min(result.source.width, max_src_x - result.source.x);
+  result.source.height =
+      std::min(result.source.height, max_src_y - result.source.y);
+  while (result.source.width > 0.f &&
+         result.source.x + result.source.width > max_src_x) {
+    result.source.width = std::nextafter(result.source.width, 0.f);
+  }
+  while (result.source.height > 0.f &&
+         result.source.y + result.source.height > max_src_y) {
+    result.source.height = std::nextafter(result.source.height, 0.f);
+  }
   if (!FiniteOverlayRect(result.destination) ||
       !FiniteOverlayRect(result.source))
     return std::nullopt;

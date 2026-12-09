@@ -10,6 +10,9 @@
 
 #include <utility>
 
+#include "base/compiler_specific.h"
+#include "base/containers/flat_set.h"
+#include "base/containers/span.h"
 #include "base/functional/bind.h"
 #include "base/logging.h"
 #include "base/task/thread_pool.h"
@@ -26,36 +29,74 @@ namespace {
 // these.
 constexpr char kWisePlayKeySystem[] = "com.wiseplay.drm";
 
-bool HasHardwareDecoder(const char* mime) {
-  return OH_AVCodec_GetCapabilityByCategory(mime, /*isEncoder=*/false,
-                                            HARDWARE) != nullptr;
+OH_AVCapability* GetHardwareDecoderCapability(const char* mime) {
+  OH_AVCapability* cap =
+      OH_AVCodec_GetCapabilityByCategory(mime, /*isEncoder=*/false, HARDWARE);
+  return (cap && OH_AVCapability_IsHardware(cap)) ? cap : nullptr;
+}
+
+base::flat_set<media::VideoCodecProfile> GetSupportedHevcProfiles(
+    OH_AVCapability* cap) {
+  base::flat_set<media::VideoCodecProfile> result;
+  if (!cap) {
+    return result;
+  }
+  const int32_t* profiles = nullptr;
+  uint32_t count = 0;
+  if (OH_AVCapability_GetSupportedProfiles(cap, &profiles, &count) ==
+          AV_ERR_OK &&
+      profiles) {
+    auto profile_span = UNSAFE_BUFFERS(base::span(profiles, count));
+    for (int32_t profile : profile_span) {
+      if (profile == HEVC_PROFILE_MAIN) {
+        result.insert(media::HEVCPROFILE_MAIN);
+      } else if (profile == HEVC_PROFILE_MAIN_10) {
+        result.insert(media::HEVCPROFILE_MAIN10);
+      }
+    }
+  }
+  if (result.empty()) {
+    result.insert(media::HEVCPROFILE_MAIN);
+  }
+  return result;
 }
 
 media::CdmCapabilityOrStatus QueryCapability(const std::string& key_system) {
   if (key_system != kWisePlayKeySystem ||
       !OH_MediaKeySystem_IsSupported(key_system.c_str())) {
-    LOG(WARNING) << "OHOS key system " << key_system << ": unsupported";
+    VLOG(1) << "OHOS key system " << key_system << ": unsupported";
     return base::unexpected(
         media::CdmCapabilityQueryStatus::kUnsupportedKeySystem);
   }
-  // DRM Kit decrypts H.264, HEVC and AAC in MP4 (and TS) only.
-  bool video = OH_MediaKeySystem_IsSupported2(key_system.c_str(), "video/mp4");
+  // Query codec-specific MIME types per native_mediakeysystem.h, with MP4
+  // container MIME compatibility fallback.
+  bool supports_avc = OH_MediaKeySystem_IsSupported2(
+      key_system.c_str(), OH_AVCODEC_MIMETYPE_VIDEO_AVC);
+  bool supports_hevc = OH_MediaKeySystem_IsSupported2(
+      key_system.c_str(), OH_AVCODEC_MIMETYPE_VIDEO_HEVC);
+  const bool mp4_video =
+      OH_MediaKeySystem_IsSupported2(key_system.c_str(), "video/mp4");
+  if (!supports_avc && !supports_hevc && mp4_video) {
+    supports_avc = supports_hevc = true;
+  }
   bool audio = OH_MediaKeySystem_IsSupported2(key_system.c_str(), "audio/mp4");
-  if (!video && !audio) {
-    // DRM Kit documents no MIME types for this query; a key system that it
-    // serves but answers no to both for is taken at its documented word.
-    LOG(WARNING) << "OHOS key system " << key_system
-                 << ": no answer for MP4; assuming H.264/HEVC/AAC";
-    video = audio = true;
+  if (!supports_avc && !supports_hevc && !audio) {
+    VLOG(1) << "OHOS key system " << key_system
+            << ": no answer for AVC/HEVC/MP4; assuming hardware defaults";
+    supports_avc = supports_hevc = audio = true;
   }
   media::CdmCapability capability;
-  if (video) {
-    // Empty profile sets mean every profile the decoder takes.
+  if (supports_avc &&
+      GetHardwareDecoderCapability(OH_AVCODEC_MIMETYPE_VIDEO_AVC)) {
     capability.video_codecs.emplace(media::VideoCodec::kH264,
                                     media::VideoCodecInfo());
-    if (HasHardwareDecoder(OH_AVCODEC_MIMETYPE_VIDEO_HEVC)) {
-      capability.video_codecs.emplace(media::VideoCodec::kHEVC,
-                                      media::VideoCodecInfo());
+  }
+  if (supports_hevc) {
+    if (OH_AVCapability* hevc_cap =
+            GetHardwareDecoderCapability(OH_AVCODEC_MIMETYPE_VIDEO_HEVC)) {
+      capability.video_codecs.emplace(
+          media::VideoCodec::kHEVC,
+          media::VideoCodecInfo(GetSupportedHevcProfiles(hevc_cap)));
     }
   }
   if (audio) {
@@ -65,9 +106,8 @@ media::CdmCapabilityOrStatus QueryCapability(const std::string& key_system) {
                                    media::EncryptionScheme::kCbcs};
   // OhosCdm has no persistent licenses yet.
   capability.session_types = {media::CdmSessionType::kTemporary};
-  LOG(WARNING) << "OHOS key system " << key_system << ": video/mp4 "
-               << video << ", audio/mp4 " << audio << ", HEVC "
-               << capability.video_codecs.contains(media::VideoCodec::kHEVC);
+  VLOG(1) << "OHOS key system " << key_system << ": avc=" << supports_avc
+          << " hevc=" << supports_hevc << " audio=" << audio;
   if (capability.video_codecs.empty()) {
     return base::unexpected(
         media::CdmCapabilityQueryStatus::kNoSupportedVideoCodec);

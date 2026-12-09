@@ -5,12 +5,20 @@
 #include "media/capture/video/ohos/camera_frame_layout_ohos.h"
 
 #include <cstring>
+#include <limits>
 #include <utility>
 
 namespace media {
 
 bool IsCrCbFormat(int32_t format) {
   return format == NATIVEBUFFER_PIXEL_FMT_YCRCB_420_SP ||
+         format == NATIVEBUFFER_PIXEL_FMT_YCRCB_420_P;
+}
+
+bool IsSupportedYuv420Format(int32_t format) {
+  return format == NATIVEBUFFER_PIXEL_FMT_YCBCR_420_SP ||
+         format == NATIVEBUFFER_PIXEL_FMT_YCRCB_420_SP ||
+         format == NATIVEBUFFER_PIXEL_FMT_YCBCR_420_P ||
          format == NATIVEBUFFER_PIXEL_FMT_YCRCB_420_P;
 }
 
@@ -39,6 +47,11 @@ std::optional<PlaneLayout> ValidatePlane(size_t mapped_size,
     }
     std::swap(layout.row_stride, layout.column_stride);
     *corrected_stride = true;
+  }
+  constexpr size_t kMaxStride =
+      static_cast<size_t>(std::numeric_limits<int>::max());
+  if (layout.row_stride > kMaxStride || layout.column_stride > kMaxStride) {
+    return std::nullopt;
   }
   size_t last_byte = layout.offset;
   const size_t last_row = static_cast<size_t>(height) - 1;
@@ -71,6 +84,7 @@ std::optional<PlaneLayout> ValidateInterleavedPlane(
     *corrected_stride = true;
   }
   if (width <= 0 || height <= 0 || row_stride < static_cast<size_t>(width) ||
+      row_stride > static_cast<size_t>(std::numeric_limits<int>::max()) ||
       plane.offset >= mapped_size ||
       mapped_size - plane.offset < static_cast<size_t>(width)) {
     return std::nullopt;
@@ -137,6 +151,10 @@ std::optional<YuvLayout> ResolveYuvLayout(size_t mapped_size,
                                           bool* corrected_stride) {
   const int width = config.width;
   const int height = config.height;
+  if (!IsSupportedYuv420Format(config.format) || planes.planeCount == 0 ||
+      width <= 0 || height <= 0 || (width & 1) || (height & 1)) {
+    return std::nullopt;
+  }
   std::optional<PlaneLayout> y =
       ValidatePlane(mapped_size, planes.planes[0], width, height,
                     corrected_stride);
@@ -145,6 +163,9 @@ std::optional<YuvLayout> ResolveYuvLayout(size_t mapped_size,
   }
   const bool cr_first = IsCrCbFormat(config.format);
   if (planes.planeCount >= 3) {
+    if (planes.planes[1].offset == planes.planes[2].offset) {
+      return std::nullopt;
+    }
     // Which chroma plane is U and which is V follows from the offsets, not
     // the array index: see CaptureDelegateOhos::ProcessFrame().
     const uint32_t first_plane =
@@ -164,10 +185,15 @@ std::optional<YuvLayout> ResolveYuvLayout(size_t mapped_size,
   }
   OH_NativeBuffer_Plane chroma_plane = planes.planes[1];
   if (planes.planeCount < 2) {
-    const uint32_t stride = config.stride > 0 ? config.stride : width;
-    chroma_plane = {.offset = static_cast<uint64_t>(stride) * height,
-                    .rowStride = stride,
-                    .columnStride = 1};
+    if (y->offset >= mapped_size ||
+        y->row_stride >
+            (mapped_size - y->offset) / static_cast<size_t>(height)) {
+      return std::nullopt;
+    }
+    chroma_plane = {
+        .offset = y->offset + y->row_stride * static_cast<size_t>(height),
+        .rowStride = static_cast<uint32_t>(y->row_stride),
+        .columnStride = 1};
   }
   std::optional<PlaneLayout> chroma = ValidateInterleavedPlane(
       mapped_size, chroma_plane, width, height / 2, corrected_stride);

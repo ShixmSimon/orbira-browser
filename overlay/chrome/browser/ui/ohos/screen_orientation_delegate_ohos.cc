@@ -59,6 +59,9 @@ void LogFailure(const char* what, ohos_system_service::Reply reply) {
   }
 }
 
+void SetVideoPageOrientationLocked(content::WebContents* web_contents,
+                                   bool locked);
+
 }  // namespace
 
 ScreenOrientationDelegateOhos::ScreenOrientationDelegateOhos() = default;
@@ -77,6 +80,7 @@ void ScreenOrientationDelegateOhos::Lock(
     Unlock(web_contents);
     return;
   }
+  SetVideoPageOrientationLocked(web_contents, true);
   base::DictValue args;
   args.Set("type", name);
   ohos_system_service::Call(kService, "lock", std::move(args),
@@ -90,6 +94,7 @@ bool ScreenOrientationDelegateOhos::ScreenOrientationProviderSupported(
 }
 
 void ScreenOrientationDelegateOhos::Unlock(content::WebContents* web_contents) {
+  SetVideoPageOrientationLocked(web_contents, false);
   ohos_system_service::Call(kService, "unlock", base::DictValue(),
                             base::BindOnce(&LogFailure, "unlock"));
 }
@@ -103,35 +108,31 @@ class FullscreenVideoOrientation
  public:
   ~FullscreenVideoOrientation() override { Release(); }
 
+  void SetPageLocked(bool locked) {
+    page_locked_ = locked;
+    if (locked) {
+      // Page-initiated lock now owns window orientation; clear our state
+      // without issuing a competing unlock.
+      locked_ = false;
+    }
+  }
+
   // content::WebContentsObserver:
-  //
-  // Media effectively fullscreen means the fullscreen element is a video, or
-  // is mostly one -- a player's own wrapper with its controls counts -- and
-  // by then the video's size is known.
   void MediaEffectivelyFullscreenChanged(bool is_fullscreen) override {
-    if (!is_fullscreen) {
-      Release();
-      return;
-    }
-    if (locked_ || !IsAuraShellMobilePhoneUi() ||
-        !ohos_system_service::IsAvailable()) {
-      return;
-    }
-    const std::optional<gfx::Size> size =
-        web_contents()->GetFullscreenVideoSize();
-    if (!size || size->width() <= size->height()) {
-      return;
-    }
-    base::DictValue args;
-    args.Set("type", "landscape");
-    ohos_system_service::Call(kService, "lock", std::move(args),
-                              base::BindOnce(&LogFailure, "lock"));
-    locked_ = true;
+    is_effectively_fullscreen_ = is_fullscreen;
+    UpdateVideoOrientation();
+  }
+
+  void MediaResized(const gfx::Size& /*size*/,
+                    const content::MediaPlayerId& /*id*/) override {
+    UpdateVideoOrientation();
   }
 
   void DidToggleFullscreenModeForTab(bool entered_fullscreen,
                                      bool will_cause_resize) override {
     if (!entered_fullscreen) {
+      is_effectively_fullscreen_ = false;
+      page_locked_ = false;
       Release();
     }
   }
@@ -144,6 +145,31 @@ class FullscreenVideoOrientation
         content::WebContentsUserData<FullscreenVideoOrientation>(
             *web_contents) {}
 
+  void UpdateVideoOrientation() {
+    if (!is_effectively_fullscreen_) {
+      Release();
+      return;
+    }
+    if (page_locked_ || !IsAuraShellMobilePhoneUi() ||
+        !ohos_system_service::IsAvailable()) {
+      return;
+    }
+    const std::optional<gfx::Size> size =
+        web_contents()->GetFullscreenVideoSize();
+    if (!size || size->width() <= size->height()) {
+      Release();
+      return;
+    }
+    if (locked_) {
+      return;
+    }
+    base::DictValue args;
+    args.Set("type", "landscape");
+    ohos_system_service::Call(kService, "lock", std::move(args),
+                              base::BindOnce(&LogFailure, "lock"));
+    locked_ = true;
+  }
+
   // Only a lock this made: a page that locked the orientation itself is
   // unlocked by ScreenOrientationProvider when it leaves fullscreen.
   void Release() {
@@ -155,6 +181,8 @@ class FullscreenVideoOrientation
                               base::BindOnce(&LogFailure, "unlock"));
   }
 
+  bool is_effectively_fullscreen_ = false;
+  bool page_locked_ = false;
   bool locked_ = false;
 
   WEB_CONTENTS_USER_DATA_KEY_DECL();
@@ -169,3 +197,19 @@ void WatchFullscreenVideoOrientation(content::WebContents* web_contents) {
 }
 
 }  // namespace chrome::ohos
+
+namespace {
+
+void SetVideoPageOrientationLocked(content::WebContents* web_contents,
+                                   bool locked) {
+  if (!web_contents) {
+    return;
+  }
+  if (auto* watcher =
+          chrome::ohos::FullscreenVideoOrientation::FromWebContents(
+              web_contents)) {
+    watcher->SetPageLocked(locked);
+  }
+}
+
+}  // namespace

@@ -16,12 +16,18 @@ if (is_ohos) {
     # Enable ohos_nweb_hap build target.
     enable_ohos_nweb_hap = false
 
+    # Enable the loopback CDP and MCP listeners in a dedicated diagnostic build.
+    ohos_enable_remote_debugging = false
+
     # Is release build.
     is_release_build = false
 
     # add minidebug info(add section:.gnu_debugdata).
     arkweb_enable_minidebug = true
   }
+
+  assert(!ohos_enable_remote_debugging || (is_debug && !is_official_build && !is_release_build),
+         "OHOS remote debugging requires a non-official debug build")
 
   declare_args() {
     arm32_ndk_api_level = 21

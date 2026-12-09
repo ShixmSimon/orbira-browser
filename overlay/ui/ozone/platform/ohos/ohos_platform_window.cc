@@ -1,6 +1,7 @@
 #include "ui/ozone/platform/ohos/ohos_platform_window.h"
 
 #include <algorithm>
+#include <cmath>
 
 #include "base/logging.h"
 #include "base/run_loop.h"
@@ -82,6 +83,7 @@ OhosPlatformWindow::OhosPlatformWindow(PlatformWindowDelegate* delegate,
 
 OhosPlatformWindow::~OhosPlatformWindow() {
   EndMoveLoop();
+  CancelDrag();
   SetWmMoveResizeHandler(this, nullptr);
   SetWmMoveLoopHandler(this, nullptr);
   SetWmDragHandler(this, nullptr);
@@ -105,6 +107,8 @@ void OhosPlatformWindow::Show(bool inactive) {
 
 void OhosPlatformWindow::Hide() {
   EndMoveLoop();
+  CancelDrag();
+  Deactivate();
   if (!adapter_.IsVisible()) {
     return;
   }
@@ -114,6 +118,7 @@ void OhosPlatformWindow::Hide() {
 
 void OhosPlatformWindow::Close() {
   EndMoveLoop();
+  CancelDrag();
   RequestOhosWindowAction(adapter_.GetAcceleratedWidget(),
                           OhosWindowAction::kClose);
   delegate()->OnClosed();
@@ -264,9 +269,12 @@ void OhosPlatformWindow::SetFullscreen(bool fullscreen,
   const OhosWindowAction action = fullscreen
                                       ? OhosWindowAction::kEnterFullscreen
                                       : OhosWindowAction::kExitFullscreen;
+  if (fullscreen && window_state_ != PlatformWindowState::kFullScreen) {
+    pre_fullscreen_state_ = window_state_;
+  }
   if (RequestOhosWindowAction(adapter_.GetAcceleratedWidget(), action)) {
     SetWindowState(fullscreen ? PlatformWindowState::kFullScreen
-                              : PlatformWindowState::kNormal);
+                              : pre_fullscreen_state_);
   }
 }
 
@@ -558,7 +566,13 @@ void OhosPlatformWindow::OnNativeSurfaceBoundsChanged(gfx::Rect bounds,
   adapter_.SetBounds(bounds);
   delegate()->OnBoundsChanged({origin_changed});
   delegate()->OnDamageRect(gfx::Rect(bounds.size()));
-  (void)density;
+  if (!anchored_ && density > 0.0f) {
+    if (std::optional<OhosDisplayMetrics> metrics = GetOhosDisplayMetrics();
+        metrics && !metrics->pixel_size.IsEmpty() &&
+        std::abs(metrics->density - density) > 0.01f) {
+      UpdateOhosDisplayMetrics(metrics->pixel_size, density);
+    }
+  }
 }
 
 void OhosPlatformWindow::SetWindowState(PlatformWindowState state) {

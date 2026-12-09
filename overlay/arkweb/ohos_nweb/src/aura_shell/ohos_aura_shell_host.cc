@@ -83,8 +83,14 @@ void OhosAuraShellHost::OnNativeSurfaceCreated(void* window,
     input_router_.ResetPointerState();
     ui::UnregisterOhosNativeSurface(component_id_, native_window_);
     xcomponent_bridge_.OnSurfaceDestroyed();
+    has_native_surface_size_ = false;
   }
   native_window_ = window;
+  if (width > 0.0 && height > 0.0) {
+    has_native_surface_size_ = true;
+    native_width_ = width;
+    native_height_ = height;
+  }
   const double density = initialized_ ? startup_config_.display_density
                                       : xcomponent_bridge_.state().density;
   xcomponent_bridge_.OnSurfaceCreated();
@@ -111,6 +117,11 @@ void OhosAuraShellHost::OnNativeSurfaceChanged(void* window,
     OnNativeSurfaceCreated(window, x, y, width, height);
     return;
   }
+  if (width > 0.0 && height > 0.0) {
+    has_native_surface_size_ = true;
+    native_width_ = width;
+    native_height_ = height;
+  }
   const gfx::Rect bounds = ToPixelBoundsWithOrigin(
       x, y, width, height, has_screen_origin_, screen_x_, screen_y_);
   xcomponent_bridge_.OnSurfaceChanged(bounds.x(), bounds.y(), bounds.width(),
@@ -129,6 +140,7 @@ void OhosAuraShellHost::OnNativeSurfaceDestroyed(void* window) {
   input_router_.ResetPointerState();
   ui::UnregisterOhosNativeSurface(component_id_, window);
   native_window_ = nullptr;
+  has_native_surface_size_ = false;
   xcomponent_bridge_.OnSurfaceDestroyed();
 }
 
@@ -146,17 +158,24 @@ void OhosAuraShellHost::OnSurfaceChanged(double x,
   has_screen_origin_ = true;
   screen_x_ = x;
   screen_y_ = y;
-  xcomponent_bridge_.OnSurfaceChanged(x, y, width, height, density);
+  const double effective_width =
+      has_native_surface_size_ ? native_width_ : width;
+  const double effective_height =
+      has_native_surface_size_ ? native_height_ : height;
+  xcomponent_bridge_.OnSurfaceChanged(x, y, effective_width, effective_height,
+                                      density);
   if (native_window_) {
-    ui::UpdateOhosNativeSurface(component_id_, native_window_,
-                                ToPixelBounds(x, y, width, height),
-                                static_cast<float>(density));
+    ui::UpdateOhosNativeSurface(
+        component_id_, native_window_,
+        ToPixelBounds(x, y, effective_width, effective_height),
+        static_cast<float>(density));
   }
 }
 
 void OhosAuraShellHost::OnSurfaceDestroyed() {
   std::lock_guard<std::recursive_mutex> lock(mutex_);
   input_router_.ResetPointerState();
+  has_native_surface_size_ = false;
   if (native_window_) {
     ui::UnregisterOhosNativeSurface(component_id_, native_window_);
     native_window_ = nullptr;

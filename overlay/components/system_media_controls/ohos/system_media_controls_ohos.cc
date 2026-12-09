@@ -10,6 +10,7 @@
 #include <multimedia/av_session/native_avsession_errors.h>
 
 #include <algorithm>
+#include <cmath>
 #include <memory>
 #include <utility>
 
@@ -46,11 +47,57 @@ constexpr char kSessionTag[] = "chromium";
 // The ArkTS service that holds the audio-playback continuous task
 // (engine HAR, BackgroundAudioService.ets).
 constexpr char kBackgroundAudioService[] = "backgroundaudio";
+constexpr base::TimeDelta kPauseBackgroundGracePeriod = base::Seconds(45);
 
-void LogBackgroundAudioFailure(ohos_system_service::Reply reply) {
-  if (!reply.ok) {
-    LOG(WARNING) << "HarmonyOS background audio task failed: " << reply.error;
+struct MetadataSnapshot {
+  std::string asset_id;
+  std::string title;
+  std::string artist;
+  std::string album;
+  std::string image_uri;
+  int64_t duration_ms = -1;
+};
+
+struct AVMetadataBuilderDeleter {
+  void operator()(OH_AVMetadataBuilder* builder) const {
+    if (builder) {
+      OH_AVMetadataBuilder_Destroy(builder);
+    }
   }
+};
+
+std::unique_ptr<OH_AVMetadata,
+                SystemMediaControlsOhos::AVMetadataDeleter>
+BuildAVMetadataOnBackground(MetadataSnapshot snapshot) {
+  OH_AVMetadataBuilder* raw_builder = nullptr;
+  if (OH_AVMetadataBuilder_Create(&raw_builder) != AVMETADATA_SUCCESS ||
+      !raw_builder) {
+    return nullptr;
+  }
+  std::unique_ptr<OH_AVMetadataBuilder, AVMetadataBuilderDeleter> builder(
+      raw_builder);
+  OH_AVMetadataBuilder_SetAssetId(builder.get(), snapshot.asset_id.c_str());
+  OH_AVMetadataBuilder_SetTitle(builder.get(), snapshot.title.c_str());
+  OH_AVMetadataBuilder_SetArtist(builder.get(), snapshot.artist.c_str());
+  OH_AVMetadataBuilder_SetAlbum(builder.get(), snapshot.album.c_str());
+  if (!snapshot.image_uri.empty() &&
+      OH_AVMetadataBuilder_SetMediaImageUri(builder.get(),
+                                            snapshot.image_uri.c_str()) !=
+          AVMETADATA_SUCCESS) {
+    LOG(WARNING) << "Media artwork metadata URI rejected";
+  }
+  if (snapshot.duration_ms >= 0) {
+    OH_AVMetadataBuilder_SetDuration(builder.get(), snapshot.duration_ms);
+  }
+  OH_AVMetadata* raw_metadata = nullptr;
+  if (OH_AVMetadataBuilder_GenerateAVMetadata(builder.get(), &raw_metadata) !=
+          AVMETADATA_SUCCESS ||
+      !raw_metadata) {
+    return nullptr;
+  }
+  return std::unique_ptr<OH_AVMetadata,
+                         SystemMediaControlsOhos::AVMetadataDeleter>(
+      raw_metadata);
 }
 
 // One bit per AVSession_ControlCommand we register.
@@ -224,7 +271,10 @@ SystemMediaControlsOhos::SystemMediaControlsOhos()
 
 SystemMediaControlsOhos::~SystemMediaControlsOhos() {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  pause_background_timer_.Stop();
+  background_audio_subscription_.reset();
   ++*artwork_generation_;
+  ++display_update_generation_;
   artwork_.reset();
   published_artwork_.reset();
   if (!session_) {
@@ -264,6 +314,12 @@ bool SystemMediaControlsOhos::Initialize() {
   }
   relay_ = new Relay{base::SequencedTaskRunner::GetCurrentDefault(),
                      weak_factory_.GetWeakPtr()};
+  if (ohos_system_service::IsAvailable()) {
+    background_audio_subscription_ = ohos_system_service::SubscribeToEvents(
+        kBackgroundAudioService,
+        base::BindRepeating(&SystemMediaControlsOhos::OnBackgroundAudioEvent,
+                            weak_factory_.GetWeakPtr()));
+  }
   ClearThumbnail();
   return true;
 }
@@ -295,22 +351,67 @@ void SystemMediaControlsOhos::SetEnabled(bool enabled) {
     return;
   }
   active_ = enabled;
-  SetBackgroundAudio(enabled);
+  if (!enabled) {
+    SetBackgroundAudio(false);
+  } else if (playback_status_ == PlaybackStatus::kPlaying) {
+    SetBackgroundAudio(true);
+  }
 }
 
 // Without an audio-playback continuous task HarmonyOS mutes the app a moment
 // after it leaves the foreground and freezes it a few seconds later, so the
-// page falls silent while the control center still says it is playing. The
-// task is held for as long as the session is active, paused included, so
-// "play" from the control center reaches a process that is still running.
+// page falls silent while the control center still says it is playing.
 void SystemMediaControlsOhos::SetBackgroundAudio(bool running) {
-  if (running == background_audio_ || !ohos_system_service::IsAvailable()) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  if (!ohos_system_service::IsAvailable()) {
     return;
   }
-  background_audio_ = running;
-  ohos_system_service::Call(kBackgroundAudioService, running ? "start" : "stop",
-                            base::DictValue(),
-                            base::BindOnce(&LogBackgroundAudioFailure));
+  if (running == background_audio_desired_ && running == background_audio_) {
+    return;
+  }
+  background_audio_desired_ = running;
+  const uint64_t request_id = ++background_audio_request_id_;
+  ohos_system_service::Call(
+      kBackgroundAudioService, running ? "start" : "stop", base::DictValue(),
+      base::BindOnce(&SystemMediaControlsOhos::OnBackgroundAudioReply,
+                     weak_factory_.GetWeakPtr(), request_id, running));
+}
+
+void SystemMediaControlsOhos::OnBackgroundAudioReply(
+    uint64_t request_id,
+    bool target_running,
+    ohos_system_service::Reply reply) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  if (!reply.ok) {
+    LOG(WARNING) << "HarmonyOS background audio task failed: " << reply.error;
+    if (request_id == background_audio_request_id_) {
+      if (target_running) {
+        background_audio_ = false;
+      }
+      background_audio_desired_ = background_audio_;
+    }
+    return;
+  }
+  if (request_id == background_audio_request_id_) {
+    background_audio_ = target_running;
+  }
+}
+
+void SystemMediaControlsOhos::OnBackgroundAudioEvent(
+    const std::string& event,
+    const base::DictValue& /*data*/) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  if (event == "cancelled") {
+    background_audio_ = false;
+    background_audio_desired_ = false;
+  }
+}
+
+void SystemMediaControlsOhos::OnPauseBackgroundTimeout() {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  if (playback_status_ == PlaybackStatus::kPaused) {
+    SetBackgroundAudio(false);
+  }
 }
 
 void SystemMediaControlsOhos::SetIsNextEnabled(bool value) {
@@ -346,13 +447,26 @@ void SystemMediaControlsOhos::SetIsSeekToEnabled(bool value) {
 
 void SystemMediaControlsOhos::SetPlaybackStatus(PlaybackStatus value) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  playback_status_ = value;
+  last_published_position_time_.reset();
   OH_AVSession_SetPlaybackState(session_, ToAVSessionState(value));
   // SystemMediaControlsNotifier calls SetEnabled only on Windows, for the
   // lock screen; other platforms show their controls from creation. AVSession
   // drops every command sent to an inactive session, so the session follows
   // whether a page has an active media session instead.
-  SetEnabled(value != PlaybackStatus::kStopped);
-  if (value == PlaybackStatus::kStopped) {
+  if (value == PlaybackStatus::kPlaying) {
+    pause_background_timer_.Stop();
+    SetEnabled(true);
+    SetBackgroundAudio(true);
+  } else if (value == PlaybackStatus::kPaused) {
+    SetEnabled(true);
+    pause_background_timer_.Start(
+        FROM_HERE, kPauseBackgroundGracePeriod,
+        base::BindOnce(&SystemMediaControlsOhos::OnPauseBackgroundTimeout,
+                       weak_factory_.GetWeakPtr()));
+  } else {
+    pause_background_timer_.Stop();
+    SetEnabled(false);
     ClearThumbnail();
   }
 }
@@ -362,6 +476,7 @@ void SystemMediaControlsOhos::SetID(const std::string* value) {
   const std::string id = value ? *value : std::string();
   if (id != media_id_) {
     media_id_ = id;
+    last_published_position_time_.reset();
     ClearThumbnail();
   }
 }
@@ -411,6 +526,9 @@ void SystemMediaControlsOhos::EncodeThumbnail(
       image_uri_.clear();
       artwork_.reset();
       published_artwork_.reset();
+      if (session_) {
+        UpdateDisplay();
+      }
     }
     LOG(WARNING) << "Media artwork cache unavailable";
     return;
@@ -453,16 +571,54 @@ void SystemMediaControlsOhos::OnThumbnailReady(
 void SystemMediaControlsOhos::SetPosition(
     const media_session::MediaPosition& position) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  duration_ms_ = position.duration().InMilliseconds();
+  const int64_t duration_ms =
+      (position.duration().is_max() || position.duration().is_negative())
+          ? -1
+          : position.duration().InMilliseconds();
+  const bool duration_changed = duration_ms != duration_ms_;
+  const int64_t elapsed_ms = position.GetPosition().InMilliseconds();
+  const double rate = position.playback_rate();
+  const base::TimeTicks now_ticks = base::TimeTicks::Now();
+  // AVSession extrapolates elapsed time from elapsedTime + updateTime at 1.0x.
+  // Push more frequently during non-1.0x playback and immediately when duration
+  // or rate changes or drift exceeds 1.5s.
+  if (!duration_changed && last_published_position_time_) {
+    const base::TimeDelta since_last =
+        now_ticks - *last_published_position_time_;
+    const double expected_elapsed_ms =
+        static_cast<double>(last_published_elapsed_ms_) +
+        since_last.InMillisecondsF() * last_published_playback_rate_;
+    const double drift_ms =
+        std::abs(static_cast<double>(elapsed_ms) - expected_elapsed_ms);
+    const base::TimeDelta throttle_window =
+        std::abs(rate - 1.0) > 1e-3 ? base::Seconds(1) : base::Seconds(5);
+    if (rate == last_published_playback_rate_ && drift_ms < 1500.0 &&
+        since_last < throttle_window) {
+      return;
+    }
+  }
+  duration_ms_ = duration_ms;
+  last_published_elapsed_ms_ = elapsed_ms;
+  last_published_playback_rate_ = rate;
+  last_published_position_time_ = now_ticks;
   AVSession_PlaybackPosition playback_position = {
-      .elapsedTime = position.GetPosition().InMilliseconds(),
+      .elapsedTime = elapsed_ms,
       .updateTime = base::Time::Now().InMillisecondsSinceUnixEpoch(),
   };
   OH_AVSession_SetPlaybackPosition(session_, &playback_position);
+  if (duration_changed) {
+    UpdateDisplay();
+  }
 }
 
 void SystemMediaControlsOhos::ClearPosition() {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  const bool duration_changed = duration_ms_ != -1;
   duration_ms_ = -1;
+  last_published_position_time_.reset();
+  if (duration_changed && session_) {
+    UpdateDisplay();
+  }
 }
 
 void SystemMediaControlsOhos::ClearThumbnail() {
@@ -489,47 +645,47 @@ void SystemMediaControlsOhos::ClearMetadata() {
   artist_.clear();
   album_.clear();
   duration_ms_ = -1;
+  last_published_position_time_.reset();
   ClearThumbnail();
 }
 
 void SystemMediaControlsOhos::UpdateDisplay() {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  if (image_uri_.empty()) {
+  if (!session_) {
     return;
   }
-  OH_AVMetadataBuilder* builder = nullptr;
-  if (OH_AVMetadataBuilder_Create(&builder) != AVMETADATA_SUCCESS ||
-      !builder) {
+  const uint64_t update_id = ++display_update_generation_;
+  MetadataSnapshot snapshot{
+      .asset_id =
+          (media_id_.empty() ? std::string(kSessionTag) : media_id_) + ":" +
+          base::NumberToString(metadata_generation_),
+      .title = title_,
+      .artist = artist_,
+      .album = album_,
+      .image_uri = image_uri_,
+      .duration_ms = duration_ms_,
+  };
+  artwork_task_runner_->PostTaskAndReplyWithResult(
+      FROM_HERE,
+      base::BindOnce(&BuildAVMetadataOnBackground, std::move(snapshot)),
+      base::BindOnce(&SystemMediaControlsOhos::OnMetadataBuilt,
+                     weak_factory_.GetWeakPtr(), update_id, artwork_));
+}
+
+void SystemMediaControlsOhos::OnMetadataBuilt(
+    uint64_t update_id,
+    std::shared_ptr<ArtworkFile> artwork,
+    ScopedAVMetadata metadata) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  if (!session_ || update_id != display_update_generation_ || !metadata) {
     return;
   }
-  const std::string asset_id =
-      (media_id_.empty() ? std::string(kSessionTag) : media_id_) + ":" +
-      base::NumberToString(metadata_generation_);
-  OH_AVMetadataBuilder_SetAssetId(builder, asset_id.c_str());
-  OH_AVMetadataBuilder_SetTitle(builder, title_.c_str());
-  OH_AVMetadataBuilder_SetArtist(builder, artist_.c_str());
-  OH_AVMetadataBuilder_SetAlbum(builder, album_.c_str());
-  if (OH_AVMetadataBuilder_SetMediaImageUri(builder, image_uri_.c_str()) !=
-      AVMETADATA_SUCCESS) {
-    OH_AVMetadataBuilder_Destroy(builder);
-    LOG(WARNING) << "Media artwork metadata rejected";
-    return;
+  if (OH_AVSession_SetAVMetadata(session_, metadata.get()) ==
+      AV_SESSION_ERR_SUCCESS) {
+    published_artwork_ = std::move(artwork);
+  } else {
+    LOG(WARNING) << "Media artwork metadata update failed";
   }
-  if (duration_ms_ >= 0) {
-    OH_AVMetadataBuilder_SetDuration(builder, duration_ms_);
-  }
-  OH_AVMetadata* metadata = nullptr;
-  if (OH_AVMetadataBuilder_GenerateAVMetadata(builder, &metadata) ==
-          AVMETADATA_SUCCESS &&
-      metadata) {
-    if (OH_AVSession_SetAVMetadata(session_, metadata) == AV_SESSION_ERR_SUCCESS) {
-      published_artwork_ = artwork_;
-    } else {
-      LOG(WARNING) << "Media artwork metadata update failed";
-    }
-    OH_AVMetadata_Destroy(metadata);
-  }
-  OH_AVMetadataBuilder_Destroy(builder);
 }
 
 bool SystemMediaControlsOhos::GetVisibilityForTesting() const {

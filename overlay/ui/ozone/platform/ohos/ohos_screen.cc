@@ -3,6 +3,7 @@
 #include <window_manager/oh_display_info.h>
 #include <window_manager/oh_display_manager.h>
 
+#include <cmath>
 #include <string>
 
 #include "base/command_line.h"
@@ -142,9 +143,12 @@ bool OhosRequiresSdrOutput() {
 
 bool OhosDisplaySupportsHdr() {
   NativeDisplayManager_DisplayInfo* info = nullptr;
-  if (OH_NativeDisplayManager_CreateDisplayById(0, &info) !=
-          DISPLAY_MANAGER_OK ||
-      !info) {
+  if ((OH_NativeDisplayManager_CreatePrimaryDisplay(&info) !=
+           DISPLAY_MANAGER_OK ||
+       !info) &&
+      (OH_NativeDisplayManager_CreateDisplayById(0, &info) !=
+           DISPLAY_MANAGER_OK ||
+       !info)) {
     return false;
   }
 
@@ -267,17 +271,56 @@ display::Display OhosScreen::GetPrimaryDisplay() const {
 
 display::Display OhosScreen::GetDisplayForAcceleratedWidget(
     gfx::AcceleratedWidget widget) const {
-  (void)widget;
-  return GetPrimaryDisplayWithSurfaceWorkArea();
+  if (widget == gfx::kNullAcceleratedWidget) {
+    return GetPrimaryDisplayWithSurfaceWorkArea();
+  }
+  display::Display display = GetPrimaryDisplay();
+  const float scale = display.device_scale_factor();
+  if (scale <= 0.0f) {
+    return display;
+  }
+  std::optional<gfx::Rect> pixel_bounds;
+  if (const std::optional<OhosNativeSurface> surface =
+          GetOhosNativeSurface(widget);
+      surface && !surface->bounds.IsEmpty()) {
+    pixel_bounds = surface->bounds;
+  } else if (const std::optional<gfx::Rect> logical_bounds =
+                 GetOhosLogicalWindowBounds(widget);
+             logical_bounds && !logical_bounds->IsEmpty()) {
+    pixel_bounds = logical_bounds;
+  }
+  if (!pixel_bounds) {
+    return GetPrimaryDisplayWithSurfaceWorkArea();
+  }
+  gfx::Rect work_area = gfx::ScaleToEnclosedRect(*pixel_bounds, 1.0f / scale);
+  if (work_area.Intersects(display.bounds())) {
+    work_area.Intersect(display.bounds());
+  }
+  if (!work_area.IsEmpty()) {
+    display.set_work_area(work_area);
+  }
+  return display;
 }
 
 gfx::Point OhosScreen::GetCursorScreenPoint() const {
-  return GetOhosCursorScreenPoint();
+  const gfx::Point pixel_point = GetOhosCursorScreenPoint();
+  const float scale = GetPrimaryDisplay().device_scale_factor();
+  if (scale <= 0.0f) {
+    return pixel_point;
+  }
+  return gfx::Point(static_cast<int>(std::lround(pixel_point.x() / scale)),
+                    static_cast<int>(std::lround(pixel_point.y() / scale)));
 }
 
 gfx::AcceleratedWidget OhosScreen::GetAcceleratedWidgetAtScreenPoint(
     const gfx::Point& point) const {
-  return GetOhosAcceleratedWidgetAtScreenPoint(point);
+  const float scale = GetPrimaryDisplay().device_scale_factor();
+  const gfx::Point pixel_point =
+      scale > 0.0f
+          ? gfx::Point(static_cast<int>(std::lround(point.x() * scale)),
+                       static_cast<int>(std::lround(point.y() * scale)))
+          : point;
+  return GetOhosAcceleratedWidgetAtScreenPoint(pixel_point);
 }
 
 display::Display OhosScreen::GetDisplayNearestPoint(
@@ -346,6 +389,12 @@ void OhosScreen::OnDisplayChanged() {
       width > 0 && height > 0) {
     pixel_size_ = gfx::Size(width, height);
   }
+  float density = 0.0f;
+  if (OH_NativeDisplayManager_GetDefaultDisplayDensityPixels(&density) ==
+          DISPLAY_MANAGER_OK &&
+      density > 0.0f) {
+    density_ = density;
+  }
   UpdatePrimaryDisplay();
 }
 
@@ -362,6 +411,12 @@ void OhosScreen::UpdatePrimaryDisplay() {
   const display::Display::Rotation rotation = ReadDisplayRotation();
   display.set_rotation(rotation);
   display.set_panel_rotation(rotation);
+  uint32_t refresh_rate = 0;
+  if (OH_NativeDisplayManager_GetDefaultDisplayRefreshRate(&refresh_rate) ==
+          DISPLAY_MANAGER_OK &&
+      refresh_rate > 0) {
+    display.set_display_frequency(static_cast<float>(refresh_rate));
+  }
   display_list_.UpdateDisplay(display, display::DisplayList::Type::PRIMARY);
 }
 

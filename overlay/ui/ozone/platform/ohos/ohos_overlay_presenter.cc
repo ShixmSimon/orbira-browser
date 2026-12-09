@@ -7,11 +7,14 @@
 #include <map>
 #include <string_view>
 #include <utility>
+#include "base/files/file_descriptor_watcher_posix.h"
 #include "base/files/scoped_file.h"
 #include "base/functional/bind.h"
 #include "base/logging.h"
 #include "base/no_destructor.h"
 #include "base/synchronization/lock.h"
+#include "base/task/current_thread.h"
+#include "base/task/single_thread_task_runner.h"
 #include "base/timer/timer.h"
 #include "ui/gfx/gpu_fence_handle.h"
 #include "ui/gfx/overlay_plane_data.h"
@@ -129,11 +132,21 @@ class Candidates final : public OverlayCandidatesOzone {
     // before punching the hole.
     else if (!v.native_pixmap || !EligibleVideo(*v.native_pixmap, v.color_space))
       rejection = "video-pixmap-or-token";
-    else if (IsOhosSoftwareVideoOverlay(*v.native_pixmap) &&
-             (v.crop_rect != gfx::RectF(1.f, 1.f) ||
-              !p.display_rect.Contains(v.display_rect) ||
-              (v.clip_rect && !gfx::RectF(*v.clip_rect).Contains(v.display_rect))))
-      rejection = "software-crop-fallback";
+    else {
+      auto source = v.crop_rect;
+      source.Scale(v.native_pixmap->GetBufferSize().width(),
+                   v.native_pixmap->GetBufferSize().height());
+      auto clipped = ClipVideoGeometry(Rect(p.display_rect), Rect(v.display_rect),
+                                       Rect(source), ClipRect(v.clip_rect));
+      if (!clipped)
+        rejection = "video-invalid-or-invisible-geometry";
+      else if (IsOhosSoftwareVideoOverlay(*v.native_pixmap) &&
+               !RgbVideoFitsPrimary(Rect(p.display_rect), clipped->destination,
+                                    clipped->source,
+                                    v.native_pixmap->GetBufferSize().width(),
+                                    v.native_pixmap->GetBufferSize().height()))
+        rejection = "software-allocation-outside-primary";
+    }
     if (rejection) {
       Report(rejection, &v);
       return;
@@ -185,7 +198,11 @@ class Presenter final : public gl::Presenter {
   Presenter(gfx::AcceleratedWidget widget, base::ScopedFD socket)
       : widget_(widget), socket_(std::move(socket)) {
     SetAvailable(widget_, true);
-    timer_.Start(FROM_HERE, base::Milliseconds(4), this, &Presenter::Poll);
+    if (base::CurrentIOThread::IsSet() && socket_.is_valid()) {
+      socket_watch_ = base::FileDescriptorWatcher::WatchReadable(
+          socket_.get(),
+          base::BindRepeating(&Presenter::Poll, base::Unretained(this)));
+    }
   }
   bool SupportsPlaneGpuFences() const override { return true; }
   bool SupportsViewporter() const override { return true; }
@@ -261,6 +278,7 @@ class Presenter final : public gl::Presenter {
         invalid_reason_ = !scheduled_[0] ? "missing-primary" : "output-unavailable";
       flights_.emplace(sequence_, std::move(flight));
       invalid_ = true;
+      SchedulePoll();
       return;
     }
     for (unsigned i = 0; i < 2; ++i) {
@@ -274,16 +292,21 @@ class Presenter final : public gl::Presenter {
       const uint64_t token = i ? GetOhosVideoOverlayToken(*item.image) : 0;
       const uint64_t video_content = token ? token :
           (i ? GetOhosSoftwareVideoFrame(*item.image) : 0);
+      const uint64_t primary_content = i ? 0 : GetOhosPrimaryContent(*item.image);
       // A software buffer's allocation can be recycled for different pixels.
       // The backing advances its content ID after every write; a paused frame
       // may reuse content even when its original acquire fence is re-exported.
+      // Primary buffers require a tracked primary content stamp to prove
+      // pixels did not change without resetting the fence.
       plane.reuse = previous.image &&
           (i ? previous.content == video_content
-             : item.fence.is_null() && previous.image.get() == item.image.get());
+             : (item.fence.is_null() && previous.image.get() == item.image.get() &&
+                primary_content != 0 && previous.content == primary_content));
       if (plane.reuse)
         item.fence.Reset();  // The retained read already waited on this producer.
       plane.content = i ? video_content :
-          (plane.reuse ? previous.content : sequence_);
+          (plane.reuse ? previous.content
+                       : (primary_content ? primary_content : sequence_));
       flight->content[i] = plane.content;
       flight->images[i] = item.image;
       if (i) {
@@ -337,17 +360,20 @@ class Presenter final : public gl::Presenter {
     for (unsigned i = 0; i < 2; ++i)
       if (scheduled_[i] && !scheduled_[i]->fence.is_null()) {
         auto fence = scheduled_[i]->fence.Clone();
-        if (!fence.is_null()) {
-          (i ? p.video : p.primary).has_fence = 1;
-          flight->message->fds.push_back(fence.Release().release());
+        if (fence.is_null()) {
+          invalid_reason_ = "fence-clone";
+          invalid_ = true;
+          break;
         }
+        (i ? p.video : p.primary).has_fence = 1;
+        flight->message->fds.push_back(fence.Release().release());
       }
-    if (flight->images[1])
-      flight->software_video_read = RetainOhosSoftwareVideoRead(*flight->images[1]);
     scheduled_[0].reset();
     scheduled_[1].reset();
     const bool valid =
         !invalid_ && ValidWirePacket(p, flight->message->fds.size());
+    if (valid && flights_.size() < 12 && flight->images[1])
+      flight->software_video_read = RetainOhosSoftwareVideoRead(*flight->images[1]);
     flights_.emplace(sequence_, std::move(flight));
     if (!valid) {
       LOG(ERROR) << "OHOS overlay: invalid packet sequence=" << sequence_
@@ -365,7 +391,8 @@ class Presenter final : public gl::Presenter {
       invalid_reason_ = "flight-limit";
       invalid_ = true;
     }
-    // Poll only on the timer: BufferQueue commits its mailbox list AFTER
+    SchedulePoll();
+    // Poll only asynchronously: BufferQueue commits its mailbox list AFTER
     // Present returns, so even rejection callbacks must be asynchronous.
   }
 
@@ -373,7 +400,14 @@ class Presenter final : public gl::Presenter {
   friend class base::RefCounted<gl::Presenter>;
   ~Presenter() override {
     timer_.Stop();
+    socket_watch_.reset();
     SetAvailable(widget_, false);
+    for (auto& [seq, f] : flights_) {
+      if (!f->sent && f->software_video_read && f->images[1]) {
+        ReleaseOhosSoftwareVideoRead(*f->images[1]);
+        f->software_video_read = false;
+      }
+    }
     if (socket_.is_valid()) {
       WireMessage close;
       close.packet.operation = WireOp::kClose;
@@ -406,6 +440,7 @@ class Presenter final : public gl::Presenter {
   void Fail(const char* reason) {
     SetAvailable(widget_, false);
     timer_.Stop();
+    socket_watch_.reset();
     socket_.reset();
     scheduled_[0].reset();
     scheduled_[1].reset();
@@ -415,6 +450,10 @@ class Presenter final : public gl::Presenter {
     LOG(ERROR) << "OHOS overlay: channel/plane rejected; recreate output "
                   "without promotion; reason=" << reason;
     for (auto& [seq, f] : flights) {
+      if (!f->sent && f->software_video_read && f->images[1]) {
+        ReleaseOhosSoftwareVideoRead(*f->images[1]);
+        f->software_video_read = false;
+      }
       if (f->complete)
         std::move(f->complete)
             .Run(gfx::SwapCompletionResult(gfx::SwapResult::SWAP_FAILED));
@@ -452,9 +491,11 @@ class Presenter final : public gl::Presenter {
       if (f->sent)
         continue;
       if (!SendWireMessage(socket_.get(), *f->message)) {
-        if (errno != EAGAIN && errno != EWOULDBLOCK)
+        if (errno != EAGAIN && errno != EWOULDBLOCK) {
           Fail("send");
-        return;
+          return;
+        }
+        break;
       }
       f->sent = true;
       f->message.reset();
@@ -562,9 +603,31 @@ class Presenter final : public gl::Presenter {
       std::move(feedbacks[i]).Run(
           gfx::PresentationFeedback(processed_times[i], base::TimeDelta(), 0));
     }
+    if (flights_.empty() && !invalid_)
+      timer_.Stop();
+  }
+  void SchedulePoll() {
+    if (!poll_posted_ &&
+        base::SingleThreadTaskRunner::HasCurrentDefault()) {
+      poll_posted_ = true;
+      base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+          FROM_HERE,
+          base::BindOnce(&Presenter::RunPostedPoll, base::WrapRefCounted(this)));
+    }
+    if (!timer_.IsRunning()) {
+      timer_.Start(FROM_HERE,
+                   socket_watch_ ? base::Milliseconds(50) : base::Milliseconds(4),
+                   this, &Presenter::Poll);
+    }
+  }
+  void RunPostedPoll() {
+    poll_posted_ = false;
+    Poll();
   }
   gfx::AcceleratedWidget widget_;
   base::ScopedFD socket_;
+  std::unique_ptr<base::FileDescriptorWatcher::Controller> socket_watch_;
+  bool poll_posted_ = false;
   gfx::Size size_;
   uint64_t sequence_ = 0;
   bool invalid_ = false;

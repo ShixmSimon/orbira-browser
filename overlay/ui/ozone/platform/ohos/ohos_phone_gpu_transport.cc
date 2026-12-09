@@ -43,8 +43,8 @@ bool Wait(int fd, short events, int timeout_ms) {
 }
 
 bool Send(int socket, const void* data, size_t size, int fd) {
-  if (!Wait(socket, POLLOUT, kFrameTimeoutMs))
-    return false;
+  const auto end =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(kFrameTimeoutMs);
   iovec io{const_cast<void*>(data), size};
   alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))] = {};
   msghdr message{};
@@ -59,8 +59,18 @@ bool Send(int socket, const void* data, size_t size, int fd) {
     c->cmsg_len = CMSG_LEN(sizeof(int));
     memcpy(CMSG_DATA(c), &fd, sizeof(fd));
   }
-  return sendmsg(socket, &message, MSG_NOSIGNAL | MSG_DONTWAIT) ==
-         static_cast<ssize_t>(size);
+  for (;;) {
+    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          end - std::chrono::steady_clock::now())
+                          .count();
+    if (!Wait(socket, POLLOUT, left > 0 ? static_cast<int>(left) : 0))
+      return false;
+    const ssize_t sent = sendmsg(socket, &message, MSG_NOSIGNAL | MSG_DONTWAIT);
+    if (sent < 0 &&
+        (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
+      continue;
+    return sent == static_cast<ssize_t>(size);
+  }
 }
 
 #pragma GCC diagnostic push
@@ -68,18 +78,32 @@ bool Send(int socket, const void* data, size_t size, int fd) {
 bool Receive(int socket, void* data, size_t size, int* fd, int timeout_ms) {
   if (fd)
     *fd = -1;
-  if (!Wait(socket, POLLIN, timeout_ms))
-    return false;
+  const auto end =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
   iovec io{data, size};
   // Receive and close unexpected descriptors too, including truncated input.
   alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int) * 16)] = {};
   msghdr message{};
-  message.msg_iov = &io;
-  message.msg_iovlen = 1;
-  message.msg_control = control;
-  message.msg_controllen = sizeof(control);
-  const ssize_t received =
-      recvmsg(socket, &message, MSG_CMSG_CLOEXEC | MSG_DONTWAIT);
+  ssize_t received = -1;
+  for (;;) {
+    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          end - std::chrono::steady_clock::now())
+                          .count();
+    if (!Wait(socket, POLLIN, left > 0 ? static_cast<int>(left) : 0))
+      return false;
+    message = msghdr{};
+    message.msg_iov = &io;
+    message.msg_iovlen = 1;
+    message.msg_control = control;
+    message.msg_controllen = sizeof(control);
+    received = recvmsg(socket, &message, MSG_CMSG_CLOEXEC | MSG_DONTWAIT);
+    if (received < 0 &&
+        (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
+      continue;
+    break;
+  }
+  if (received < 0)
+    return false;
   int first = -1;
   size_t count = 0;
   for (auto* c = CMSG_FIRSTHDR(&message); c; c = CMSG_NXTHDR(&message, c)) {
@@ -103,7 +127,8 @@ bool Receive(int socket, void* data, size_t size, int* fd, int timeout_ms) {
       count != (fd ? 1u : 0u)) {
     if (first >= 0)
       close(first);
-    errno = received != static_cast<ssize_t>(size)           ? EMSGSIZE
+    errno = received == 0 ? ECONNRESET
+            : received != static_cast<ssize_t>(size)           ? EMSGSIZE
             : (message.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) ? EOVERFLOW
                                                              : ENOMSG;
     return false;

@@ -66,6 +66,9 @@ class OhosAuraShellHost {
   bool has_screen_origin_ = false;
   double screen_x_ = 0.0;
   double screen_y_ = 0.0;
+  bool has_native_surface_size_ = false;
+  double native_width_ = 0.0;
+  double native_height_ = 0.0;
   std::recursive_mutex mutex_;
   OhosAuraXComponentBridge xcomponent_bridge_;
   OhosAuraInputRouter input_router_;

@@ -54,6 +54,7 @@ export function registerSystemServices(bridge: SystemServiceBridge,
   bridge.register('orientation', (): SystemServiceHandler => new OrientationService(context));
   bridge.register('shape', (): SystemServiceHandler => new ShapeDetectionService());
   bridge.register('userauth', (): SystemServiceHandler => new UserAuthService());
-  bridge.register('backgroundaudio', (): SystemServiceHandler => new BackgroundAudioService(context));
+  bridge.register('backgroundaudio',
+    (emit: SystemServiceEmitter): SystemServiceHandler => new BackgroundAudioService(context, emit));
   bridge.register('mediaartwork', (): SystemServiceHandler => new MediaArtworkService(context));
 }

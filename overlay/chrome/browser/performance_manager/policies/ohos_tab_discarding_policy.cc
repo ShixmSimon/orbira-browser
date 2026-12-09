@@ -14,6 +14,7 @@
 #include "base/memory/memory_pressure_level.h"
 #include "base/memory/memory_pressure_listener.h"
 #include "base/memory/weak_ptr.h"
+#include "base/process/fork_server_ohos.h"
 #include "chrome/browser/performance_manager/policies/discard_eligibility_policy.h"
 #include "chrome/browser/performance_manager/policies/page_discarding_helper.h"
 #include "components/ohos_system_service/system_service_ohos.h"
@@ -68,8 +69,9 @@ constexpr char kMemoryLevelService[] = "memorylevel";
 
 // static
 OhosTabDiscardingPolicy::Limits OhosTabDiscardingPolicy::LimitsForThisDevice() {
-  return base::CommandLine::ForCurrentProcess()->HasSwitch(
-             switches::kSingleProcess)
+  const base::CommandLine* cmd = base::CommandLine::ForCurrentProcess();
+  return (cmd->HasSwitch(switches::kSingleProcess) ||
+          cmd->HasSwitch(base::internal::kOhosPhoneFork))
              ? kPhoneLimits
              : kTabletLimits;
 }
@@ -199,14 +201,21 @@ void OhosTabDiscardingPolicy::OnMemoryLevel(int level) {
     return;
   }
   const base::TimeTicks now = base::TimeTicks::Now();
+  const bool escalating_to_critical =
+      discard_all && !last_memory_discard_was_critical_;
   if (!last_memory_discard_.is_null() &&
-      now - last_memory_discard_ < kMemoryDiscardInterval) {
+      now - last_memory_discard_ < kMemoryDiscardInterval &&
+      !escalating_to_critical) {
     return;
   }
-  last_memory_discard_ = now;
 
   std::vector<const PageNode*> victims =
       DiscardableOldestFirst(LoadedTabs(), /*urgent=*/true);
+  if (victims.empty()) {
+    return;
+  }
+  last_memory_discard_ = now;
+  last_memory_discard_was_critical_ = discard_all;
   if (!discard_all && victims.size() > 1) {
     victims.resize(1);
   }

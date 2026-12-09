@@ -461,17 +461,17 @@ TEST(NWebAuraShellTest,
   EXPECT_TRUE(ContainsArgument(arguments, "--in-process-gpu"));
   EXPECT_TRUE(ContainsArgument(arguments, "--renderer-process-limit=16"));
 
-  // Only an explicit GPU selection enables the readback relay. Vulkan
-  // requires native-window presentation, which this path does not provide.
+  // Separate GPU on phone fork uses shared OH_NativeBuffers, so both Skia
+  // Vulkan and ANGLE Vulkan work without child-side OHNativeWindow access.
   config.gpu_process = "separate";
   config.skia_backend = "vulkan";
   arguments = runner.BuildArgumentsForTesting(config);
   EXPECT_FALSE(ContainsArgument(arguments, "--in-process-gpu"));
-  EXPECT_FALSE(ContainsArgument(arguments, "--use-vulkan=native"));
+  EXPECT_TRUE(ContainsArgument(arguments, "--use-vulkan=native"));
   config.angle_backend = "vulkan";
   arguments = runner.BuildArgumentsForTesting(config);
-  EXPECT_TRUE(ContainsArgument(arguments, "--use-angle=gles-egl"));
-  EXPECT_FALSE(ContainsArgument(arguments, "--use-angle=vulkan"));
+  EXPECT_TRUE(ContainsArgument(arguments, "--use-angle=vulkan"));
+  EXPECT_FALSE(ContainsArgument(arguments, "--use-angle=gles-egl"));
 }
 
 TEST(NWebAuraShellTest, ChromiumArgumentsFollowAngleBackend) {
@@ -514,9 +514,13 @@ TEST(NWebAuraShellTest, ChromiumArgumentsEnforceJitlessWasmPhoneFallback) {
       "--user-data-dir=/data/storage/el2/base/files/chromium-profile"));
   EXPECT_TRUE(ContainsArgument(arguments, "--lang=zh-CN"));
   EXPECT_TRUE(ContainsArgument(arguments, "--ohos-color-scheme=dark"));
-  EXPECT_TRUE(
-      ContainsArgument(arguments, "--remote-debugging-address=127.0.0.1"));
+#if defined(OHOS_ENABLE_REMOTE_DEBUGGING)
+  EXPECT_TRUE(ContainsArgument(arguments, "--remote-debugging-address=127.0.0.1"));
   EXPECT_TRUE(ContainsArgument(arguments, "--remote-debugging-port=9222"));
+#else
+  EXPECT_FALSE(ContainsArgument(arguments, "--remote-debugging-address=127.0.0.1"));
+  EXPECT_FALSE(ContainsArgument(arguments, "--remote-debugging-port=9222"));
+#endif
   EXPECT_TRUE(ContainsArgument(arguments, kChromiumHomeUrl));
   EXPECT_FALSE(ContainsArgument(arguments, "--no-expose-wasm"));
 }
@@ -535,6 +539,23 @@ TEST(NWebAuraShellTest, HeadlessRuntimeHasNoWindowGlOrDebugPorts) {
   EXPECT_FALSE(ContainsArgument(arguments, "--use-gl=angle"));
   EXPECT_FALSE(ContainsArgument(arguments, "--remote-debugging-port=9222"));
   EXPECT_FALSE(ContainsArgument(arguments, kChromiumHomeUrl));
+}
+
+TEST(NWebAuraShellTest, AdditionalSwitchesCannotEnableRemoteDebugging) {
+  AuraStartupConfig config;
+  config.additional_switches = {
+      {"remote-debugging-port", "9234"},
+      {"remote-debugging-pipe", ""},
+      {"remote-debugging-address", "0.0.0.0"},
+  };
+  OhosChromeMainRunner runner;
+  for (bool headless : {false, true}) {
+    config.headless = headless;
+    const auto args = runner.BuildArgumentsForTesting(config);
+    EXPECT_FALSE(ContainsArgument(args, "--remote-debugging-port=9234"));
+    EXPECT_FALSE(ContainsArgument(args, "--remote-debugging-pipe"));
+    EXPECT_FALSE(ContainsArgument(args, "--remote-debugging-address=0.0.0.0"));
+  }
 }
 
 TEST(NWebAuraShellTest, AdditionalSwitchesAreAppended) {
@@ -953,6 +974,12 @@ TEST(NWebAuraShellTest, PwaWindowBindsExactAbilitySurfaceAndBecomesPrimary) {
   ui::SetOhosLogicalWindowVisible(kWidget, true);
   ASSERT_FALSE(states.empty());
   EXPECT_TRUE(states.back().auxiliary);
+  const size_t before_replay = states.size();
+  const uint64_t stacking_order = states.back().stacking_order;
+  ui::ReplayOhosAuxiliaryWindowState(kWidget);
+  ASSERT_EQ(before_replay + 1, states.size());
+  EXPECT_EQ(kWidget, states.back().widget);
+  EXPECT_EQ(stacking_order, states.back().stacking_order);
 
   ui::RegisterOhosNativeSurface(kComponentId, native_window,
                                 gfx::Rect(120, 160, 1200, 800), 2.0f);
@@ -967,6 +994,9 @@ TEST(NWebAuraShellTest, PwaWindowBindsExactAbilitySurfaceAndBecomesPrimary) {
   EXPECT_TRUE(
       ui::WaitForOhosNativeSurface(kWidget, base::Milliseconds(1)).has_value());
   EXPECT_TRUE(ui::IsOhosPrimaryLogicalWindow(kWidget));
+  const size_t hosted_count = states.size();
+  ui::ReplayOhosAuxiliaryWindowState(kWidget);
+  EXPECT_EQ(hosted_count, states.size());
   // Getting a surface of its own is not the window going away: the shell
   // would close the window it had just opened.
   ASSERT_FALSE(states.empty());
@@ -1014,18 +1044,18 @@ TEST(NWebAuraShellTest, ApplicationWindowIdsFollowBoundChromiumWidgets) {
 }
 
 TEST(NWebAuraShellTest, SeparateWindowsOpenAsForegroundTabs) {
-  EXPECT_EQ(WindowOpenDisposition::NEW_FOREGROUND_TAB,
+  EXPECT_EQ(WindowOpenDisposition::kNewForegroundTab,
             GetPlatformAdjustedWindowOpenDisposition(
-                WindowOpenDisposition::NEW_POPUP));
-  EXPECT_EQ(WindowOpenDisposition::NEW_FOREGROUND_TAB,
+                WindowOpenDisposition::kNewPopup));
+  EXPECT_EQ(WindowOpenDisposition::kNewForegroundTab,
             GetPlatformAdjustedWindowOpenDisposition(
-                WindowOpenDisposition::NEW_WINDOW));
-  EXPECT_EQ(WindowOpenDisposition::NEW_BACKGROUND_TAB,
+                WindowOpenDisposition::kNewWindow));
+  EXPECT_EQ(WindowOpenDisposition::kNewBackgroundTab,
             GetPlatformAdjustedWindowOpenDisposition(
-                WindowOpenDisposition::NEW_BACKGROUND_TAB));
-  EXPECT_EQ(WindowOpenDisposition::CURRENT_TAB,
+                WindowOpenDisposition::kNewBackgroundTab));
+  EXPECT_EQ(WindowOpenDisposition::kCurrentTab,
             GetPlatformAdjustedWindowOpenDisposition(
-                WindowOpenDisposition::CURRENT_TAB));
+                WindowOpenDisposition::kCurrentTab));
 }
 
 }  // namespace

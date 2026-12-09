@@ -5,12 +5,14 @@
 #include "media/audio/ohos/ohos_audio_input.h"
 
 #include <dlfcn.h>
+#include <ohaudio/native_audio_routing_manager.h>
+#include <ohaudio/native_audiostreambuilder.h>
+#include <time.h>
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-
-#include <ohaudio/native_audiostreambuilder.h>
+#include <utility>
 
 #include "base/check.h"
 #include "base/compiler_specific.h"
@@ -18,24 +20,30 @@
 #include "base/functional/bind.h"
 #include "base/location.h"
 #include "base/logging.h"
-#include "base/task/sequenced_task_runner.h"
-#include "media/audio/audio_manager_base.h"
-#include "media/base/audio_block_fifo.h"
+#include "media/audio/ohos/audio_manager_ohos.h"
+#include "media/audio/ohos/ohos_audio_route.h"
+#include "media/base/audio_bus.h"
+#include "media/base/audio_push_fifo.h"
+#include "media/base/audio_sample_types.h"
 #include "media/base/audio_timestamp_helper.h"
-#include "media/base/sample_format.h"
 
 namespace media {
 
 namespace {
 
 constexpr char kMicrophonePermission[] = "ohos.permission.MICROPHONE";
-constexpr base::TimeDelta kPermissionPollInterval = base::Milliseconds(100);
-constexpr base::TimeDelta kPermissionWaitTimeout = base::Seconds(60);
-constexpr int kFifoBlocks = 8;
-constexpr double kVolumeEpsilon = 1e-6;
+constexpr int kMaxScratchFrames = 4096;
 
 bool IsSuccess(OH_AudioStream_Result result) {
   return result == AUDIOSTREAM_SUCCESS;
+}
+
+int64_t NowMonotonicNs() {
+  struct timespec ts = {};
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+    return 0;
+  }
+  return static_cast<int64_t>(ts.tv_sec) * 1'000'000'000LL + ts.tv_nsec;
 }
 
 bool HasMicrophonePermission() {
@@ -57,11 +65,23 @@ bool HasMicrophonePermission() {
   return check_permission && check_permission(kMicrophonePermission);
 }
 
+OH_AudioStream_SourceType SelectSourceType(const AudioParameters& params) {
+  if (params.effects() & AudioParameters::ECHO_CANCELLER) {
+    return AUDIOSTREAM_SOURCE_TYPE_VOICE_COMMUNICATION;
+  }
+  if ((params.effects() & (AudioParameters::NOISE_SUPPRESSION |
+                           AudioParameters::AUTOMATIC_GAIN_CONTROL)) == 0) {
+    return AUDIOSTREAM_SOURCE_TYPE_UNPROCESSED;
+  }
+  return AUDIOSTREAM_SOURCE_TYPE_MIC;
+}
+
 }  // namespace
 
-OhosAudioInputStream::OhosAudioInputStream(AudioManagerBase* audio_manager,
-                                           const AudioParameters& params)
-    : audio_manager_(audio_manager), params_(params) {
+OhosAudioInputStream::OhosAudioInputStream(AudioManagerOhos* audio_manager,
+                                           const AudioParameters& params,
+                                           std::optional<uint32_t> device_id)
+    : audio_manager_(audio_manager), params_(params), device_id_(device_id) {
   CHECK(audio_manager_);
   CHECK(params_.IsValid());
 }
@@ -69,6 +89,7 @@ OhosAudioInputStream::OhosAudioInputStream(AudioManagerBase* audio_manager,
 OhosAudioInputStream::~OhosAudioInputStream() {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   DCHECK(!capturer_);
+  DCHECK(!registered_comm_mode_);
   base::AutoLock auto_lock(lock_);
   DCHECK(!callback_);
 }
@@ -82,6 +103,19 @@ AudioInputStream::OpenOutcome OhosAudioInputStream::Open() {
       params_.format() != AudioParameters::AUDIO_PCM_LINEAR) {
     return OpenOutcome::kFailed;
   }
+  if (!HasMicrophonePermission()) {
+    return OpenOutcome::kFailedSystemPermissions;
+  }
+  if (device_id_ && !IsOhosAudioDeviceAvailable(/*input=*/true, *device_id_)) {
+    return OpenOutcome::kFailedDeviceRemoved;
+  }
+
+  PreloadOhosAudioThreadQoS();
+  weak_this_ = weak_factory_.GetWeakPtr();
+
+  if (!InitializeCapturer()) {
+    return OpenOutcome::kFailed;
+  }
   opened_ = true;
   return OpenOutcome::kSuccess;
 }
@@ -89,7 +123,7 @@ AudioInputStream::OpenOutcome OhosAudioInputStream::Open() {
 void OhosAudioInputStream::Start(AudioInputCallback* callback) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   CHECK(callback);
-  if (!opened_) {
+  if (!opened_ || !capturer_) {
     callback->OnError(AudioInputCallback::Error::kStartupFailed);
     return;
   }
@@ -100,47 +134,43 @@ void OhosAudioInputStream::Start(AudioInputCallback* callback) {
       callback->OnError(AudioInputCallback::Error::kStartupFailed);
       return;
     }
+    if (route_state_ == RouteState::kLost) {
+      callback->OnError(AudioInputCallback::Error::kRuntimeError);
+      return;
+    }
     callback_ = callback;
+    interrupted_pause_ = false;
+    interrupted_stop_ = false;
     last_capture_time_ = base::TimeTicks();
+    current_block_time_ = base::TimeTicks();
+    fifo_queued_frames_ = 0;
+    last_frame_position_ = 0;
+    frame_position_wrap_offset_ = 0;
+    pending_glitch_info_ = {};
   }
 
-  permission_wait_deadline_ = base::TimeTicks::Now() + kPermissionWaitTimeout;
-  StartWhenMicrophonePermissionIsReady();
-}
-
-void OhosAudioInputStream::StartWhenMicrophonePermissionIsReady() {
-  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  {
-    base::AutoLock auto_lock(lock_);
-    if (!callback_) {
-      return;
-    }
-  }
-
-  if (!HasMicrophonePermission()) {
-    if (base::TimeTicks::Now() < permission_wait_deadline_) {
-      base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
-          FROM_HERE,
-          base::BindOnce(
-              &OhosAudioInputStream::StartWhenMicrophonePermissionIsReady,
-              weak_factory_.GetWeakPtr()),
-          kPermissionPollInterval);
-      return;
-    }
-    ReportError(AudioInputCallback::Error::kStartupFailed);
-    return;
-  }
-
-  if (!capturer_ && !InitializeCapturer()) {
-    ReportError(AudioInputCallback::Error::kStartupFailed);
-    return;
-  }
   if (!IsSuccess(OH_AudioCapturer_Start(capturer_))) {
     LOG(ERROR) << "OHAudio failed to start an input stream";
-    ReportError(AudioInputCallback::Error::kStartupFailed);
+    {
+      base::AutoLock auto_lock(lock_);
+      callback_ = nullptr;
+    }
+    callback->OnError(AudioInputCallback::Error::kStartupFailed);
     return;
   }
+
   started_ = true;
+  if (device_id_) {
+    // Explicit device selection completed in Open(); enable runtime route-loss
+    // monitoring once capture starts so any initial default callback is ignored.
+    base::AutoLock auto_lock(lock_);
+    route_state_ = RouteState::kMonitoring;
+  }
+  if ((params_.effects() & AudioParameters::ECHO_CANCELLER) &&
+      !registered_comm_mode_) {
+    audio_manager_->IncrementCommunicationInputCount();
+    registered_comm_mode_ = true;
+  }
 }
 
 bool OhosAudioInputStream::InitializeCapturer() {
@@ -154,16 +184,14 @@ bool OhosAudioInputStream::InitializeCapturer() {
     return false;
   }
 
-  const OH_AudioCapturer_Callbacks callbacks = {
-      &OhosAudioInputStream::OnReadData,
-      &OhosAudioInputStream::OnStreamEvent,
-      &OhosAudioInputStream::OnInterruptEvent,
-      &OhosAudioInputStream::OnError,
-  };
+  callback_context_ = std::make_shared<CallbackContext>(this);
+  void* context_raw = callback_context_.get();
+
+  const bool is_low_latency =
+      params_.format() == AudioParameters::AUDIO_PCM_LOW_LATENCY;
   const OH_AudioStream_LatencyMode latency_mode =
-      params_.format() == AudioParameters::AUDIO_PCM_LOW_LATENCY
-          ? AUDIOSTREAM_LATENCY_MODE_FAST
-          : AUDIOSTREAM_LATENCY_MODE_NORMAL;
+      is_low_latency ? AUDIOSTREAM_LATENCY_MODE_FAST
+                     : AUDIOSTREAM_LATENCY_MODE_NORMAL;
 
   const bool configured =
       IsSuccess(OH_AudioStreamBuilder_SetSamplingRate(builder,
@@ -176,9 +204,18 @@ bool OhosAudioInputStream::InitializeCapturer() {
           builder, AUDIOSTREAM_ENCODING_TYPE_RAW)) &&
       IsSuccess(OH_AudioStreamBuilder_SetLatencyMode(builder, latency_mode)) &&
       IsSuccess(OH_AudioStreamBuilder_SetCapturerInfo(
-          builder, AUDIOSTREAM_SOURCE_TYPE_VOICE_COMMUNICATION)) &&
-      IsSuccess(OH_AudioStreamBuilder_SetCapturerCallback(builder, callbacks,
-                                                          this)) &&
+          builder, SelectSourceType(params_))) &&
+      (!is_low_latency || params_.frames_per_buffer() <= 0 ||
+       IsSuccess(OH_AudioStreamBuilder_SetFrameSizeInCallback(
+           builder, params_.frames_per_buffer()))) &&
+      IsSuccess(OH_AudioStreamBuilder_SetCapturerReadDataCallback(
+          builder, &OhosAudioInputStream::OnReadData, context_raw)) &&
+      IsSuccess(OH_AudioStreamBuilder_SetCapturerDeviceChangeCallback(
+          builder, &OhosAudioInputStream::OnDeviceChange, context_raw)) &&
+      IsSuccess(OH_AudioStreamBuilder_SetCapturerInterruptCallback(
+          builder, &OhosAudioInputStream::OnInterruptEvent, context_raw)) &&
+      IsSuccess(OH_AudioStreamBuilder_SetCapturerErrorCallback(
+          builder, &OhosAudioInputStream::OnError, context_raw)) &&
       IsSuccess(OH_AudioStreamBuilder_GenerateCapturer(builder, &capturer_));
 
   const OH_AudioStream_Result destroy_result =
@@ -193,25 +230,62 @@ bool OhosAudioInputStream::InitializeCapturer() {
     return false;
   }
 
-  audio_fifo_ = std::make_unique<AudioBlockFifo>(
-      params_.channels(), params_.frames_per_buffer(), kFifoBlocks);
+  if (device_id_ && !SelectOhosAudioInput(*device_id_, capturer_)) {
+    LOG(ERROR) << "OHAudio failed to select input device " << *device_id_;
+    ReleaseCapturer();
+    return false;
+  }
+
+  scratch_bus_ = AudioBus::Create(params_.channels(), kMaxScratchFrames);
+  input_wrapper_ = AudioBus::CreateWrapper(params_.channels());
+  audio_fifo_ = std::make_unique<AudioPushFifo>(base::BindRepeating(
+      &OhosAudioInputStream::DeliverFifoBlock, base::Unretained(this)));
+  audio_fifo_->Reset(params_.frames_per_buffer());
+
+  {
+    base::AutoLock auto_lock(lock_);
+    last_overflow_count_ = 0;
+    uint32_t initial_overflows = 0;
+    if (IsSuccess(
+            OH_AudioCapturer_GetOverflowCount(capturer_, &initial_overflows))) {
+      last_overflow_count_ = initial_overflows;
+    }
+  }
   return true;
 }
 
 void OhosAudioInputStream::Stop() {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  weak_factory_.InvalidateWeakPtrs();
 
-  if (capturer_ && started_ && !IsSuccess(OH_AudioCapturer_Stop(capturer_))) {
-    LOG(WARNING) << "OHAudio failed to stop an input stream";
+  if (capturer_ && started_) {
+    OH_AudioStream_State state = AUDIOSTREAM_STATE_INVALID;
+    if (!IsSuccess(OH_AudioCapturer_GetCurrentState(capturer_, &state)) ||
+        (state != AUDIOSTREAM_STATE_STOPPED &&
+         state != AUDIOSTREAM_STATE_RELEASED &&
+         state != AUDIOSTREAM_STATE_PREPARED &&
+         state != AUDIOSTREAM_STATE_NEW)) {
+      if (!IsSuccess(OH_AudioCapturer_Stop(capturer_))) {
+        LOG(WARNING) << "OHAudio failed to stop an input stream";
+      }
+    }
   }
   started_ = false;
+  if (registered_comm_mode_) {
+    audio_manager_->DecrementCommunicationInputCount();
+    registered_comm_mode_ = false;
+  }
 
   base::AutoLock auto_lock(lock_);
   callback_ = nullptr;
+  route_state_ = RouteState::kUnselected;
+  interrupted_pause_ = false;
+  interrupted_stop_ = false;
   last_capture_time_ = base::TimeTicks();
+  current_block_time_ = base::TimeTicks();
+  fifo_queued_frames_ = 0;
+  pending_glitch_info_ = {};
   if (audio_fifo_) {
-    audio_fifo_->Clear();
+    audio_fifo_->Reset(params_.frames_per_buffer());
   }
 }
 
@@ -226,130 +300,312 @@ void OhosAudioInputStream::Close() {
 }
 
 double OhosAudioInputStream::GetMaxVolume() {
-  return 1.0;
+  return 0.0;
 }
 
-void OhosAudioInputStream::SetVolume(double volume) {
-  if (volume < 0.0 || volume > 1.0) {
-    return;
-  }
-  base::AutoLock auto_lock(lock_);
-  volume_ = volume;
-}
+void OhosAudioInputStream::SetVolume(double volume) {}
 
 double OhosAudioInputStream::GetVolume() {
-  base::AutoLock auto_lock(lock_);
-  return volume_;
+  return 0.0;
 }
 
 bool OhosAudioInputStream::SetAutomaticGainControl(bool enabled) {
-  automatic_gain_control_ = enabled;
-  return true;
+  return false;
 }
 
 bool OhosAudioInputStream::GetAutomaticGainControl() {
-  return automatic_gain_control_;
+  return false;
 }
 
 bool OhosAudioInputStream::IsMuted() {
-  base::AutoLock auto_lock(lock_);
-  return volume_ < kVolumeEpsilon;
+  return audio_manager_->IsMicBlocked();
 }
 
 void OhosAudioInputStream::SetOutputDeviceForAec(
     const std::string& output_device_id) {}
 
 // static
-int32_t OhosAudioInputStream::OnReadData(OH_AudioCapturer* capturer,
-                                         void* user_data,
-                                         void* buffer,
-                                         int32_t length) {
-  return static_cast<OhosAudioInputStream*>(user_data)->CaptureData(
-      capturer, buffer, length);
-}
-
-// static
-int32_t OhosAudioInputStream::OnStreamEvent(OH_AudioCapturer* capturer,
-                                            void* user_data,
-                                            OH_AudioStream_Event event) {
-  return AUDIOSTREAM_SUCCESS;
-}
-
-// static
-int32_t OhosAudioInputStream::OnInterruptEvent(OH_AudioCapturer* capturer,
-                                               void* user_data,
-                                               OH_AudioInterrupt_ForceType type,
-                                               OH_AudioInterrupt_Hint hint) {
-  return AUDIOSTREAM_SUCCESS;
-}
-
-// static
-int32_t OhosAudioInputStream::OnError(OH_AudioCapturer* capturer,
+void OhosAudioInputStream::OnReadData(OH_AudioCapturer* capturer,
                                       void* user_data,
-                                      OH_AudioStream_Result error) {
-  static_cast<OhosAudioInputStream*>(user_data)->ReportError(
-      AudioInputCallback::Error::kRuntimeError);
-  return AUDIOSTREAM_SUCCESS;
+                                      void* buffer,
+                                      int32_t length) {
+  ApplyOhosAudioThreadQoS();
+  auto* context = static_cast<CallbackContext*>(user_data);
+  if (!context) {
+    return;
+  }
+  context->WithStream([&](OhosAudioInputStream* stream) {
+    if (stream) {
+      stream->CaptureData(capturer, buffer, length);
+    }
+  });
 }
 
-int32_t OhosAudioInputStream::CaptureData(OH_AudioCapturer* capturer,
-                                          void* buffer,
-                                          int32_t length) {
+// static
+void OhosAudioInputStream::OnDeviceChange(
+    OH_AudioCapturer* capturer,
+    void* user_data,
+    OH_AudioDeviceDescriptorArray* devices) {
+  uint32_t current_device_id = 0;
+  bool valid_device = false;
+  if (devices) {
+    valid_device =
+        devices->size == 1 && devices->descriptors && *devices->descriptors &&
+        OH_AudioDeviceDescriptor_GetDeviceId(*devices->descriptors,
+                                             &current_device_id) ==
+            AUDIOCOMMON_RESULT_SUCCESS;
+    OH_AudioRoutingManager* manager = nullptr;
+    if (OH_AudioManager_GetAudioRoutingManager(&manager) ==
+            AUDIOCOMMON_RESULT_SUCCESS &&
+        manager) {
+      OH_AudioRoutingManager_ReleaseDevices(manager, devices);
+    }
+  }
+  auto* context = static_cast<CallbackContext*>(user_data);
+  if (!context) {
+    return;
+  }
+  context->WithStream([&](OhosAudioInputStream* stream) {
+    if (stream) {
+      stream->HandleDeviceChange(current_device_id, valid_device);
+    }
+  });
+}
+
+// static
+void OhosAudioInputStream::OnInterruptEvent(OH_AudioCapturer* capturer,
+                                            void* user_data,
+                                            OH_AudioInterrupt_ForceType type,
+                                            OH_AudioInterrupt_Hint hint) {
+  auto* context = static_cast<CallbackContext*>(user_data);
+  if (!context) {
+    return;
+  }
+  context->WithStream([&](OhosAudioInputStream* stream) {
+    if (stream) {
+      stream->HandleInterruptEvent(type, hint);
+    }
+  });
+}
+
+// static
+void OhosAudioInputStream::OnError(OH_AudioCapturer* capturer,
+                                   void* user_data,
+                                   OH_AudioStream_Result error) {
+  auto* context = static_cast<CallbackContext*>(user_data);
+  if (!context) {
+    return;
+  }
+  context->WithStream([&](OhosAudioInputStream* stream) {
+    if (stream) {
+      stream->ReportError(AudioInputCallback::Error::kRuntimeError);
+    }
+  });
+}
+
+void OhosAudioInputStream::HandleDeviceChange(uint32_t current_device_id,
+                                              bool valid_device) {
+  if (!device_id_) {
+    return;
+  }
+  if (valid_device && current_device_id == *device_id_) {
+    return;
+  }
+  // Do not deliver samples from a replacement microphone to a track opened
+  // with an explicit device ID. Chromium can offer the new default to the page.
+  base::AutoLock auto_lock(lock_);
+  if (callback_ && route_state_ == RouteState::kMonitoring) {
+    route_state_ = RouteState::kLost;
+    callback_->OnError(AudioInputCallback::Error::kRuntimeError);
+  }
+}
+
+void OhosAudioInputStream::HandleInterruptEvent(
+    OH_AudioInterrupt_ForceType type,
+    OH_AudioInterrupt_Hint hint) {
+  bool should_resume = false;
+  {
+    base::AutoLock auto_lock(lock_);
+    if (type == AUDIOSTREAM_INTERRUPT_FORCE) {
+      if (hint == AUDIOSTREAM_INTERRUPT_HINT_PAUSE) {
+        interrupted_pause_ = true;
+      } else if (hint == AUDIOSTREAM_INTERRUPT_HINT_STOP) {
+        interrupted_stop_ = true;
+      }
+    } else if (type == AUDIOSTREAM_INTERRUPT_SHARE &&
+               hint == AUDIOSTREAM_INTERRUPT_HINT_RESUME) {
+      should_resume = callback_ != nullptr && route_state_ != RouteState::kLost;
+    }
+  }
+  if (should_resume) {
+    audio_manager_->GetTaskRunner()->PostTask(
+        FROM_HERE,
+        base::BindOnce(&OhosAudioInputStream::ResumeFromInterrupt, weak_this_));
+  }
+}
+
+void OhosAudioInputStream::ResumeFromInterrupt() {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  if (!capturer_) {
+    return;
+  }
+  bool should_start = false;
+  {
+    base::AutoLock auto_lock(lock_);
+    should_start = callback_ != nullptr && route_state_ != RouteState::kLost &&
+                   (interrupted_pause_ || interrupted_stop_);
+  }
+  if (!should_start) {
+    return;
+  }
+  if (IsSuccess(OH_AudioCapturer_Start(capturer_))) {
+    base::AutoLock auto_lock(lock_);
+    interrupted_pause_ = false;
+    interrupted_stop_ = false;
+  } else {
+    ReportError(AudioInputCallback::Error::kRuntimeError);
+  }
+}
+
+base::TimeTicks OhosAudioInputStream::ComputePacketEndTimeLocked(
+    OH_AudioCapturer* capturer,
+    int frames) {
+  lock_.AssertAcquired();
+  const base::TimeTicks now_ticks = base::TimeTicks::Now();
+  const int64_t now_ns = NowMonotonicNs();
+  if (!capturer) {
+    return now_ticks;
+  }
+
+  int64_t frame_position = 0;
+  int64_t timestamp_ns = 0;
+  int64_t frames_read = 0;
+  if (!IsSuccess(OH_AudioCapturer_GetTimestamp(capturer, CLOCK_MONOTONIC,
+                                               &frame_position,
+                                               &timestamp_ns)) ||
+      timestamp_ns <= 0 ||
+      !IsSuccess(OH_AudioCapturer_GetFramesRead(capturer, &frames_read)) ||
+      frames_read < frames || frame_position <= 0) {
+    return now_ticks;
+  }
+
+  if (frame_position < last_frame_position_ &&
+      (last_frame_position_ - frame_position) > (1LL << 31)) {
+    frame_position_wrap_offset_ += (1LL << 32);
+  }
+  const bool stale_position = frame_position == last_frame_position_;
+  last_frame_position_ = frame_position;
+
+  if (stale_position && !last_capture_time_.is_null()) {
+    // Some OHAudio fast paths cache the server handle timestamp across consecutive
+    // callbacks; advance monotonically cleanly rather than snapping back.
+    return std::min(now_ticks + base::Milliseconds(100),
+                    last_capture_time_ +
+                        AudioTimestampHelper::FramesToTime(
+                            params_.frames_per_buffer() + frames,
+                            params_.sample_rate()));
+  }
+
+  const int64_t adjusted_pos = frame_position + frame_position_wrap_offset_;
+  const base::TimeTicks ts_ticks =
+      now_ns > 0 ? now_ticks - base::Nanoseconds(now_ns - timestamp_ns)
+                 : base::TimeTicks() + base::Nanoseconds(timestamp_ns);
+  const int64_t frame_delta = adjusted_pos - frames_read;
+  const base::TimeTicks estimated_end =
+      ts_ticks -
+      AudioTimestampHelper::FramesToTime(frame_delta, params_.sample_rate());
+  if ((estimated_end - now_ticks).magnitude() < base::Seconds(10)) {
+    return estimated_end;
+  }
+  return now_ticks;
+}
+
+void OhosAudioInputStream::UpdateOverflowGlitchesLocked(
+    OH_AudioCapturer* capturer) {
+  lock_.AssertAcquired();
+  if (!capturer) {
+    return;
+  }
+  uint32_t overflow_count = 0;
+  if (!IsSuccess(OH_AudioCapturer_GetOverflowCount(capturer, &overflow_count)) ||
+      overflow_count <= last_overflow_count_) {
+    return;
+  }
+  const uint32_t delta = overflow_count - last_overflow_count_;
+  last_overflow_count_ = overflow_count;
+  pending_glitch_info_.count += delta;
+  pending_glitch_info_.duration += AudioTimestampHelper::FramesToTime(
+      static_cast<int64_t>(params_.frames_per_buffer()) * delta,
+      params_.sample_rate());
+}
+
+void OhosAudioInputStream::CaptureData(OH_AudioCapturer* capturer,
+                                       void* buffer,
+                                       int32_t length) {
   const size_t bytes_per_frame =
       static_cast<size_t>(params_.channels()) * sizeof(int16_t);
   if (!buffer || length <= 0 ||
       static_cast<size_t>(length) % bytes_per_frame != 0) {
-    return AUDIOSTREAM_ERROR_INVALID_PARAM;
+    return;
   }
 
   const int frames =
       static_cast<int>(static_cast<size_t>(length) / bytes_per_frame);
-  auto bytes = UNSAFE_BUFFERS(base::span(static_cast<const uint8_t*>(buffer),
-                                         static_cast<size_t>(length)));
-
-  int64_t frame_position = 0;
-  int64_t timestamp_ns = 0;
-  base::TimeTicks packet_end = base::TimeTicks::Now();
-  if (IsSuccess(OH_AudioCapturer_GetTimestamp(
-          capturer, CLOCK_MONOTONIC, &frame_position, &timestamp_ns)) &&
-      timestamp_ns > 0) {
-    const base::TimeTicks native_time =
-        base::TimeTicks() + base::Nanoseconds(timestamp_ns);
-    if ((native_time - packet_end).magnitude() < base::Seconds(10)) {
-      packet_end = native_time;
-    }
-  }
+  const size_t total_samples = static_cast<size_t>(frames) * params_.channels();
+  auto samples = UNSAFE_BUFFERS(
+      base::span(static_cast<const int16_t*>(buffer), total_samples));
 
   base::AutoLock auto_lock(lock_);
-  if (!callback_ || !audio_fifo_) {
-    return AUDIOSTREAM_SUCCESS;
+  if (!callback_ || route_state_ == RouteState::kLost || !audio_fifo_ ||
+      !scratch_bus_ || !input_wrapper_) {
+    return;
   }
 
-  if (frames > audio_fifo_->GetUnfilledFrames()) {
-    const int missing_frames = frames - audio_fifo_->GetUnfilledFrames();
-    const int additional_blocks =
-        (missing_frames + params_.frames_per_buffer() - 1) /
-        params_.frames_per_buffer();
-    audio_fifo_->IncreaseCapacity(std::max(1, additional_blocks));
+  UpdateOverflowGlitchesLocked(capturer);
+  const base::TimeTicks packet_end =
+      ComputePacketEndTimeLocked(capturer, frames);
+  current_block_time_ = packet_end - AudioTimestampHelper::FramesToTime(
+                                         frames + fifo_queued_frames_,
+                                         params_.sample_rate());
+
+  int remaining_frames = frames;
+  while (remaining_frames > 0) {
+    const int chunk_frames =
+        std::min(remaining_frames, scratch_bus_->frames());
+    input_wrapper_->set_frames(chunk_frames);
+    for (int ch = 0; ch < params_.channels(); ++ch) {
+      input_wrapper_->SetChannelData(
+          ch,
+          scratch_bus_->channel(ch).first(static_cast<size_t>(chunk_frames)));
+    }
+    const size_t chunk_samples =
+        static_cast<size_t>(chunk_frames) * params_.channels();
+    input_wrapper_->FromInterleaved<SignedInt16SampleTypeTraits>(
+        samples.take_first(chunk_samples));
+    fifo_queued_frames_ += chunk_frames;
+    audio_fifo_->Push(*input_wrapper_);
+    remaining_frames -= chunk_frames;
   }
+}
 
-  const int buffered_frames = audio_fifo_->GetAvailableFrames();
-  base::TimeTicks capture_time =
-      packet_end - AudioTimestampHelper::FramesToTime(frames + buffered_frames,
-                                                      params_.sample_rate());
-  audio_fifo_->Push(bytes, frames, kSampleFormatS16);
-
+void OhosAudioInputStream::DeliverFifoBlock(const AudioBus& output_bus,
+                                            int /*frame_delay*/) {
+  lock_.AssertAcquired();
+  if (!callback_) {
+    return;
+  }
   const base::TimeDelta block_duration = AudioTimestampHelper::FramesToTime(
       params_.frames_per_buffer(), params_.sample_rate());
-  while (audio_fifo_->available_blocks()) {
-    if (!last_capture_time_.is_null() && capture_time <= last_capture_time_) {
-      capture_time = last_capture_time_ + base::Microseconds(1);
-    }
-    callback_->OnData(audio_fifo_->Consume(), capture_time, volume_, {});
-    last_capture_time_ = capture_time;
-    capture_time += block_duration;
+  base::TimeTicks capture_time = current_block_time_;
+  if (!last_capture_time_.is_null() && capture_time <= last_capture_time_) {
+    capture_time = last_capture_time_ + block_duration;
   }
-  return AUDIOSTREAM_SUCCESS;
+  const AudioGlitchInfo glitch_info = std::exchange(pending_glitch_info_, {});
+  callback_->OnData(&output_bus, capture_time, 0.0, glitch_info);
+  last_capture_time_ = capture_time;
+  current_block_time_ = capture_time + block_duration;
+  fifo_queued_frames_ =
+      std::max(0, fifo_queued_frames_ - params_.frames_per_buffer());
 }
 
 void OhosAudioInputStream::ReportError(AudioInputCallback::Error error) {
@@ -367,7 +623,12 @@ void OhosAudioInputStream::ReleaseCapturer() {
     }
     capturer_ = nullptr;
   }
+  DetachAndRetainOhosCallbackContext(callback_context_,
+                                     audio_manager_->GetTaskRunner());
+  weak_factory_.InvalidateWeakPtrs();
   audio_fifo_.reset();
+  input_wrapper_.reset();
+  scratch_bus_.reset();
 }
 
 }  // namespace media

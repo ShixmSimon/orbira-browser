@@ -3547,10 +3547,16 @@ struct AuraShell {
       this.reportSystemPermissionState();
     });
     const state = PermissionRequestAdapter.locationState();
-    hilog.info(0x0000, 'OhosPerm', 'reporting systemPermissionState=%{public}s', state);
+    const camera = PermissionRequestAdapter.cameraState();
+    const microphone = PermissionRequestAdapter.microphoneState();
+    hilog.info(0x0000, 'OhosPerm',
+      'reporting systemPermissionState=%{public}s camera=%{public}s mic=%{public}s',
+      state, camera, microphone);
     this.executeBrowserCommand({
       command: 'systemPermissionState',
-      location: state
+      location: state,
+      camera: camera,
+      microphone: microphone
     });
   }
 

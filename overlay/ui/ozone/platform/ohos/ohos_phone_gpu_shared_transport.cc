@@ -148,8 +148,8 @@ bool SendSharedMessage(int socket, const SharedMessage& m) {
     errno = EINVAL;
     return false;
   }
-  if (!WaitShared(socket, POLLOUT, kFrameTimeoutMs))
-    return false;
+  const auto end =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(kFrameTimeoutMs);
   iovec io{const_cast<SharedPacket*>(&m.packet), sizeof(m.packet)};
   alignas(cmsghdr) char control[CMSG_SPACE(kSharedMaxFds * sizeof(int))]{};
   msghdr msg{};
@@ -164,22 +164,46 @@ bool SendSharedMessage(int socket, const SharedMessage& m) {
     c->cmsg_len = CMSG_LEN(m.fds.size() * sizeof(int));
     memcpy(CMSG_DATA(c), m.fds.data(), m.fds.size() * sizeof(int));
   }
-  return sendmsg(socket, &msg, MSG_NOSIGNAL | MSG_DONTWAIT) == sizeof(m.packet);
+  for (;;) {
+    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          end - std::chrono::steady_clock::now())
+                          .count();
+    if (!WaitShared(socket, POLLOUT, left > 0 ? static_cast<int>(left) : 0))
+      return false;
+    ssize_t sent = sendmsg(socket, &msg, MSG_NOSIGNAL | MSG_DONTWAIT);
+    if (sent < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
+      continue;
+    return sent == sizeof(m.packet);
+  }
 }
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wsign-compare"
 bool ReceiveSharedMessage(int socket, SharedMessage* m, int timeout_ms) {
   m->CloseFds();
-  if (!WaitShared(socket, POLLIN, timeout_ms))
-    return false;
+  const auto end =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
   iovec io{&m->packet, sizeof(m->packet)};
   alignas(cmsghdr) char control[CMSG_SPACE(16 * sizeof(int))]{};
+  ssize_t count = -1;
   msghdr msg{};
-  msg.msg_iov = &io;
-  msg.msg_iovlen = 1;
-  msg.msg_control = control;
-  msg.msg_controllen = sizeof(control);
-  ssize_t count = recvmsg(socket, &msg, MSG_CMSG_CLOEXEC | MSG_DONTWAIT);
+  for (;;) {
+    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          end - std::chrono::steady_clock::now())
+                          .count();
+    if (!WaitShared(socket, POLLIN, left > 0 ? static_cast<int>(left) : 0))
+      return false;
+    msg = msghdr{};
+    msg.msg_iov = &io;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control;
+    msg.msg_controllen = sizeof(control);
+    count = recvmsg(socket, &msg, MSG_CMSG_CLOEXEC | MSG_DONTWAIT);
+    if (count < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
+      continue;
+    break;
+  }
+  if (count < 0)
+    return false;
   for (auto* c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
     if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS ||
         c->cmsg_len < CMSG_LEN(0))
@@ -202,14 +226,24 @@ bool ReceiveSharedMessage(int socket, SharedMessage* m, int timeout_ms) {
 }
 #pragma GCC diagnostic pop
 bool PeekPhoneGpuMessage(int socket, uint32_t* magic, int timeout_ms) {
-  if (!WaitShared(socket, POLLIN, timeout_ms))
+  const auto end =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  for (;;) {
+    const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          end - std::chrono::steady_clock::now())
+                          .count();
+    if (!WaitShared(socket, POLLIN, left > 0 ? static_cast<int>(left) : 0))
+      return false;
+    const ssize_t received =
+        recv(socket, magic, sizeof(*magic), MSG_PEEK | MSG_DONTWAIT);
+    if (received < 0 &&
+        (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
+      continue;
+    if (received == static_cast<ssize_t>(sizeof(*magic)))
+      return true;
+    if (received >= 0)
+      errno = received == 0 ? ECONNRESET : EPROTO;
     return false;
-  const ssize_t received =
-      recv(socket, magic, sizeof(*magic), MSG_PEEK | MSG_DONTWAIT);
-  if (received == static_cast<ssize_t>(sizeof(*magic)))
-    return true;
-  if (received >= 0)
-    errno = received == 0 ? ECONNRESET : EPROTO;
-  return false;
+  }
 }
 }  // namespace ui::phone_gpu

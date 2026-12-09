@@ -8,6 +8,7 @@
 #include <native_image/graphic_error_code.h>
 #include <native_window/external_window.h>
 
+#include <fcntl.h>
 #include <unistd.h>
 
 #include <utility>
@@ -89,6 +90,12 @@ int OhosVideoSurface::GetBufferQueueSize() const {
 
 void OhosVideoSurface::StopListening() {
   DCHECK(task_runner_->RunsTasksInCurrentSequence());
+  base::AutoLock lock(release_lock_);
+  StopListeningLocked();
+}
+
+void OhosVideoSurface::StopListeningLocked() {
+  release_lock_.AssertAcquired();
   if (listening_) {
     OH_NativeImage_UnsetOnFrameAvailableListener(image_);
     listening_ = false;
@@ -103,10 +110,10 @@ void OhosVideoSurface::OnFrameAvailable(void* context) {
 
 void OhosVideoSurface::Retire() {
   DCHECK(task_runner_->RunsTasksInCurrentSequence());
-  StopListening();
-  // Finish any release already using the queue before codec teardown clears
-  // its cache. Later worker releases see retired_ and only drop references.
+  // Hold release_lock_ across listener removal and retirement so Acquire/
+  // ReleaseBuffer cannot race on NativeImage teardown.
   base::AutoLock lock(release_lock_);
+  StopListeningLocked();
   retired_ = true;
 }
 
@@ -116,38 +123,39 @@ OhosVideoSurface::AcquireResult OhosVideoSurface::Acquire(
     base::OnceClosure* release,
     base::OnceClosure on_released) {
   DCHECK(task_runner_->RunsTasksInCurrentSequence());
+  *buffer = nullptr;
   {
     base::AutoLock lock(release_lock_);
     if (retired_) {
       return AcquireResult::kError;
     }
-  }
-  int fence = -1;
-  *buffer = nullptr;
-  const int result =
-      OH_NativeImage_AcquireNativeWindowBuffer(image_, buffer, &fence);
-  acquire_fence->reset(fence);
-  if (result == NATIVE_ERROR_NO_BUFFER) {
-    return AcquireResult::kEmpty;
-  }
-  if (result != NATIVE_ERROR_OK || !*buffer) {
-    LOG(ERROR) << "OHOS NativeImage acquire failed; status=" << result
-               << " has_buffer=" << (*buffer != nullptr);
-    return AcquireResult::kError;
-  }
-  if (OH_NativeWindow_NativeObjectReference(*buffer) != 0) {
-    if (OH_NativeImage_ReleaseNativeWindowBuffer(
-            image_, *buffer, acquire_fence->release()) != 0) {
-      OH_NativeWindow_NativeObjectUnreference(*buffer);
+    int fence = -1;
+    const int result =
+        OH_NativeImage_AcquireNativeWindowBuffer(image_, buffer, &fence);
+    acquire_fence->reset(fence);
+    if (result == NATIVE_ERROR_NO_BUFFER) {
+      return AcquireResult::kEmpty;
     }
-    *buffer = nullptr;
-    return AcquireResult::kError;
+    if (result != NATIVE_ERROR_OK || !*buffer) {
+      LOG(ERROR) << "OHOS NativeImage acquire failed; status=" << result
+                 << " has_buffer=" << (*buffer != nullptr);
+      return AcquireResult::kError;
+    }
+    if (OH_NativeWindow_NativeObjectReference(*buffer) != 0) {
+      if (OH_NativeImage_ReleaseNativeWindowBuffer(
+              image_, *buffer, acquire_fence->release()) != 0) {
+        OH_NativeWindow_NativeObjectUnreference(*buffer);
+      }
+      *buffer = nullptr;
+      return AcquireResult::kError;
+    }
   }
   // Preserve the producer fence even if conversion is cancelled before GPU
   // import. Returning an unfinished decode buffer with fence=-1 is unsafe.
   base::ScopedFD producer_fence;
   if (acquire_fence->is_valid()) {
-    producer_fence.reset(HANDLE_EINTR(dup(acquire_fence->get())));
+    producer_fence.reset(
+        HANDLE_EINTR(fcntl(acquire_fence->get(), F_DUPFD_CLOEXEC, 0)));
     if (!producer_fence.is_valid()) {
       ReleaseBuffer(BufferToRelease{*buffer, std::move(*acquire_fence)}, {});
       *buffer = nullptr;

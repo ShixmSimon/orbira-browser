@@ -31,6 +31,36 @@ inline OhosOutputColor OhosContentOutputColor(
           static_cast<uint32_t>(std::lround(std::min(
               kReferenceWhiteMillinits * headroom, 10000000.0)))};
 }
+// True when a brightness update changes the content output envelope enough to
+// warrant republishing DisplayColorSpaces and GPU HDR metadata. Pure panel
+// sdrNits dimming with steady headroom and sub-nit sensor jitter (< 1 nit) are
+// ignored while HDR on/off transitions and display changes stay immediate.
+inline bool OhosDisplayBrightnessContentChanged(
+    const std::optional<OhosDisplayBrightness>& previous,
+    const std::optional<OhosDisplayBrightness>& next) {
+  if (previous.has_value() != next.has_value())
+    return true;
+  if (!previous)
+    return false;
+  if (previous->display_id != next->display_id)
+    return true;
+  const OhosOutputColor prev_color = OhosContentOutputColor(*previous);
+  const OhosOutputColor next_color = OhosContentOutputColor(*next);
+  if (prev_color.mode != next_color.mode ||
+      prev_color.white_millinits != next_color.white_millinits) {
+    return true;
+  }
+  const bool prev_hdr = prev_color.peak_millinits > prev_color.white_millinits;
+  const bool next_hdr = next_color.peak_millinits > next_color.white_millinits;
+  if (prev_hdr != next_hdr)
+    return true;
+  constexpr uint32_t kMinContentPeakDeltaMillinits = 1000;
+  const uint32_t delta =
+      prev_color.peak_millinits > next_color.peak_millinits
+          ? prev_color.peak_millinits - next_color.peak_millinits
+          : next_color.peak_millinits - prev_color.peak_millinits;
+  return delta >= kMinContentPeakDeltaMillinits;
+}
 inline std::optional<OhosDisplayBrightness> MakeOhosDisplayBrightness(
     uint64_t display_id,
     double sdr_nits,

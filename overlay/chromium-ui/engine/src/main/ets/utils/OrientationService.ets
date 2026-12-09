@@ -38,13 +38,20 @@ const LOCK_TYPES: Map<string, window.Orientation> = new Map([
 export class OrientationService implements SystemServiceHandler {
   // What the shell had set before the first lock; restored by unlock.
   private beforeLock: window.Orientation | undefined = undefined;
+  private chain: Promise<void> = Promise.resolve();
   private readonly context: common.UIAbilityContext;
 
   constructor(context: common.UIAbilityContext) {
     this.context = context;
   }
 
-  async handle(method: string, args: Record<string, Object>): Promise<Object | undefined> {
+  handle(method: string, args: Record<string, Object>): Promise<Object | undefined> {
+    const next = this.chain.then((): Promise<void> => this.execute(method, args));
+    this.chain = next.catch((): void => {});
+    return next.then((): Object | undefined => undefined);
+  }
+
+  private async execute(method: string, args: Record<string, Object>): Promise<void> {
     const win = await window.getLastWindow(this.context);
     if (method === 'lock') {
       const type = String(args['type'] ?? '');
@@ -56,13 +63,13 @@ export class OrientationService implements SystemServiceHandler {
         this.beforeLock = this.currentPreference(win);
       }
       await win.setPreferredOrientation(orientation);
-      return undefined;
+      return;
     }
     if (method === 'unlock') {
       const restore = this.beforeLock ?? window.Orientation.AUTO_ROTATION_UNSPECIFIED;
       this.beforeLock = undefined;
       await win.setPreferredOrientation(restore);
-      return undefined;
+      return;
     }
     throw new Error(`orientation has no method ${method}`);
   }

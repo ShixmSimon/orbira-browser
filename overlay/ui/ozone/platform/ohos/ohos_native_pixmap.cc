@@ -10,6 +10,7 @@
 #include <IPCKit/ipc_cparcel.h>
 #include <dirent.h>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <linux/dma-buf.h>
 #include <native_buffer/native_buffer.h>
 #include <native_window/external_window.h>
@@ -122,6 +123,9 @@ std::optional<int32_t> OhosFormatFor(viz::SharedImageFormat format) {
   if (format == viz::SinglePlaneFormat::kBGRA_8888) {
     return NATIVEBUFFER_PIXEL_FMT_BGRA_8888;
   }
+  if (format == viz::SinglePlaneFormat::kRGBA_1010102) {
+    return NATIVEBUFFER_PIXEL_FMT_RGBA_1010102;
+  }
   if (format == viz::SinglePlaneFormat::kRGBA_F16) {
     return NATIVEBUFFER_PIXEL_FMT_RGBA16_FLOAT;
   }
@@ -141,6 +145,7 @@ struct BufferEntry {
   base::ScopedFD fd;
   // The dma-buf's size; the last bytes hold its tag, see BufferRegistry.
   size_t size = 0;
+  bool tagged = false;
   std::vector<PlaneLayout> planes;
   int users = 0;
   base::TimeTicks unused_since;
@@ -302,7 +307,7 @@ class BufferRegistry : public base::MemoryConsumer {
       ReleaseEntry(*entry);
       return std::nullopt;
     }
-    entry->fd.reset(HANDLE_EINTR(dup(handle->fd)));
+    entry->fd.reset(HANDLE_EINTR(fcntl(handle->fd, F_DUPFD_CLOEXEC, 0)));
     if (!entry->fd.is_valid()) {
       PLOG(ERROR) << "OHOS native pixmap: dup";
       unmap();
@@ -336,14 +341,14 @@ class BufferRegistry : public base::MemoryConsumer {
       const BufferTag tag = {kBufferTagMagic, key};
       memcpy(static_cast<uint8_t*>(address) + *tag_offset, &tag, sizeof(tag));
       unmap();
+      entry->tagged = true;
     }
     entry->users = 1;
 
-    static bool logged[2] = {false, false};
-    bool& logged_format =
+    static std::atomic<bool> logged[2] = {false, false};
+    auto& logged_format =
         logged[*ohos_format == NATIVEBUFFER_PIXEL_FMT_YCBCR_P010 ? 1 : 0];
-    if (!logged_format) {
-      logged_format = true;
+    if (!logged_format.exchange(true, std::memory_order_relaxed)) {
       std::string layout;
       for (const PlaneLayout& plane : entry->planes) {
         layout += base::NumberToString(plane.stride) + "@" +
@@ -364,6 +369,9 @@ class BufferRegistry : public base::MemoryConsumer {
     const off_t end = lseek(fd, 0, SEEK_END);
     base::AutoLock hold(lock_);
     for (auto& [key, entry] : entries_) {
+      if (!entry->tagged || entry->size < sizeof(BufferTag)) {
+        continue;
+      }
       if (end > 0 && entry->size != static_cast<size_t>(end)) {
         continue;
       }
@@ -412,8 +420,7 @@ class BufferRegistry : public base::MemoryConsumer {
       : memory_consumer_registration_(
             "OhosNativeBufferRegistry",
             {base::MemoryConsumerTraits::EstimatedMemoryUsage::kLarge,
-             base::MemoryConsumerTraits::ReleaseMemoryCost::
-                 kFreesPagesWithoutTraversal,
+             base::MemoryConsumerTraits::ReleaseMemoryDataAccess::kNone,
              base::MemoryConsumerTraits::InformationRetention::kLossless,
              base::MemoryConsumerTraits::ExecutionType::kAsynchronous,
              base::MemoryConsumerTraits::SupportsMemoryLimit::kNo},
@@ -574,6 +581,7 @@ class OhosNativePixmap : public gfx::NativePixmap {
   bool software_video_overlay = false;
   std::atomic<uint64_t> software_video_content{0};
   std::atomic<uint32_t> software_video_reads{0};
+  std::atomic<uint64_t> primary_content{0};
 
   bool AreDmaBufFdsValid() const override { return fd_ >= 0; }
   int GetDmaBufFd(size_t plane) const override { return fd_; }
@@ -632,12 +640,15 @@ class OhosNativePixmap : public gfx::NativePixmap {
       handle.ohos_buffer_prefix.assign(packet.prefix.begin(), packet.prefix.end());
       handle.ohos_buffer_tail.assign(packet.tail.begin(),
                                      packet.tail.begin() + packet.tail_bytes);
-      for (int fd : message.fds)
+      for (int fd : message.fds) {
+        HANDLE_EINTR(fcntl(fd, F_SETFD, FD_CLOEXEC));
         handle.ohos_buffer_fds.emplace_back(fd);
+      }
       message.fds.clear();
+      handle.supports_zero_copy_webgpu_import = true;
     }
     for (const PlaneLayout& plane : planes_) {
-      base::ScopedFD fd(HANDLE_EINTR(dup(fd_)));
+      base::ScopedFD fd(HANDLE_EINTR(fcntl(fd_, F_DUPFD_CLOEXEC, 0)));
       if (!fd.is_valid()) {
         PLOG(ERROR) << "OHOS native pixmap: dup";
         return gfx::NativePixmapHandle();
@@ -793,8 +804,12 @@ OH_NativeBuffer_ColorSpace OhosColorSpaceFor(const gfx::ColorSpace& space) {
         return full ? OH_COLORSPACE_BT2020_HLG_FULL
                     : OH_COLORSPACE_BT2020_HLG_LIMIT;
       }
-      return full ? OH_COLORSPACE_BT2020_PQ_FULL
-                  : OH_COLORSPACE_BT2020_PQ_LIMIT;
+      if (space.GetTransferID() == gfx::ColorSpace::TransferID::PQ) {
+        return full ? OH_COLORSPACE_BT2020_PQ_FULL
+                    : OH_COLORSPACE_BT2020_PQ_LIMIT;
+      }
+      return full ? OH_COLORSPACE_DISPLAY_BT2020_SRGB
+                  : OH_COLORSPACE_BT709_LIMIT;
     case gfx::ColorSpace::MatrixID::SMPTE170M:
       return full ? OH_COLORSPACE_BT601_SMPTE_C_FULL
                   : OH_COLORSPACE_BT601_SMPTE_C_LIMIT;
@@ -821,6 +836,31 @@ std::optional<gfx::ColorSpace> OhosVideoColorSpace(
       return gfx::ColorSpace(
           Primary::BT709, Transfer::BT709, Matrix::BT709,
           space == OH_COLORSPACE_BT709_FULL ? Range::FULL : Range::LIMITED);
+    case OH_COLORSPACE_SRGB_FULL:
+    case OH_COLORSPACE_DISPLAY_SRGB:
+      return gfx::ColorSpace(Primary::BT709, Transfer::SRGB, Matrix::RGB,
+                             Range::FULL);
+    case OH_COLORSPACE_SRGB_LIMIT:
+      return gfx::ColorSpace(Primary::BT709, Transfer::SRGB, Matrix::BT709,
+                             Range::LIMITED);
+    case OH_COLORSPACE_P3_FULL:
+    case OH_COLORSPACE_DISPLAY_P3_SRGB:
+    case OH_COLORSPACE_P3_LIMIT:
+      return gfx::ColorSpace(
+          Primary::P3, Transfer::SRGB, Matrix::BT709,
+          space == OH_COLORSPACE_P3_LIMIT ? Range::LIMITED : Range::FULL);
+    case OH_COLORSPACE_P3_HLG_FULL:
+    case OH_COLORSPACE_DISPLAY_P3_HLG:
+    case OH_COLORSPACE_P3_HLG_LIMIT:
+      return gfx::ColorSpace(
+          Primary::P3, Transfer::HLG, Matrix::BT2020_NCL,
+          space == OH_COLORSPACE_P3_HLG_LIMIT ? Range::LIMITED : Range::FULL);
+    case OH_COLORSPACE_P3_PQ_FULL:
+    case OH_COLORSPACE_DISPLAY_P3_PQ:
+    case OH_COLORSPACE_P3_PQ_LIMIT:
+      return gfx::ColorSpace(
+          Primary::P3, Transfer::PQ, Matrix::BT2020_NCL,
+          space == OH_COLORSPACE_P3_PQ_LIMIT ? Range::LIMITED : Range::FULL);
     case OH_COLORSPACE_BT601_EBU_FULL:
     case OH_COLORSPACE_BT601_EBU_LIMIT:
       return gfx::ColorSpace(
@@ -832,17 +872,23 @@ std::optional<gfx::ColorSpace> OhosVideoColorSpace(
           Primary::SMPTE170M, Transfer::BT709, Matrix::SMPTE170M,
           space == OH_COLORSPACE_BT601_SMPTE_C_FULL ? Range::FULL
                                                     : Range::LIMITED);
+    case OH_COLORSPACE_DISPLAY_BT2020_SRGB:
+      return gfx::ColorSpace(Primary::BT2020, Transfer::SRGB,
+                             Matrix::BT2020_NCL, Range::FULL);
     case OH_COLORSPACE_BT2020_HLG_FULL:
+    case OH_COLORSPACE_DISPLAY_BT2020_HLG:
     case OH_COLORSPACE_BT2020_HLG_LIMIT:
       return gfx::ColorSpace(Primary::BT2020, Transfer::HLG, Matrix::BT2020_NCL,
-                             space == OH_COLORSPACE_BT2020_HLG_FULL
-                                 ? Range::FULL
-                                 : Range::LIMITED);
+                             space == OH_COLORSPACE_BT2020_HLG_LIMIT
+                                 ? Range::LIMITED
+                                 : Range::FULL);
     case OH_COLORSPACE_BT2020_PQ_FULL:
+    case OH_COLORSPACE_DISPLAY_BT2020_PQ:
     case OH_COLORSPACE_BT2020_PQ_LIMIT:
       return gfx::ColorSpace(
           Primary::BT2020, Transfer::PQ, Matrix::BT2020_NCL,
-          space == OH_COLORSPACE_BT2020_PQ_FULL ? Range::FULL : Range::LIMITED);
+          space == OH_COLORSPACE_BT2020_PQ_LIMIT ? Range::LIMITED
+                                                 : Range::FULL);
     default:
       return std::nullopt;
   }
@@ -983,7 +1029,7 @@ scoped_refptr<gfx::NativePixmap> ImportOhosOffscreenPixmap(
   for (const auto& fd : handle.ohos_buffer_fds) {
     if (!fd.is_valid())
       return fail("import-fd");
-    int copy = HANDLE_EINTR(dup(fd.get()));
+    int copy = HANDLE_EINTR(fcntl(fd.get(), F_DUPFD_CLOEXEC, 0));
     if (copy < 0) {
       PLOG(ERROR) << "OHOS shared image: import parcel fd duplication";
       return fail("import-dup");
@@ -1051,7 +1097,12 @@ scoped_refptr<gfx::NativePixmap> CreateOhosVideoNativePixmap(
   OH_NativeBuffer_ColorSpace native_space = OH_COLORSPACE_NONE;
   if (OH_NativeBuffer_GetColorSpace(buffer, &native_space) == 0) {
     if (auto decoded_space = OhosVideoColorSpace(native_space)) {
-      *color_space = *decoded_space;
+      const bool preserve_container_hdr =
+          color_space && color_space->IsHDR() && !decoded_space->IsHDR() &&
+          native_space == OH_COLORSPACE_BT709_LIMIT;
+      if (!preserve_container_hdr) {
+        *color_space = *decoded_space;
+      }
     }
   }
   format.SetPrefersExternalSampler();
@@ -1064,13 +1115,16 @@ scoped_refptr<gfx::NativePixmap> CreateOhosVideoNativePixmap(
 uint64_t RegisterOhosVideoOverlay(scoped_refptr<gfx::NativePixmap> pixmap,
                                   bool pristine) {
   const auto* api = GetOhosOverlayApi();
-  if (!api)
+  if (!api || !pixmap)
+    return 0;
+  auto* native = static_cast<OH_NativeBuffer*>(GetOhosNativeBuffer(*pixmap));
+  if (!native)
     return 0;
   const uint64_t token = base::RandUint64();
   auto lease =
       std::make_unique<scoped_refptr<gfx::NativePixmap>>(std::move(pixmap));
   if (!api->register_video(
-          token, GetOhosNativeBuffer(**lease),
+          token, native,
           pristine ? OHOS_OVERLAY_SDR_TAGS_PRISTINE : 0, lease.get(),
           [](void* data) {
             delete static_cast<scoped_refptr<gfx::NativePixmap>*>(data);
@@ -1129,6 +1183,19 @@ void ReleaseOhosSoftwareVideoRead(gfx::NativePixmap& pixmap) {
 }
 bool IsOhosSoftwareVideoInUse(const gfx::NativePixmap& pixmap) {
   return static_cast<const OhosNativePixmap&>(pixmap).software_video_reads.load() != 0;
+}
+
+uint64_t AdvanceOhosPrimaryContent(gfx::NativePixmap& pixmap) {
+  static std::atomic<uint64_t> next{1};
+  const uint64_t value = next.fetch_add(1, std::memory_order_relaxed);
+  static_cast<OhosNativePixmap&>(pixmap).primary_content.store(
+      value, std::memory_order_release);
+  return value;
+}
+
+uint64_t GetOhosPrimaryContent(const gfx::NativePixmap& pixmap) {
+  return static_cast<const OhosNativePixmap&>(pixmap).primary_content.load(
+      std::memory_order_acquire);
 }
 
 std::optional<uint32_t> GetOhosVideoNativePixmapId(
@@ -1192,6 +1259,7 @@ gfx::NativePixmapHandle ExportOhosVideoNativePixmap(
     int fd = -1;
     if (OH_IPCParcel_ReadFileDescriptor(parcel.get(), &fd) || fd < 0)
       return {};
+    HANDLE_EINTR(fcntl(fd, F_SETFD, FD_CLOEXEC));
     handle.ohos_buffer_fds.emplace_back(fd);
   }
   int remaining = OH_IPCParcel_GetReadableBytes(parcel.get());
@@ -1223,7 +1291,8 @@ gfx::NativePixmapHandle ExportOhosVideoNativePixmap(
   const uint64_t y_bytes = uint64_t{p[5]} * p[6];
   const uint64_t uv_bytes = uint64_t{p[5]} * ((p[6] + 1) / 2);
   for (int i = 0; i < 2; ++i) {
-    base::ScopedFD fd(HANDLE_EINTR(dup(handle.ohos_buffer_fds[0].get())));
+    base::ScopedFD fd(
+        HANDLE_EINTR(fcntl(handle.ohos_buffer_fds[0].get(), F_DUPFD_CLOEXEC, 0)));
     if (!fd.is_valid())
       return {};
     handle.planes.emplace_back(p[5], i ? y_bytes : 0, i ? uv_bytes : y_bytes,

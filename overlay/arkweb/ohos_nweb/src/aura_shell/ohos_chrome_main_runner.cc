@@ -130,9 +130,6 @@ base::internal::JitMemoryProbe ProbeJitWithFallback() {
 void ConfigureJitStartup(const AuraStartupConfig& config,
                          std::vector<std::string>* output,
                          bool allow_compatibility) {
-  if (config.headless) {
-    return;
-  }
   auto& arguments = *output;
   // Resolve explicit V8 options before probing, and apply the interpreter
   // fallback last so additionalSwitches cannot accidentally replace it.
@@ -141,7 +138,7 @@ void ConfigureJitStartup(const AuraStartupConfig& config,
       configured_command_line.GetSwitchValueASCII("js-flags");
   const auto jit = PrepareJitStartup(
       config.jitless || JitlessRequested(js_flags),
-      allow_compatibility && config.jit_compatibility,
+      !config.headless && allow_compatibility && config.jit_compatibility,
       &ProbeJitWithFallback, &RequestJitCompatibility);
   AURA_LOG_I("AuraShell JIT %{public}s (config jitless=%{public}d "
              "compatibility=%{public}d requested=%{public}d)",
@@ -149,13 +146,14 @@ void ConfigureJitStartup(const AuraStartupConfig& config,
                  (jit.after.available ? "available" : "unavailable"),
              config.jitless, config.jit_compatibility, jit.request_attempted);
   if (jit.request_attempted || (!jit.disabled && !jit.after.available)) {
-    AURA_LOG_I("AuraShell JIT probe: before=%{public}d/%{public}d/%{public}d "
+    AURA_LOG_I("AuraShell JIT probe: before=%{public}d/%{public}d/%{public}d/%{public}d "
                "request=%{public}d errno=%{public}d "
-               "after=%{public}d/%{public}d/%{public}d",
+               "after=%{public}d/%{public}d/%{public}d/%{public}d",
                jit.before.map_error, jit.before.protect_error,
-               jit.before.unmap_error, jit.request.result, jit.request.error,
+               jit.before.discard_error, jit.before.unmap_error,
+               jit.request.result, jit.request.error,
                jit.after.map_error, jit.after.protect_error,
-               jit.after.unmap_error);
+               jit.after.discard_error, jit.after.unmap_error);
   }
   if (!jit.disabled && !jit.after.available) {
     AURA_LOG_E("AuraShell JIT CodeRange probe failed stage=%{public}s "
@@ -309,6 +307,43 @@ void AppendToListSwitch(std::vector<std::string>* arguments,
   arguments->push_back(prefix + value);
 }
 
+std::string FilterOutGpuOnlyFeatures(const std::string& csv) {
+  static constexpr const char* kGpuOnlyFeatures[] = {
+      "TreesInViz",
+      "WebMachineLearningNeuralNetwork",
+      "OhosWebNN",
+  };
+  std::string out;
+  size_t start = 0;
+  while (start <= csv.size()) {
+    const size_t comma = csv.find(',', start);
+    const size_t len =
+        comma == std::string::npos ? csv.size() - start : comma - start;
+    const std::string token = csv.substr(start, len);
+    const size_t param = token.find_first_of(":<");
+    const std::string name =
+        param == std::string::npos ? token : token.substr(0, param);
+    bool drop = token.empty();
+    for (const char* blocked : kGpuOnlyFeatures) {
+      if (name == blocked) {
+        drop = true;
+        break;
+      }
+    }
+    if (!drop) {
+      if (!out.empty()) {
+        out += ',';
+      }
+      out += token;
+    }
+    if (comma == std::string::npos) {
+      break;
+    }
+    start = comma + 1;
+  }
+  return out;
+}
+
 bool IsValidSwitchKey(const std::string& key) {
   if (key.empty() || key.front() == '-') {
     return false;
@@ -369,6 +404,21 @@ bool InitializeIcuFromRawFile(const AuraStartupConfig& config) {
   return true;
 }
 
+void ApplyRuntimeHomeAndTempEnv(const AuraStartupConfig& config) {
+  if (config.user_data_dir.empty()) {
+    return;
+  }
+  const base::FilePath user_data_dir(config.user_data_dir);
+  if (!user_data_dir.IsAbsolute()) {
+    return;
+  }
+  const base::FilePath cache_dir = user_data_dir.AppendASCII("Cache");
+  const base::FilePath temp_dir = user_data_dir.AppendASCII("Temp");
+  setenv("HOME", user_data_dir.value().c_str(), /*overwrite=*/0);
+  setenv("XDG_CACHE_HOME", cache_dir.value().c_str(), /*overwrite=*/0);
+  setenv("TMPDIR", temp_dir.value().c_str(), /*overwrite=*/0);
+}
+
 bool ConfigureRuntimePaths(const AuraStartupConfig& config) {
   if (config.resources_dir.empty()) {
     OH_LOG_PrintMsg(LOG_APP, LOG_ERROR, 0xc233, "Chromium",
@@ -401,6 +451,22 @@ bool ConfigureRuntimePaths(const AuraStartupConfig& config) {
                     "AuraShell failed to configure Chromium module path");
     return false;
   }
+
+  if (!config.user_data_dir.empty()) {
+    const base::FilePath user_data_dir(config.user_data_dir);
+    if (user_data_dir.IsAbsolute()) {
+      ApplyRuntimeHomeAndTempEnv(config);
+      base::PathService::OverrideAndCreateIfNeeded(
+          base::DIR_HOME, user_data_dir, /*is_absolute=*/true,
+          /*create=*/true);
+      base::PathService::OverrideAndCreateIfNeeded(
+          base::DIR_CACHE, user_data_dir.AppendASCII("Cache"),
+          /*is_absolute=*/true, /*create=*/true);
+      base::PathService::OverrideAndCreateIfNeeded(
+          base::DIR_TEMP, user_data_dir.AppendASCII("Temp"),
+          /*is_absolute=*/true, /*create=*/true);
+    }
+  }
   return true;
 }
 
@@ -411,99 +477,144 @@ OhosChromeMainRunner::OhosChromeMainRunner() = default;
 OhosChromeMainRunner::~OhosChromeMainRunner() = default;
 
 bool OhosChromeMainRunner::EnsureStarted(const AuraStartupConfig& config) {
-  chrome::ohos::UpdateAuraShellUiFamily(config.ui_family);
-  chrome::ohos::UpdateAuraShellBrowserChrome(config.browser_chrome);
-  chrome::ohos::SetAuraShellUiMenuLabel(config.shell_ui_menu_label);
-  chrome::ohos::SetAuraShellProductName(config.product_name);
-  chrome::ohos::UpdateAuraShellColorScheme(config.color_scheme);
-  chrome::ohos::UpdateAuraShellPrintOutputDirectory(config.print_output_dir);
+  std::vector<std::string> built_arguments;
+  bool fork_server_needed = false;
+  bool needs_shared_buffer = false;
+  std::string render_library;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (started_ || starting_) {
+      if (startup_config_.jitless != config.jitless ||
+          startup_config_.jit_compatibility != config.jit_compatibility ||
+          startup_config_.vulkan_output_mode != config.vulkan_output_mode ||
+          startup_config_.vulkan_hdr_white_nits !=
+              config.vulkan_hdr_white_nits ||
+          startup_config_.vulkan_hdr_peak_nits !=
+              config.vulkan_hdr_peak_nits ||
+          startup_config_.experimental_phone_fork !=
+              config.experimental_phone_fork ||
+          (config.experimental_phone_fork &&
+           startup_config_.gpu_process != config.gpu_process)) {
+        AURA_LOG_E("AuraShell process mode switch requires a cold app restart");
+        return false;
+      }
+      if (started_) {
+        chrome::ohos::UpdateAuraShellUiFamily(config.ui_family);
+        chrome::ohos::UpdateAuraShellColorScheme(config.color_scheme);
+        chrome::ohos::UpdateAuraShellPrintOutputDirectory(
+            config.print_output_dir);
+      }
+      return true;
+    }
 
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (started_) {
-    if (startup_config_.jitless != config.jitless ||
-        startup_config_.jit_compatibility != config.jit_compatibility ||
-        startup_config_.vulkan_output_mode != config.vulkan_output_mode ||
-        startup_config_.vulkan_hdr_white_nits != config.vulkan_hdr_white_nits ||
-        startup_config_.vulkan_hdr_peak_nits != config.vulkan_hdr_peak_nits ||
-        startup_config_.experimental_phone_fork !=
-            config.experimental_phone_fork ||
-        (config.experimental_phone_fork &&
-         startup_config_.gpu_process != config.gpu_process)) {
-      AURA_LOG_E("AuraShell process mode switch requires a cold app restart");
+    chrome::ohos::UpdateAuraShellUiFamily(config.ui_family);
+    chrome::ohos::UpdateAuraShellBrowserChrome(config.browser_chrome);
+    chrome::ohos::SetAuraShellUiMenuLabel(config.shell_ui_menu_label);
+    chrome::ohos::SetAuraShellProductName(config.product_name);
+    chrome::ohos::UpdateAuraShellColorScheme(config.color_scheme);
+    chrome::ohos::UpdateAuraShellPrintOutputDirectory(config.print_output_dir);
+
+    // Only reset the color failure latch on a genuinely new browser session.
+    if (!config.user_data_dir.empty()) {
+      unlink((config.user_data_dir + "/GpuOutputColorFailed").c_str());
+      unlink((config.user_data_dir + "/GpuGraphiteFailed").c_str());
+    }
+    startup_config_ = config;
+    ApplySystemTimeZone();
+    ApplyRuntimeHomeAndTempEnv(config);
+    // ANGLE reaches the system EGL and GLES through the HarmonyOS wrapper's
+    // exports here too, as in a GPU process of its own: an EGLImage of a
+    // native buffer can only be made by the wrapper, against a display the
+    // wrapper gave out, and the display ANGLE got through eglGetProcAddress
+    // was the driver's. See ohos-angle.patch.
+    setenv("OHOS_ANGLE_WRAPPER_EXPORTS", "1", /*overwrite=*/0);
+    built_arguments = BuildArgumentsLocked(config);
+    const base::CommandLine startup_command_line(built_arguments);
+    if (startup_command_line.HasSwitch(
+            base::internal::kOhosIsolateRenderers) &&
+        startup_command_line.HasSwitch("single-process")) {
+      AURA_LOG_E(
+          "AuraShell isolated renderers require native child processes; "
+          "startup refused");
       return false;
     }
-    return true;
-  }
-
-  // Only reset the color failure latch on a genuinely new browser session.
-  if (!config.user_data_dir.empty()) {
-    unlink((config.user_data_dir + "/GpuOutputColorFailed").c_str());
-    unlink((config.user_data_dir + "/GpuGraphiteFailed").c_str());
-  }
-  startup_config_ = config;
-  ApplySystemTimeZone();
-  // ANGLE reaches the system EGL and GLES through the HarmonyOS wrapper's
-  // exports here too, as in a GPU process of its own: an EGLImage of a
-  // native buffer can only be made by the wrapper, against a display the
-  // wrapper gave out, and the display ANGLE got through eglGetProcAddress
-  // was the driver's. See ohos-angle.patch.
-  setenv("OHOS_ANGLE_WRAPPER_EXPORTS", "1", /*overwrite=*/0);
-  arguments_ = BuildArgumentsLocked(config);
-  const base::CommandLine startup_command_line(arguments_);
-  if (startup_command_line.HasSwitch(base::internal::kOhosIsolateRenderers) &&
-      startup_command_line.HasSwitch("single-process")) {
-    AURA_LOG_E("AuraShell isolated renderers require native child processes; "
-               "startup refused");
-    return false;
-  }
-  if (config.experimental_phone_fork !=
-      startup_command_line.HasSwitch(base::internal::kOhosPhoneFork)) {
-    AURA_LOG_E("AuraShell phone fork must be selected by experimentalPhoneFork");
-    return false;
-  }
-  if (config.experimental_phone_fork) {
-    if ((config.device_class != "phone" && config.device_class != "foldable") ||
-        config.headless || startup_command_line.HasSwitch("single-process") ||
-        startup_command_line.HasSwitch("type") ||
-        startup_command_line.HasSwitch(base::internal::kOhosIsolateRenderers) ||
-        base::CommandLine::InitializedForCurrentProcess()) {
-      AURA_LOG_E("AuraShell phone fork configuration conflicts or runtime "
-                 "already initialized; startup refused");
+    if (config.experimental_phone_fork !=
+        startup_command_line.HasSwitch(base::internal::kOhosPhoneFork)) {
+      AURA_LOG_E("AuraShell phone fork must be selected by experimentalPhoneFork");
       return false;
     }
+    if (config.experimental_phone_fork) {
+      if ((config.device_class != "phone" &&
+           config.device_class != "foldable") ||
+          config.headless ||
+          startup_command_line.HasSwitch("single-process") ||
+          startup_command_line.HasSwitch("type") ||
+          startup_command_line.HasSwitch(
+              base::internal::kOhosIsolateRenderers) ||
+          base::CommandLine::InitializedForCurrentProcess()) {
+        AURA_LOG_E("AuraShell phone fork configuration conflicts or runtime "
+                   "already initialized; startup refused");
+        return false;
+      }
+      Dl_info module = {};
+      if (!dladdr(reinterpret_cast<const void*>(&ConfigureRuntimePaths),
+                  &module) ||
+          !module.dli_fname) {
+        AURA_LOG_E(
+            "AuraShell failed to locate libweb_engine.so for fork server");
+        return false;
+      }
+      render_library = base::FilePath(module.dli_fname)
+                           .DirName()
+                           .AppendASCII("libnweb_render.so")
+                           .value();
+      fork_server_needed = true;
+      needs_shared_buffer = config.gpu_process == "separate";
+    }
+    // All mode validation has passed. Prepare executable memory before the
+    // fork server takes its process snapshot and before Chromium initializes V8.
+    ConfigureJitStartup(config, &built_arguments, /*allow_compatibility=*/true);
+    arguments_ = built_arguments;
+    starting_ = true;
   }
-  // All mode validation has passed. Prepare executable memory before the fork
-  // server takes its process snapshot and before Chromium initializes V8.
-  ConfigureJitStartup(config, &arguments_, /*allow_compatibility=*/true);
-  if (config.experimental_phone_fork) {
-    if (config.gpu_process == "separate") {
+
+  if (fork_server_needed) {
+    // Prepare the shared-buffer gralloc/allocator BEFORE StartOhosForkServer()
+    // so forked GPU children inherit the initialized mapper state instead of
+    // stalling in Binder (-13), and run BOTH without holding mutex_.
+    if (needs_shared_buffer) {
       const bool prepared = ui::phone_gpu::PrepareSharedBufferAllocator();
-      AURA_LOG_I("AuraShell phone GPU shared-buffer allocator prepared=%{public}d", prepared);
+      AURA_LOG_I(
+          "AuraShell phone GPU shared-buffer allocator prepared=%{public}d",
+          prepared);
     }
-    Dl_info module = {};
-    if (!dladdr(reinterpret_cast<const void*>(&ConfigureRuntimePaths), &module) ||
-        !module.dli_fname ||
-        !base::internal::StartOhosForkServer(
-            base::FilePath(module.dli_fname)
-                .DirName()
-                .AppendASCII("libnweb_render.so")
-                .value())) {
+    if (!base::internal::StartOhosForkServer(render_library)) {
       AURA_LOG_E(
           "AuraShell failed to start early phone fork server errno=%{public}d",
           errno);
+      std::lock_guard<std::mutex> lock(mutex_);
+      starting_ = false;
       return false;
     }
     AURA_LOG_I("AuraShell experimental phone fork server ready before ChromeMain; "
                "same UID, no renderer sandbox");
   }
-  started_ = true;
-  jit_visible_ = false;
-  if (!config.headless) {
-    mcp_server_.Start();
+
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    starting_ = false;
+    started_ = true;
+    visible_components_.clear();
+    jit_had_hidden_ = false;
+#if defined(OHOS_ENABLE_REMOTE_DEBUGGING)
+    if (!config.headless) {
+      mcp_server_.Start();
+    }
+#endif
+    chrome_thread_ =
+        std::thread(&OhosChromeMainRunner::RunChromeMainOnThread, this);
+    chrome_thread_.detach();
   }
-  chrome_thread_ =
-      std::thread(&OhosChromeMainRunner::RunChromeMainOnThread, this);
-  chrome_thread_.detach();
   AURA_LOG_I(
       "AuraShell Chromium runtime requested uiFamily=%{public}s "
       "startUrl=%{public}s",
@@ -540,36 +651,52 @@ void OhosChromeMainRunner::SetBrowserStateCallback(
 
 void OhosChromeMainRunner::SetVisible(const std::string& component_id,
                                       bool visible) {
+  if (component_id.starts_with("aura_aux_")) {
+    return;
+  }
+  bool should_probe = false;
+  bool jit_disabled = true;
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    const bool resumed = visible && !jit_visible_;
-    jit_visible_ = visible;
-    if (resumed && started_ && !startup_config_.headless &&
-        startup_config_.jit_compatibility) {
-      const base::CommandLine configured_command_line(arguments_);
-      const bool disabled = startup_config_.jitless || JitlessRequested(
-          configured_command_line.GetSwitchValueASCII("js-flags"));
-      // Firmware executable-memory availability can change while this PID is
-      // alive. Refresh before showing pages, with the original explicit opt-in.
-      // V8 is already initialized here: never change its flags in this process.
-      const auto jit = PrepareJitStartup(
-          disabled, /*allow_compatibility=*/true,
-          &base::internal::ProbeOhosJitMemory, &RequestJitCompatibility);
-      if (!jit.disabled &&
-          (jit.request_attempted || !jit.after.available)) {
-        AURA_LOG_E("AuraShell JIT resume available=%{public}d "
-                   "requested=%{public}d request_errno=%{public}d "
-                   "before_stage=%{public}s protect_errno=%{public}d "
-                   "after_stage=%{public}s map=%{public}d "
-                   "protect=%{public}d discard=%{public}d unmap=%{public}d",
-                   jit.after.available, jit.request_attempted,
-                   jit.request.error,
-                   jit.before.failure_stage ? jit.before.failure_stage : "none",
-                   jit.before.protect_error,
-                   jit.after.failure_stage ? jit.after.failure_stage : "none",
-                   jit.after.map_error, jit.after.protect_error,
-                   jit.after.discard_error, jit.after.unmap_error);
+    const bool was_empty = visible_components_.empty();
+    if (visible) {
+      visible_components_.insert(component_id);
+      if (was_empty && jit_had_hidden_ && started_ &&
+          !startup_config_.headless && startup_config_.jit_compatibility) {
+        should_probe = true;
+        const base::CommandLine configured_command_line(arguments_);
+        jit_disabled = startup_config_.jitless || JitlessRequested(
+            configured_command_line.GetSwitchValueASCII("js-flags"));
       }
+      jit_had_hidden_ = false;
+    } else {
+      visible_components_.erase(component_id);
+      if (!was_empty && visible_components_.empty()) {
+        jit_had_hidden_ = true;
+      }
+    }
+  }
+  if (should_probe) {
+    // Firmware executable-memory availability can change while this PID is
+    // alive. Refresh outside mutex_ before showing pages, using a single-page
+    // probe so VA fragmentation never suppresses recovery.
+    // V8 is already initialized here: never change its flags in this process.
+    const auto jit = PrepareJitStartup(
+        jit_disabled, /*allow_compatibility=*/true,
+        &base::internal::ProbeOhosJitMemoryPage, &RequestJitCompatibility);
+    if (!jit.disabled && (jit.request_attempted || !jit.after.available)) {
+      AURA_LOG_E("AuraShell JIT resume available=%{public}d "
+                 "requested=%{public}d request_errno=%{public}d "
+                 "before_stage=%{public}s protect_errno=%{public}d "
+                 "after_stage=%{public}s map=%{public}d "
+                 "protect=%{public}d discard=%{public}d unmap=%{public}d",
+                 jit.after.available, jit.request_attempted,
+                 jit.request.error,
+                 jit.before.failure_stage ? jit.before.failure_stage : "none",
+                 jit.before.protect_error,
+                 jit.after.failure_stage ? jit.after.failure_stage : "none",
+                 jit.after.map_error, jit.after.protect_error,
+                 jit.after.discard_error, jit.after.unmap_error);
     }
   }
   const gfx::AcceleratedWidget widget =
@@ -582,6 +709,9 @@ void OhosChromeMainRunner::SetVisible(const std::string& component_id,
 
 void OhosChromeMainRunner::SetFocused(const std::string& component_id,
                                       bool focused) {
+  if (component_id.starts_with("aura_aux_")) {
+    return;
+  }
   const gfx::AcceleratedWidget widget =
       ui::GetOhosAcceleratedWidgetForNativeSurface(component_id);
   if (widget == gfx::kNullAcceleratedWidget && component_id != "aura_shell") {
@@ -596,7 +726,9 @@ void OhosChromeMainRunner::OnThemeFontChanged(const std::string& font_id) {
 
 void OhosChromeMainRunner::Shutdown() {
   AURA_LOG_I("AuraShell Chromium runtime shutdown requested");
+#if defined(OHOS_ENABLE_REMOTE_DEBUGGING)
   mcp_server_.Stop();
+#endif
   chrome::ohos::ShutdownAuraShellBrowser();
 }
 
@@ -641,8 +773,10 @@ std::vector<std::string> OhosChromeMainRunner::BuildArgumentsLocked(
     // backend the embedder brings itself.
     arguments.push_back("--ohos-enable-sync");
   } else {
+#if defined(OHOS_ENABLE_REMOTE_DEBUGGING)
     arguments.push_back("--remote-debugging-address=127.0.0.1");
     arguments.push_back("--remote-debugging-port=9222");
+#endif
 
     // Unset on purpose almost always: the blocklist already takes
     // rasterization off a GPU whose fences do not work, which is what the
@@ -674,11 +808,10 @@ std::vector<std::string> OhosChromeMainRunner::BuildArgumentsLocked(
 
     arguments.push_back("--use-gl=angle");
     // ANGLE on HarmonyOS's own EGL and GLES unless the shell asks for
-    // Vulkan, which presents through VK_OHOS_surface
-    // (ohos-angle.patch) and is here to be measured against
-    // GLES before it could be anyone's default.
-    if (config.angle_backend == "vulkan" &&
-        !(config.experimental_phone_fork && config.gpu_process == "separate")) {
+    // Vulkan. Phone fork GPU children present through shared OH_NativeBuffers
+    // (OhosPhoneGpuGLSurface / SkiaOutputDeviceOhosPhoneVulkan) and do not
+    // need VK_OHOS_surface / OHNativeWindow in the child process.
+    if (config.angle_backend == "vulkan") {
       arguments.push_back("--use-angle=vulkan");
       AURA_LOG_I("AuraShell ANGLE backend vulkan by config");
     } else {
@@ -832,8 +965,8 @@ std::vector<std::string> OhosChromeMainRunner::BuildArgumentsLocked(
           "AuraShell ignored skiaBackend vulkan: the GPU is not in a "
           "separate GPU process");
     }
-  } else if (gpu_in_own_process && !config.experimental_phone_fork) {
-    // M155's late Graphite check otherwise selects Graphite merely because a
+  } else if (gpu_in_own_process) {
+    // M155/M158's late Graphite check otherwise selects Graphite merely because a
     // GPU child is available. An explicit GL selection must stay Ganesh GL.
     arguments.push_back("--disable-skia-graphite");
     AppendToListSwitch(&arguments, "disable-features", "Vulkan");
@@ -843,8 +976,7 @@ std::vector<std::string> OhosChromeMainRunner::BuildArgumentsLocked(
   // Keep the historical switch name for shell/config compatibility.
   if ((config.experimental_phone_fork && gpu_in_own_process && !config.headless) ||
       ((config.skia_backend == "vulkan" || graphite) && gpu_in_own_process) ||
-      (!config.headless && config.angle_backend == "vulkan" &&
-       !(config.experimental_phone_fork && config.gpu_process == "separate"))) {
+      (!config.headless && config.angle_backend == "vulkan")) {
     if (config.vulkan_output_mode == "sdr10" ||
         config.vulkan_output_mode == "hdr10" ||
         config.vulkan_output_mode == "auto") {
@@ -883,25 +1015,41 @@ std::vector<std::string> OhosChromeMainRunner::BuildArgumentsLocked(
 
   for (const AuraAdditionalSwitch& additional_switch :
        config.additional_switches) {
+    // The build controls the local endpoints and the headless runner has none.
+    if (additional_switch.key.starts_with("remote-debugging-")) {
+      continue;
+    }
     if (!IsValidSwitchKey(additional_switch.key)) {
       AURA_LOG_E("AuraShell ignored an invalid additional switch key");
       continue;
     }
+    std::string switch_value = additional_switch.value;
+    if (!gpu_in_own_process && additional_switch.key == "enable-features") {
+      switch_value = FilterOutGpuOnlyFeatures(additional_switch.value);
+      if (switch_value != additional_switch.value) {
+        AURA_LOG_E(
+            "AuraShell stripped GPU-isolated features without separate GPU: "
+            "%{public}s",
+            additional_switch.value.c_str());
+      }
+      if (switch_value.empty()) {
+        continue;
+      }
+    }
     if (IsListSwitch(additional_switch.key)) {
       // Empty, it would clear the list rather than add to it.
-      if (additional_switch.value.empty()) {
+      if (switch_value.empty()) {
         AURA_LOG_E("AuraShell ignored an empty --%{public}s",
                    additional_switch.key.c_str());
       } else {
-        AppendToListSwitch(&arguments, additional_switch.key,
-                           additional_switch.value);
+        AppendToListSwitch(&arguments, additional_switch.key, switch_value);
       }
       continue;
     }
     arguments.push_back(
-        additional_switch.value.empty()
+        switch_value.empty()
             ? "--" + additional_switch.key
-            : "--" + additional_switch.key + "=" + additional_switch.value);
+            : "--" + additional_switch.key + "=" + switch_value);
   }
 
   if (!config.headless) {
@@ -940,7 +1088,9 @@ void OhosChromeMainRunner::RunChromeMainOnThread() {
   const int exit_code = ChromeMain(static_cast<int>(argv.size()), argv.data());
   if (startup_config.experimental_phone_fork)
     base::internal::StopOhosForkServer();
+#if defined(OHOS_ENABLE_REMOTE_DEBUGGING)
   mcp_server_.Stop();
+#endif
   chrome::ohos::NotifyAuraShellBrowserStopped();
   {
     std::lock_guard<std::mutex> lock(mutex_);

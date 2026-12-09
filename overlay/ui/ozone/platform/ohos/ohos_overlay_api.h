@@ -8,6 +8,7 @@ namespace ui {
 struct OhosOverlayApi {
   decltype(&OhosOverlayAttachContent) attach = nullptr;
   decltype(&OhosOverlayDetachContent) detach = nullptr;
+  decltype(&OhosOverlayDisconnectContent) disconnect = nullptr;
   decltype(&OhosOverlayConnect) connect = nullptr;
   decltype(&OhosOverlayRegisterVideo) register_video = nullptr;
   decltype(&OhosOverlayUnregisterVideo) unregister_video = nullptr;

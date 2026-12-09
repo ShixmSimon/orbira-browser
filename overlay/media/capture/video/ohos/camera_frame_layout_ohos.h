@@ -20,6 +20,7 @@
 namespace media {
 
 bool IsCrCbFormat(int32_t format);
+bool IsSupportedYuv420Format(int32_t format);
 
 // Where one plane's samples are in the mapped buffer.
 struct PlaneLayout {

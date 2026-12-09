@@ -5,6 +5,10 @@
 #ifndef CHROME_BROWSER_UI_OHOS_SHELL_PAGE_POSITION_OHOS_H_
 #define CHROME_BROWSER_UI_OHOS_SHELL_PAGE_POSITION_OHOS_H_
 
+#include "base/values.h"
+
+class GURL;
+
 namespace content {
 class WebContents;
 }
@@ -20,8 +24,8 @@ namespace chrome::ohos {
 
 // Starts telling this tab's window where the page has been scrolled to, once
 // the scrolling stops. Event pageScrollSettled { url, scrollX, scrollY,
-// pageWidth, pageHeight }, at most one per settle. Idempotent, so it can be
-// called whenever a tab becomes the current one.
+// pageWidth, pageHeight, tabId, imageIndex?, imageOffset?, imageKey? }.
+// Idempotent, so it can be called whenever a tab becomes the current one.
 void WatchPageScroll(content::WebContents* contents);
 
 // Asks now. Event pageContinuation { requestId, url, title, scrollX, scrollY,
@@ -30,11 +34,11 @@ void WatchPageScroll(content::WebContents* contents);
 // exists.
 void ReadPageContinuation(content::WebContents* contents, int request_id);
 
-// Scroll this tab to `ratio` of the way down the document once it has
-// finished loading, and never again. Does nothing if the reader scrolls
-// first: arriving somewhere and then being pulled away from it is worse than
-// arriving at the top.
-void RestoreScrollRatioOnce(content::WebContents* contents, double ratio);
+// Restore the reading point for a newTab continuation on this URL. Anchored
+// panels can settle as lazy images load, until the reader takes over.
+void RestorePagePosition(content::WebContents* contents,
+                         const GURL& url,
+                         const base::DictValue& command);
 
 }  // namespace chrome::ohos
 
