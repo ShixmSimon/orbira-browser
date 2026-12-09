@@ -581,8 +581,12 @@ export struct MobileBrowserOverlay {
       }
       return false;
     }
+    // Every back gesture, including the no-history ones, is offered to the
+    // page first via handleBack: a dialog, fullscreen or CloseWatcher must
+    // close before the tab goes back, closes, or goes home. backFallback says
+    // which of those to do when the page declines.
     if (this.browserState.canGoBack) {
-      this.issueCommand({ command: 'back' });
+      this.issueCommand({ command: 'back', backFallback: 'back' });
       return true;
     }
     // 页面开出的子标签（window.open / target=_blank）没有自己的历史，返回
@@ -591,12 +595,12 @@ export struct MobileBrowserOverlay {
     // 一个标签的底线，不会把应用关到零标签。
     if (this.browserState.canCloseOnBack) {
       this.hideLoadBarNow();
-      this.issueCommand({ command: 'closeTab' });
+      this.issueCommand({ command: 'back', backFallback: 'closeTab' });
       return true;
     }
     // 再按一次返回 = 回主页，进度条同样立刻收（理由见 pressHome）。
     this.hideLoadBarNow();
-    this.issueCommand({ command: 'home' });
+    this.issueCommand({ command: 'back', backFallback: 'home' });
     return true;
   }
 

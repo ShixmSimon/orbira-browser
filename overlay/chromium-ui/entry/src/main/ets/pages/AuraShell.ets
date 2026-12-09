@@ -2037,6 +2037,11 @@ struct AuraShell {
               // page, which is what back does in every other browser. The
               // engine answers backHandled; only a no goes on to the tab.
               if (command.command === 'back') {
+                // Even a tab with no history offers the gesture to the page
+                // first: a dialog, fullscreen or CloseWatcher must close before
+                // the tab itself goes away. Remember what to do if the page
+                // declines, then wait for backHandled.
+                this.backFallback = command.backFallback ?? 'back';
                 this.executeBrowserCommand({
                   command: 'handleBack', requestId: ++this.backRequestId });
                 return;
@@ -2511,6 +2516,10 @@ struct AuraShell {
   // Counts handleBack requests, so a late answer to an earlier one is not
   // acted on twice.
   private backRequestId: number = 0;
+  // What a back gesture falls back to when the page does not consume it. The
+  // overlay names it when issuing the gesture (history back, close a child
+  // tab, or go home); the answer to handleBack decides whether it runs.
+  private backFallback: 'back' | 'closeTab' | 'home' = 'back';
 
   // 面板事件写入用的单调序号：两次事件 JSON 若逐字节相同，setOrCreate
   // 不算变化、@Watch 不触发（重进面板时引擎回包常与上次相同，面板就会
@@ -2633,12 +2642,34 @@ struct AuraShell {
       this.updatePageTopBarPin(event.url ?? '', event.scrollable ?? 1, event.scrollY ?? 0);
     }
     // The page had first refusal on the back gesture and did not take it, so
-    // the tab goes back after all. An answer to an older request is ignored:
-    // the reader may have pressed back twice before the first one came.
+    // the tab does what the gesture asked for: history back, close a child
+    // tab opened by a page, or go home. An answer to an older request is
+    // ignored: the reader may have pressed back twice before the first came.
     if (event.event === 'backHandled') {
       if ((event.requestId ?? 0) === this.backRequestId &&
         !(event.handled ?? false)) {
-        this.executeBrowserCommand({ command: 'back' });
+        const fallback: 'back' | 'closeTab' | 'home' = this.backFallback;
+        this.backFallback = 'back';
+        if (fallback === 'closeTab') {
+          this.executeBrowserCommand({ command: 'closeTab' });
+        } else if (fallback === 'home') {
+          // Same as the home command in onCommand: honour a custom home URL
+          // instead of navigating the tab to the built-in new tab page.
+          const startupPage: string =
+            (AppStorage.get('auraStartupPage') as string) ?? 'builtin';
+          const customHome: string =
+            (AppStorage.get('auraHomeUrl') as string) ?? '';
+          if (startupPage === 'homeUrl' && customHome.length > 0) {
+            this.armNavCover(customHome, true);
+            this.navCoverHideIme = true;
+            this.executeBrowserCommand({ command: 'navigate', url: customHome });
+          } else {
+            this.beginHomeReturnCover();
+            this.executeBrowserCommand({ command: 'home' });
+          }
+        } else {
+          this.executeBrowserCommand({ command: 'back' });
+        }
       }
       return;
     }

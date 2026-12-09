@@ -539,6 +539,9 @@ export interface BrowserCommandPayload {
   startupToken?: string;
   startupPhase?: 'ready' | 'frame' | 'cancel';
   command: string;
+  // back: what to do if the page does not consume the gesture (it sent
+  // backHandled with handled=false). Defaults to a plain history back.
+  backFallback?: 'back' | 'closeTab' | 'home';
   // URL/site protection: native-issued identity and atomic policy revision.
   contextId?: string;
   tabId?: string;
