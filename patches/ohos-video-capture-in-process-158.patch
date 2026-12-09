@@ -1,0 +1,15 @@
+diff --git a/content/public/common/content_features.cc b/content/public/common/content_features.cc
+index 7d474ce..a93b6f1 100644
+--- a/content/public/common/content_features.cc
++++ b/content/public/common/content_features.cc
+@@ -1649,6 +1649,10 @@ VideoCaptureServiceConfiguration GetVideoCaptureServiceConfiguration() {
+   return VideoCaptureServiceConfiguration::kEnabledForBrowserProcess;
+ #elif BUILDFLAG(IS_IOS)
+   return VideoCaptureServiceConfiguration::kEnabledForBrowserProcess;
++#elif BUILDFLAG(IS_OHOS)
++  // HarmonyOS CameraKit NDK requires the browser process identity; forked
++  // utility children cannot reach camera_service.
++  return VideoCaptureServiceConfiguration::kEnabledForBrowserProcess;
+ #else
+   return base::FeatureList::IsEnabled(
+              features::kRunVideoCaptureServiceInBrowserProcess)

@@ -179,6 +179,16 @@ mkdir -p "$root/deps_code/webview"
 rsync -a --checksum --no-times "$repo_root/external/deps_code/webview/" "$root/deps_code/webview/"
 echo "[5/8] overlay + deps_code 已同步（我们的 157 移植壳）"
 
+# 阶段5b：应用上游 158 增量补丁栈（29 个 ohos-*-158.patch）
+# 顺序与上游 scripts/ci-incremental-build.sh 一致；幂等（已应用会跳过）。
+# 缺这一层时，overlay 里来自上游的 158 文件会调用未被声明的接口
+# （例如 VulkanSurface::SetOhosNativeWindow），编译直接失败。
+bash "$repo_root/scripts/apply-158-incremental.sh" "$src" || {
+  echo "ERROR: 158 incremental patches failed to apply; aborting." >&2
+  exit 1
+}
+echo "[5b/8] 158 增量补丁栈已应用"
+
 # 阶段6：工具链 hooks（拉 158 专属编译器/Rust/GN）
 if [[ ! -f "$root/.hooks-$revision" ]]; then
   (cd "$root" && gclient runhooks)

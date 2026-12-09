@@ -1,0 +1,52 @@
+diff --git a/chrome/app/chrome_main_delegate.cc b/chrome/app/chrome_main_delegate.cc
+index 8ccc44b..45db874 100644
+--- a/chrome/app/chrome_main_delegate.cc
++++ b/chrome/app/chrome_main_delegate.cc
+@@ -1235,19 +1235,6 @@ std::optional<int> ChromeMainDelegate::BasicStartupComplete() {
+   if (!mutable_command_line->HasSwitch("ohos-enable-sync")) {
+     mutable_command_line->AppendSwitch(syncer::kDisableSync);
+   }
+-  // Bring-up only. Verifying this port means driving the browser through the
+-  // device UI, and synthetic taps land on whatever happens to be focused --
+-  // during this port that put keystrokes into an unrelated app and into a
+-  // login form. DevTools over a forwarded port drives navigation and script
+-  // without touching input focus at all.
+-  //
+-  // This opens a debugging port to anything that can reach localhost on the
+-  // device, so it MUST NOT ship. Remove it, or gate it behind a build flag,
+-  // before this build is handed to anyone.
+-  if (!mutable_command_line->HasSwitch(switches::kRemoteDebuggingPort)) {
+-    mutable_command_line->AppendSwitchASCII(switches::kRemoteDebuggingPort,
+-                                            "9222");
+-  }
+ #endif
+ 
+   // Only allow disabling web security via the command-line flag if the user has
+diff --git a/chrome/browser/devtools/remote_debugging_server.cc b/chrome/browser/devtools/remote_debugging_server.cc
+index 084c142..fb64584 100644
+--- a/chrome/browser/devtools/remote_debugging_server.cc
++++ b/chrome/browser/devtools/remote_debugging_server.cc
+@@ -20,6 +20,7 @@
+ #include "base/task/thread_pool.h"
+ #include "base/types/expected.h"
+ #include "build/branding_buildflags.h"
++#include "build/build_config.h"
+ #include "chrome/browser/browser_process.h"
+ #include "chrome/browser/devtools/chrome_devtools_manager_delegate.h"
+ #include "chrome/browser/devtools/devtools_window.h"
+@@ -335,7 +336,14 @@ void RemoteDebuggingServer::StopPipeHandler() {
+ base::expected<std::unique_ptr<RemoteDebuggingServer>,
+                RemoteDebuggingServer::NotStartedReason>
+ RemoteDebuggingServer::GetInstance(PrefService* local_state) {
+-  if (!local_state->GetBoolean(prefs::kDevToolsRemoteDebuggingAllowed)) {
++#if BUILDFLAG(IS_OHOS) && !defined(OHOS_ENABLE_REMOTE_DEBUGGING)
++  // Covers command-line transports and the preference-based approval server.
++  constexpr bool remote_debugging_allowed = false;
++#else
++  const bool remote_debugging_allowed =
++      local_state->GetBoolean(prefs::kDevToolsRemoteDebuggingAllowed);
++#endif
++  if (!remote_debugging_allowed) {
+     return base::unexpected(NotStartedReason::kDisabledByPolicy);
+   }
+ 

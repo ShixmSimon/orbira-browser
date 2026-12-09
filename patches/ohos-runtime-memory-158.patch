@@ -1,0 +1,507 @@
+diff --git a/base/BUILD.gn b/base/BUILD.gn
+index eb7da87..92883dc 100644
+--- a/base/BUILD.gn
++++ b/base/BUILD.gn
+@@ -1096,12 +1096,15 @@ component("base") {
+     ]
+   }
+ 
++  if (is_linux || is_chromeos) {
++    sources += [ "files/scoped_file_linux.cc" ]
++  }
++
+   if (is_linux || is_chromeos || is_ohos) {
+     sources += [
+       "debug/proc_maps_linux.cc",
+       "debug/proc_maps_linux.h",
+       "files/dir_reader_linux.h",
+-      "files/scoped_file_linux.cc",
+       "process/internal_linux.cc",
+       "process/internal_linux.h",
+       "process/memory_linux.cc",
+diff --git a/base/allocator/partition_allocator/src/partition_alloc/address_space_randomization.h b/base/allocator/partition_allocator/src/partition_alloc/address_space_randomization.h
+index 34a3737..b9df84a 100644
+--- a/base/allocator/partition_allocator/src/partition_alloc/address_space_randomization.h
++++ b/base/allocator/partition_allocator/src/partition_alloc/address_space_randomization.h
+@@ -131,7 +131,8 @@ AslrMask(uintptr_t bits) {
+         return AslrAddress(0);
+       }
+ 
+-    #elif (PA_BUILDFLAG(IS_ANDROID) || PA_BUILDFLAG(IS_CHROMEOS)) && \
++    #elif (PA_BUILDFLAG(IS_ANDROID) || PA_BUILDFLAG(IS_CHROMEOS) || \
++           defined(__OHOS__)) && \
+           (PA_BUILDFLAG(PA_ARCH_CPU_ARM64) || PA_BUILDFLAG(PA_ARCH_CPU_RISCV64))
+       // Restrict the address range on Android and ChromeOS (ARM64/RISCV64):
+       // - On Android: Avoids a large performance regression in single-process
+diff --git a/base/allocator/partition_allocator/src/partition_alloc/partition_alloc_public_constants.h b/base/allocator/partition_allocator/src/partition_alloc/partition_alloc_public_constants.h
+index 63df02e..1df776b 100644
+--- a/base/allocator/partition_allocator/src/partition_alloc/partition_alloc_public_constants.h
++++ b/base/allocator/partition_allocator/src/partition_alloc/partition_alloc_public_constants.h
+@@ -162,7 +162,8 @@ enum pool_handle : unsigned {
+ // 8GB for each of the glued pools).
+ #if PA_BUILDFLAG(HAS_64_BIT_POINTERS)
+ #if PA_BUILDFLAG(IS_ANDROID) || PA_BUILDFLAG(IS_IOS) ||             \
+-    PA_BUILDFLAG(IS_CHROMEOS) && PA_BUILDFLAG(PA_ARCH_CPU_ARM64) || \
++    ((PA_BUILDFLAG(IS_CHROMEOS) || defined(__OHOS__)) &&            \
++     PA_BUILDFLAG(PA_ARCH_CPU_ARM64)) ||                            \
+     PA_BUILDFLAG(ENABLE_POINTER_COMPRESSION)
+ constexpr size_t kPoolMaxSize = 8 * kGiB;
+ #else
+diff --git a/base/allocator/partition_allocator/src/partition_alloc/shim/allocator_shim_default_dispatch_to_partition_alloc.cc b/base/allocator/partition_allocator/src/partition_alloc/shim/allocator_shim_default_dispatch_to_partition_alloc.cc
+index afb6c76..fcf0af7 100644
+--- a/base/allocator/partition_allocator/src/partition_alloc/shim/allocator_shim_default_dispatch_to_partition_alloc.cc
++++ b/base/allocator/partition_allocator/src/partition_alloc/shim/allocator_shim_default_dispatch_to_partition_alloc.cc
+@@ -1300,15 +1300,15 @@ SHIM_ALWAYS_EXPORT struct mallinfo mallinfo(void) SHIM_LIBC_SYMBOL_THROW {
+ 
+   // Memory allocated with mmap(), aka virtual size.
+   info.hblks =
+-      partition_alloc::internal::base::checked_cast<decltype(info.hblks)>(
++      partition_alloc::internal::base::saturated_cast<decltype(info.hblks)>(
+           allocator_dumper.stats().total_mmapped_bytes);
+   // Resident bytes.
+   info.hblkhd =
+-      partition_alloc::internal::base::checked_cast<decltype(info.hblkhd)>(
++      partition_alloc::internal::base::saturated_cast<decltype(info.hblkhd)>(
+           allocator_dumper.stats().total_resident_bytes);
+   // Allocated bytes.
+   info.uordblks =
+-      partition_alloc::internal::base::checked_cast<decltype(info.uordblks)>(
++      partition_alloc::internal::base::saturated_cast<decltype(info.uordblks)>(
+           allocator_dumper.stats().total_active_bytes);
+ 
+   return info;
+diff --git a/base/files/file_util_posix.cc b/base/files/file_util_posix.cc
+index 538fdbc..2f38d32 100644
+--- a/base/files/file_util_posix.cc
++++ b/base/files/file_util_posix.cc
+@@ -1067,7 +1067,7 @@ bool GetTempDir(FilePath* path) {
+     return true;
+   }
+ 
+-#if BUILDFLAG(IS_ANDROID)
++#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_OHOS)
+   return PathService::Get(DIR_CACHE, path);
+ #else
+   *path = FilePath("/tmp");
+diff --git a/base/files/scoped_file.h b/base/files/scoped_file.h
+index 8bdb531..815e93c 100644
+--- a/base/files/scoped_file.h
++++ b/base/files/scoped_file.h
+@@ -17,8 +17,7 @@ namespace base {
+ 
+ namespace internal {
+ 
+-#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX) || \
+-    BUILDFLAG(IS_OHOS)
++#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX)
+ // Platforms for which it is possible to track ownership of file descriptors.
+ //
+ // On Android, fdsan is used.
+@@ -54,7 +53,7 @@ struct ScopedFILECloser {
+ 
+ }  // namespace internal
+ 
+-#if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_OHOS)
++#if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX)
+ namespace subtle {
+ 
+ #if !defined(COMPONENT_BUILD)
+@@ -111,7 +110,7 @@ using ScopedFD = ScopedGeneric<int, internal::ScopedFDCloseTraits>;
+ // Automatically closes `FILE*`s.
+ using ScopedFILE = std::unique_ptr<FILE, internal::ScopedFILECloser>;
+ 
+-#if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_OHOS)
++#if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX)
+ // Queries the ownership status of an FD, i.e. whether it is currently owned by
+ // a ScopedFD in the calling process.
+ bool BASE_EXPORT IsFDOwned(int fd);
+diff --git a/base/memory/platform_shared_memory_region.h b/base/memory/platform_shared_memory_region.h
+index 01140d3..8b3ce07 100644
+--- a/base/memory/platform_shared_memory_region.h
++++ b/base/memory/platform_shared_memory_region.h
+@@ -117,7 +117,7 @@ class BASE_EXPORT PlatformSharedMemoryRegion {
+   static PlatformSharedMemoryRegion CreateWritable(size_t size);
+   static PlatformSharedMemoryRegion CreateUnsafe(size_t size);
+ 
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_OHOS)
+   // Creates a new kUnsafe region backed by an anonymous file (memfd) without
+   // touching the filesystem, so that it also works inside a sandbox whose
+   // seccomp policy allows memfd_create(2) (the baseline policy does). Unlike
+diff --git a/base/memory/platform_shared_memory_region_posix.cc b/base/memory/platform_shared_memory_region_posix.cc
+index f272c76..205c213 100644
+--- a/base/memory/platform_shared_memory_region_posix.cc
++++ b/base/memory/platform_shared_memory_region_posix.cc
+@@ -78,6 +78,31 @@ bool IsOhosConvertibleMemfd(int fd) {
+          (seals & final_seals) == 0;
+ }
+ 
++bool IsOhosNonSealableMemfd(int fd) {
++  if (fcntl(fd, F_GET_SEALS) != F_SEAL_SEAL) {
++    return false;
++  }
++  const std::string proc_path =
++      StrCat({"/proc/self/fd/", NumberToString(fd)});
++  char target[32] = {};
++  const ssize_t len = readlink(proc_path.c_str(), target, sizeof(target) - 1);
++  if (len <= 0) {
++    return false;
++  }
++  return std::string_view(target, static_cast<size_t>(len))
++      .starts_with("/memfd:");
++}
++
++bool OhosSameUnlinkedFileInode(int fd, int readonly_fd) {
++  struct stat fd_stat = {};
++  struct stat ro_stat = {};
++  if (fstat(fd, &fd_stat) != 0 || fstat(readonly_fd, &ro_stat) != 0) {
++    return false;
++  }
++  return fd_stat.st_dev == ro_stat.st_dev &&
++         fd_stat.st_ino == ro_stat.st_ino && fd_stat.st_nlink == 0;
++}
++
+ void LogOhosSharedMemoryImportFailure(
+     FDPair handle,
+     PlatformSharedMemoryRegion::Mode mode,
+@@ -155,7 +180,8 @@ void LogOhosSharedMemoryFailure(const char* operation) {
+ bool FinalizeOhosSharedMemoryRegion(int fd, bool read_only) {
+   const int seals = fcntl(fd, F_GET_SEALS);
+   const int seals_errno = errno;
+-  if ((seals < 0 && seals_errno == EINVAL) || seals == F_SEAL_SEAL) {
++  if ((seals < 0 && seals_errno == EINVAL) ||
++      (seals == F_SEAL_SEAL && !IsOhosNonSealableMemfd(fd))) {
+     // The compatibility backend uses private unlinked files. Disk files do not
+     // support seals; ordinary tmpfs files start with only F_SEAL_SEAL. Neither
+     // case may silently accept a world-writable file instead of a sealed memfd.
+@@ -334,20 +360,34 @@ PlatformSharedMemoryRegion::TakeOrFail(ScopedFDPair handle,
+   // from that primary. This also discards a substituted second inode instead
+   // of ever exposing it after read-only conversion. Both descriptors remain
+   // owned by this Writable region until conversion applies the write seals.
+-  if (mode == Mode::kWritable && handle.readonly_fd.is_valid() &&
+-      IsOhosConvertibleMemfd(handle.fd.get()) &&
+-      !CheckFDAccessMode(handle.fd.get(), O_RDWR).has_value()) {
+-    ScopedFD conversion_fd(
+-        HANDLE_EINTR(fcntl(handle.fd.get(), F_DUPFD_CLOEXEC, 0)));
+-    if (!conversion_fd.is_valid()) {
+-      LogOhosSharedMemoryFailure("import conversion fd duplication");
++  if (mode == Mode::kWritable && handle.readonly_fd.is_valid()) {
++    const int seals = fcntl(handle.fd.get(), F_GET_SEALS);
++    if (IsOhosConvertibleMemfd(handle.fd.get()) &&
++        !CheckFDAccessMode(handle.fd.get(), O_RDWR).has_value()) {
++      ScopedFD conversion_fd(
++          HANDLE_EINTR(fcntl(handle.fd.get(), F_DUPFD_CLOEXEC, 0)));
++      if (!conversion_fd.is_valid()) {
++        LogOhosSharedMemoryFailure("import conversion fd duplication");
++        result = unexpected(TakeError::kFcntlFailed);
++      } else {
++        handle.readonly_fd = std::move(conversion_fd);
++        static std::atomic<bool> logged{false};
++        if (!logged.exchange(true, std::memory_order_relaxed)) {
++          LOG(WARNING) << "OHOS shared memory writable import rebuilt "
++                          "conversion fd";
++        }
++      }
++    } else if (seals >= 0 && !(seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE)) &&
++               (seals != F_SEAL_SEAL ||
++                IsOhosNonSealableMemfd(handle.fd.get()))) {
+       result = unexpected(TakeError::kFcntlFailed);
+     } else {
+-      handle.readonly_fd = std::move(conversion_fd);
+-      static std::atomic<bool> logged{false};
+-      if (!logged.exchange(true, std::memory_order_relaxed)) {
+-        LOG(WARNING) << "OHOS shared memory writable import rebuilt "
+-                        "conversion fd";
++      result = CheckPlatformHandlePermissionsCorrespondToMode(handle.get(), mode,
++                                                              size);
++      if (result.has_value() &&
++          !OhosSameUnlinkedFileInode(handle.fd.get(),
++                                     handle.readonly_fd.get())) {
++        result = unexpected(TakeError::kReadOnlyFdNotReadOnly);
+       }
+     }
+   } else
+@@ -432,6 +472,13 @@ bool PlatformSharedMemoryRegion::ConvertToReadOnly() {
+       << "Only writable shared memory region can be converted to read-only";
+ 
+ #if BUILDFLAG(IS_OHOS)
++  if (fcntl(handle_.readonly_fd.get(), F_GETFL) == -1) {
++    return false;
++  }
++  if (fcntl(handle_.fd.get(), F_GET_SEALS) < 0 &&
++      CheckFDAccessMode(handle_.readonly_fd.get(), O_RDONLY).has_value()) {
++    return false;
++  }
+   if (!FinalizeOhosSharedMemoryRegion(handle_.fd.get(), /*read_only=*/true)) {
+     return false;
+   }
+@@ -464,7 +511,7 @@ bool PlatformSharedMemoryRegion::ConvertToUnsafe() {
+   return true;
+ }
+ 
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_OHOS)
+ // static
+ PlatformSharedMemoryRegion PlatformSharedMemoryRegion::CreateUnsafeAnonymous(
+     size_t size) {
+@@ -479,7 +526,7 @@ PlatformSharedMemoryRegion PlatformSharedMemoryRegion::CreateUnsafeAnonymous(
+   return PlatformSharedMemoryRegion(std::move(anonymous_region), Mode::kUnsafe,
+                                     size, UnguessableToken::Create());
+ }
+-#endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_OHOS)
+ 
+ // static
+ PlatformSharedMemoryRegion PlatformSharedMemoryRegion::Create(Mode mode,
+@@ -617,6 +664,15 @@ PlatformSharedMemoryRegion::CheckPlatformHandlePermissionsCorrespondToMode(
+     PlatformSharedMemoryHandle handle,
+     Mode mode,
+     size_t size) {
++#if BUILDFLAG(IS_OHOS)
++  if (mode == Mode::kReadOnly) {
++    const int seals = fcntl(handle.fd, F_GET_SEALS);
++    if (seals >= 0 && !IsOhosSealedReadOnlyMemfd(handle.fd) &&
++        (seals != F_SEAL_SEAL || IsOhosNonSealableMemfd(handle.fd))) {
++      return unexpected(TakeError::kExpectedReadOnlyButNot);
++    }
++  }
++#endif
+   if (auto result = CheckFDAccessMode(
+           handle.fd, mode == Mode::kReadOnly ? O_RDONLY : O_RDWR);
+       result.has_value()) {
+diff --git a/base/memory/platform_shared_memory_region_unittest.cc b/base/memory/platform_shared_memory_region_unittest.cc
+index 29939bd..2ddf926 100644
+--- a/base/memory/platform_shared_memory_region_unittest.cc
++++ b/base/memory/platform_shared_memory_region_unittest.cc
+@@ -522,8 +522,6 @@ TEST_F(PlatformSharedMemoryRegionTest, MemfdReadOnlyDescriptor) {
+   ASSERT_TRUE(ro_mapping.IsValid());
+   EXPECT_EQ(0x5a, ro_mapping.GetMemoryAsSpan<const uint8_t>()[kRegionSize - 1]);
+ }
+-#if !BUILDFLAG(IS_OHOS)
+-
+ // Tests that CreateUnsafeAnonymous() produces a working, sealed, unsafe region
+ // without a read-only descriptor.
+ TEST_F(PlatformSharedMemoryRegionTest, CreateUnsafeAnonymous) {
+@@ -544,7 +542,6 @@ TEST_F(PlatformSharedMemoryRegionTest, CreateUnsafeAnonymous) {
+   std::ranges::fill(mapping.GetMemoryAsSpan<uint8_t>(), 1);
+   EXPECT_FALSE(PlatformSharedMemoryRegion::CreateUnsafeAnonymous(0).IsValid());
+ }
+-#endif
+ #if BUILDFLAG(IS_OHOS)
+ // Construct the exact FD pair used when procfs reopen is denied, even on
+ // test hosts where procfs is accessible. No pre-conversion O_RDONLY is needed.
+diff --git a/base/process/process_metrics_posix.cc b/base/process/process_metrics_posix.cc
+index 376ffb5..bbcaa78 100644
+--- a/base/process/process_metrics_posix.cc
++++ b/base/process/process_metrics_posix.cc
+@@ -124,7 +124,8 @@ size_t GetMallocUsageMallinfo() {
+   struct mallinfo minfo = mallinfo();
+ #endif
+ #undef MALLINFO2_FOUND_IN_LIBC
+-  return checked_cast<size_t>(minfo.hblkhd + minfo.arena);
++  return saturated_cast<size_t>(minfo.hblkhd) +
++         saturated_cast<size_t>(minfo.arena);
+ }
+ 
+ }  // namespace
+diff --git a/base/system/sys_info.cc b/base/system/sys_info.cc
+index 02daeaf..889c2a2 100644
+--- a/base/system/sys_info.cc
++++ b/base/system/sys_info.cc
+@@ -247,7 +247,8 @@ std::string SysInfo::SocManufacturer() {
+ #endif
+ 
+ void SysInfo::GetHardwareInfo(base::OnceCallback<void(HardwareInfo)> callback) {
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_FUCHSIA)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || \
++    BUILDFLAG(IS_FUCHSIA) || BUILDFLAG(IS_OHOS)
+   constexpr base::TaskTraits kTraits = {base::MayBlock()};
+ #else
+   constexpr base::TaskTraits kTraits = {};
+diff --git a/base/system/sys_info.h b/base/system/sys_info.h
+index a9f46ea..00ac6f9 100644
+--- a/base/system/sys_info.h
++++ b/base/system/sys_info.h
+@@ -79,7 +79,8 @@ class BASE_EXPORT SysInfo {
+   // under/overestimate in case of CPU hotplug.
+   static int NumberOfEfficientProcessors();
+ 
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID) || \
++    BUILDFLAG(IS_OHOS)
+   // Returns the maximum frequency of all the processors in Hz, if
+   // available. The data may not be available in virtual machines for
+   // instance. In this case, the returned value is empty.
+diff --git a/base/system/sys_info_posix.cc b/base/system/sys_info_posix.cc
+index cac0e49..2249183 100644
+--- a/base/system/sys_info_posix.cc
++++ b/base/system/sys_info_posix.cc
+@@ -291,7 +291,8 @@ size_t SysInfo::VMAllocationGranularity() {
+   return GetPageSize();
+ }
+ 
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID) || \
++    BUILDFLAG(IS_OHOS)
+ 
+ namespace {
+ std::vector<uint64_t> MaxFrequencyPerProcessorImpl() {
+@@ -332,7 +333,8 @@ const std::vector<uint64_t>& SysInfo::MaxFrequencyPerProcessor() {
+ #if !BUILDFLAG(IS_APPLE)
+ // static
+ int SysInfo::NumberOfEfficientProcessorsImpl() {
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID) || \
++    BUILDFLAG(IS_OHOS)
+   // Try to guess the CPU architecture and cores of each cluster by comparing
+   // the maximum frequencies of the available (online and offline) cores.
+   const std::vector<uint64_t>& max_core_frequencies =
+diff --git a/components/performance_manager/resource_attribution/memory_measurement_delegate.cc b/components/performance_manager/resource_attribution/memory_measurement_delegate.cc
+index c538885..664188f 100644
+--- a/components/performance_manager/resource_attribution/memory_measurement_delegate.cc
++++ b/components/performance_manager/resource_attribution/memory_measurement_delegate.cc
+@@ -100,7 +100,8 @@ void MemoryMeasurementDelegateImpl::OnMemorySummary(
+                 base::KiB(process_dump.os_dump().resident_set_kb),
+             .private_footprint =
+                 base::KiB(process_dump.os_dump().private_footprint_kb),
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID) || \
++    BUILDFLAG(IS_OHOS)
+             // `private_footprint_swap_kb` is only defined on these platforms
+             .private_swap =
+                 base::KiB(process_dump.os_dump().private_footprint_swap_kb),
+diff --git a/content/app/initialize_mojo_core.cc b/content/app/initialize_mojo_core.cc
+index 4421c65..251a685 100644
+--- a/content/app/initialize_mojo_core.cc
++++ b/content/app/initialize_mojo_core.cc
+@@ -48,7 +48,7 @@ void InitializeMojoCore() {
+     config.force_direct_shared_memory_allocation = true;
+ #endif
+ 
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_OHOS)
+     // Renderer and GPU processes create a lot of unsafe regions (data pipes,
+     // large IPC payloads) and their seccomp policies allow the memfd
+     // creation, sizing and sealing that base needs for one, so let them skip
+diff --git a/mojo/core/embedder/configuration.h b/mojo/core/embedder/configuration.h
+index 0056739..68368b9 100644
+--- a/mojo/core/embedder/configuration.h
++++ b/mojo/core/embedder/configuration.h
+@@ -30,7 +30,7 @@ struct Configuration {
+   // objects.
+   bool force_direct_shared_memory_allocation = false;
+ 
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_OHOS)
+   // If `true` and this process delegates shared memory allocation to the
+   // broker, unsafe regions (which never need a read-only handle) are still
+   // created directly in this process. That takes memfd_create(), ftruncate()
+diff --git a/mojo/core/ipcz_driver/base_shared_memory_service.cc b/mojo/core/ipcz_driver/base_shared_memory_service.cc
+index 98cb0e4..e6a8930 100644
+--- a/mojo/core/ipcz_driver/base_shared_memory_service.cc
++++ b/mojo/core/ipcz_driver/base_shared_memory_service.cc
+@@ -128,7 +128,7 @@ base::MappedReadOnlyRegion CreateReadOnlySharedMemoryRegion(
+ }
+ 
+ base::UnsafeSharedMemoryRegion CreateUnsafeSharedMemoryRegion(size_t size) {
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_OHOS)
+   // An unsafe region never needs a read-only descriptor, and a memfd-backed
+   // one needs no filesystem access to create, so allocate it in-process when
+   // the embedder says this process's sandbox allows it (and the kernel
+@@ -144,7 +144,7 @@ base::UnsafeSharedMemoryRegion CreateUnsafeSharedMemoryRegion(size_t size) {
+     // In-process creation failed (no memfd support in the kernel, or out of
+     // descriptors or memory); fall back to asking the broker.
+   }
+-#endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_OHOS)
+ 
+   auto writable_region = CreateWritableSharedMemoryRegion(size);
+   if (!writable_region.IsValid()) {
+diff --git a/services/resource_coordinator/memory_instrumentation/queued_request_dispatcher.cc b/services/resource_coordinator/memory_instrumentation/queued_request_dispatcher.cc
+index 1d7a0d9..bf0f642 100644
+--- a/services/resource_coordinator/memory_instrumentation/queued_request_dispatcher.cc
++++ b/services/resource_coordinator/memory_instrumentation/queued_request_dispatcher.cc
+@@ -56,7 +56,7 @@ uint32_t CalculatePrivateFootprintKb(const mojom::RawOSMemDump& os_dump,
+                                      uint32_t shared_resident_kb) {
+   DCHECK(os_dump.platform_private_footprint);
+ #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID) || \
+-    BUILDFLAG(IS_FUCHSIA)
++    BUILDFLAG(IS_FUCHSIA) || BUILDFLAG(IS_OHOS)
+   uint64_t rss_anon_bytes = os_dump.platform_private_footprint->rss_anon_bytes;
+   uint64_t vm_swap_bytes = os_dump.platform_private_footprint->vm_swap_bytes;
+   return (rss_anon_bytes + vm_swap_bytes) / 1024;
+@@ -85,7 +85,8 @@ memory_instrumentation::mojom::OSMemDumpPtr CreatePublicOSDump(
+   os_dump->is_peak_rss_resettable = internal_os_dump.is_peak_rss_resettable;
+   os_dump->private_footprint_kb =
+       CalculatePrivateFootprintKb(internal_os_dump, shared_resident_kb);
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID) || \
++    BUILDFLAG(IS_OHOS)
+   os_dump->private_footprint_swap_kb =
+       internal_os_dump.platform_private_footprint->vm_swap_bytes / 1024;
+   os_dump->mappings_count = internal_os_dump.mappings_count;
+diff --git a/services/resource_coordinator/public/mojom/memory_instrumentation/memory_instrumentation.mojom b/services/resource_coordinator/public/mojom/memory_instrumentation/memory_instrumentation.mojom
+index e5e3743..7aac94c 100644
+--- a/services/resource_coordinator/public/mojom/memory_instrumentation/memory_instrumentation.mojom
++++ b/services/resource_coordinator/public/mojom/memory_instrumentation/memory_instrumentation.mojom
+@@ -199,15 +199,15 @@ struct RawOSMemDump {
+ 
+   // How many memory mappings exist in the process. 0 is an invalid value, ie
+   // that collection failed.
+-  [EnableIf=is_android|is_chromeos|is_linux]
++  [EnableIf=is_android|is_chromeos|is_linux|is_ohos]
+   uint32 mappings_count = 0;
+ 
+   // PSS for the process. 0 indicates that collection failed.
+-  [EnableIf=is_android|is_chromeos|is_linux]
++  [EnableIf=is_android|is_chromeos|is_linux|is_ohos]
+   uint32 pss_kb = 0;
+ 
+   // Swap PSS for the process. 0 indicates that collection failed.
+-  [EnableIf=is_android|is_chromeos|is_linux]
++  [EnableIf=is_android|is_chromeos|is_linux|is_ohos]
+   uint32 swap_pss_kb = 0;
+ };
+ 
+@@ -234,7 +234,7 @@ struct OSMemDump {
+ 
+   // This is private swapped memory in kilobytes reported on Linux, ChromeOS and
+   // Android only.
+-  [EnableIf=is_android|is_chromeos|is_linux]
++  [EnableIf=is_android|is_chromeos|is_linux|is_ohos]
+   uint32 private_footprint_swap_kb = 0;
+ 
+   // How many memory mappings exist in the process. 0 is an invalid value
+@@ -244,15 +244,15 @@ struct OSMemDump {
+   // by default to a bit less than 2^16 (see DEFAULT_MAX_MAP_COUNT in
+   // include/linux/mm.h in the kernel), and Chromium occasionally bumps into the
+   // limit. Report it.
+-  [EnableIf=is_android|is_chromeos|is_linux]
++  [EnableIf=is_android|is_chromeos|is_linux|is_ohos]
+   uint32 mappings_count = 0;
+ 
+   // PSS for the process. 0 is recorded when collection fails.
+-  [EnableIf=is_android|is_chromeos|is_linux]
++  [EnableIf=is_android|is_chromeos|is_linux|is_ohos]
+   uint32 pss_kb = 0;
+ 
+   // Swap PSS for the process. 0 is recorded when collection fails.
+-  [EnableIf=is_android|is_chromeos|is_linux]
++  [EnableIf=is_android|is_chromeos|is_linux|is_ohos]
+   uint32 swap_pss_kb = 0;
+ };
+ 
+diff --git a/third_party/crashpad/crashpad/util/posix/close_multiple.cc b/third_party/crashpad/crashpad/util/posix/close_multiple.cc
+index 4e805e5..aa12a05 100644
+--- a/third_party/crashpad/crashpad/util/posix/close_multiple.cc
++++ b/third_party/crashpad/crashpad/util/posix/close_multiple.cc
+@@ -113,7 +113,7 @@ bool CloseMultipleNowOrOnExecUsingFDDir(int min_fd,
+ }  // namespace
+ 
+ void CloseMultipleNowOrOnExec(int fd, const std::set<int>& preserve_fds) {
+-#if defined(OS_LINUX) || defined(OS_CHROMEOS) || defined(OS_OHOS)
++#if defined(OS_LINUX) || defined(OS_CHROMEOS)
+   // See comments on the ResetFDOwnership() declaration in
+   // base/files/scoped_file.h regarding why this is called here.
+   base::subtle::ResetFDOwnership();

@@ -1,0 +1,480 @@
+diff --git a/gpu/command_buffer/service/shared_image/gl_ozone_image_representation.cc b/gpu/command_buffer/service/shared_image/gl_ozone_image_representation.cc
+index 057db5c..9660178 100644
+--- a/gpu/command_buffer/service/shared_image/gl_ozone_image_representation.cc
++++ b/gpu/command_buffer/service/shared_image/gl_ozone_image_representation.cc
+@@ -6,13 +6,16 @@
+ #include <memory>
+ 
+ #include "base/check.h"
++#include "base/logging.h"
+ #include "base/memory/scoped_refptr.h"
++#include "build/build_config.h"
+ #include "gpu/command_buffer/service/gl_utils.h"
+ #include "gpu/command_buffer/service/memory_tracking.h"
+ #include "gpu/command_buffer/service/shared_image/ozone_image_backing.h"
+ #include "gpu/command_buffer/service/shared_image/ozone_image_gl_textures_holder.h"
+ #include "gpu/command_buffer/service/shared_image/shared_image_representation.h"
+ #include "gpu/command_buffer/service/texture_manager.h"
++#include "ui/gl/gl_bindings.h"
+ #include "ui/gl/gl_fence.h"
+ 
+ namespace gpu {
+@@ -71,7 +74,16 @@ bool GLTexturePassthroughOzoneImageRepresentation::BeginAccess(GLenum mode) {
+ 
+       // Adding a CHECK instead of returning false since we can not gracefully
+       // recover in these cases.
++#if BUILDFLAG(IS_OHOS)
++      if (!gl_fence) {
++        LOG(ERROR) << "OHOS Ozone GL BeginAccess: failed to import SYNC_FD fence";
++        ozone_backing->EndAccess(readonly, OzoneImageBacking::AccessStream::kGL,
++                                 gfx::GpuFenceHandle());
++        return false;
++      }
++#else
+       CHECK(gl_fence);
++#endif
+       gl_fence->ServerWait();
+     }
+   }
+@@ -82,20 +94,45 @@ bool GLTexturePassthroughOzoneImageRepresentation::BeginAccess(GLenum mode) {
+ 
+ void GLTexturePassthroughOzoneImageRepresentation::EndAccess() {
+   gfx::GpuFenceHandle fence;
++#if BUILDFLAG(IS_OHOS)
++  bool producer_completed = false;
++#endif
+   // ChromeOS VMs don't support gpu fences, so there is no good way to
+   // synchronize with GL.
+   if (gl::GLFence::IsGpuFenceSupported() && need_end_fence_) {
+     if (auto gl_fence = gl::GLFence::CreateForGpuFence()) {
+       fence = gl_fence->GetGpuFenceHandle();
++#if BUILDFLAG(IS_OHOS)
++      if (fence.is_null()) {
++        LOG(WARNING) << "OHOS Ozone GL EndAccess: native fence export returned "
++                        "empty handle; falling back to glFinish()";
++        if (gl::g_current_gl_context) {
++          gl::g_current_gl_context->glFinishFn();
++          producer_completed = true;
++        }
++      }
++#else
+       CHECK(!fence.is_null());
++#endif
+     } else {
+       DLOG(ERROR) << "Failed to create GPU fence";
++#if BUILDFLAG(IS_OHOS)
++      if (gl::g_current_gl_context) {
++        gl::g_current_gl_context->glFinishFn();
++        producer_completed = true;
++      }
++#endif
+     }
+   }
+   bool readonly =
+       current_access_mode_ != GL_SHARED_IMAGE_ACCESS_MODE_READWRITE_CHROMIUM;
++#if BUILDFLAG(IS_OHOS)
++  GetOzoneBacking()->EndAccess(readonly, OzoneImageBacking::AccessStream::kGL,
++                               std::move(fence), producer_completed);
++#else
+   GetOzoneBacking()->EndAccess(readonly, OzoneImageBacking::AccessStream::kGL,
+                                std::move(fence));
++#endif
+   current_access_mode_ = 0;
+ }
+ 
+diff --git a/gpu/command_buffer/service/shared_image/ozone_image_backing.cc b/gpu/command_buffer/service/shared_image/ozone_image_backing.cc
+index 59a7d25..e4a4239 100644
+--- a/gpu/command_buffer/service/shared_image/ozone_image_backing.cc
++++ b/gpu/command_buffer/service/shared_image/ozone_image_backing.cc
+@@ -404,22 +404,23 @@ OzoneImageBacking::ProduceSkiaGanesh(
+ 
+     std::vector<std::unique_ptr<VulkanImage>> vulkan_images;
+     if (format().is_single_plane() || format().PrefersExternalSampler()) {
+-      // For multi-planar formats that are externally sampled, we import the
+-      // entire GMB.
+-      gfx::GpuMemoryBufferHandle gmb_handle = GetGpuMemoryBufferHandle();
+-      auto vk_format = format().is_single_plane()
+-                           ? ToVkFormat(format(), /*plane_index=*/0)
+-                           : ToVkFormatExternalSampler(format());
+       std::unique_ptr<VulkanImage> vulkan_image;
+ #if BUILDFLAG(IS_OHOS)
+       if (format().is_single_plane()) {
+         // RGBA allocations have no CPU-written registry tag. Import the
+-        // pixmap we already own instead of trying to rediscover it from a
+-        // cloned dma-buf fd. VulkanImage retains it through GPU completion.
++        // pixmap we already own directly instead of exporting/parcellizing a
++        // NativePixmapHandle just to discard it. VulkanImage retains pixmap_
++        // through GPU completion.
+         vulkan_image = ui::ImportOhosOffscreenVulkan(device_queue, pixmap_);
+       } else
+ #endif
+       {
++        // For multi-planar formats that are externally sampled, we import the
++        // entire GMB.
++        gfx::GpuMemoryBufferHandle gmb_handle = GetGpuMemoryBufferHandle();
++        auto vk_format = format().is_single_plane()
++                             ? ToVkFormat(format(), /*plane_index=*/0)
++                             : ToVkFormatExternalSampler(format());
+         vulkan_image = vulkan_implementation->CreateImageFromGpuMemoryHandle(
+             device_queue, std::move(gmb_handle), size(), vk_format,
+             gfx::ColorSpace());
+@@ -503,12 +504,26 @@ OzoneImageBacking::OzoneImageBacking(
+ #endif
+   bool used_by_skia = usage.HasAny(SHARED_IMAGE_USAGE_RASTER_READ |
+                                    SHARED_IMAGE_USAGE_RASTER_WRITE |
+-                                   SHARED_IMAGE_USAGE_DISPLAY_READ);
++                                   SHARED_IMAGE_USAGE_DISPLAY_READ |
++                                   SHARED_IMAGE_USAGE_DISPLAY_WRITE);
+   bool used_by_gl =
+       (HasGLES2ReadOrWriteUsage(usage)) ||
+       (used_by_skia && context_state_->gr_context_type() == GrContextType::kGL);
+   bool used_by_vulkan = used_by_skia && context_state_->gr_context_type() ==
+                                             GrContextType::kVulkan;
++#if BUILDFLAG(IS_OHOS)
++  if (used_by_gl && used_by_vulkan) {
++    static bool logged_vulkan_gl_zero_copy = false;
++    if (!logged_vulkan_gl_zero_copy) {
++      logged_vulkan_gl_zero_copy = true;
++      LOG(WARNING)
++          << "OHOS Vulkan/GLES zero-copy SharedImage active via OzoneImageBacking"
++          << " format=" << si_info.format.ToString()
++          << " size=" << si_info.size.ToString()
++          << " usage=" << CreateLabelForSharedImageUsage(si_info.usage);
++    }
++  }
++#endif
+   bool used_by_webgpu = usage.HasAny(SHARED_IMAGE_USAGE_WEBGPU_READ |
+                                      SHARED_IMAGE_USAGE_WEBGPU_WRITE);
+   write_streams_count_ = 0;
+@@ -568,55 +583,6 @@ std::unique_ptr<VulkanImageRepresentation> OzoneImageBacking::ProduceVulkan(
+ 
+   viz::SharedImageFormat image_format = format();
+   gfx::Size image_size = size();
+-  gfx::NativePixmapHandle native_pixmap_handle = pixmap_->ExportHandle();
+-  if (needs_detiling && image_format == viz::MultiPlaneFormat::kP010) {
+-    // This buffer is actually an MT2T buffer. MT2T is a 10-bit pixel format
+-    // that only occupies 1.25 bytes per element. We plumb it as P010 since
+-    // that's the closest existing pixel format, but import it into Vulkan as a
+-    // "tall" NV12 image. The height adjustment is designed to make the plane
+-    // size math work out, since NV12 is an 8-bit pixel format. This is how
+-    // downstream detiling shaders expect the VkImage to be constructed.
+-
+-    CHECK(image_size.height() % 4 == 0);
+-    constexpr int kMT2TBppNumerator = 5;
+-    constexpr int kMT2TBppDenominator = 4;
+-    image_format = viz::MultiPlaneFormat::kNV12;
+-    image_format.SetPrefersExternalSampler();
+-    image_size =
+-        gfx::Size(image_size.width(), image_size.height() * kMT2TBppNumerator /
+-                                          kMT2TBppDenominator);
+-    base::CheckedNumeric<uint32_t> stride =
+-        native_pixmap_handle.planes[0].stride;
+-    stride *= kMT2TBppDenominator;
+-    stride /= kMT2TBppNumerator;
+-    if (!stride.IsValid()) {
+-      return nullptr;
+-    }
+-    native_pixmap_handle.planes[0].stride = stride.ValueOrDie();
+-    native_pixmap_handle.planes[1].stride =
+-        native_pixmap_handle.planes[0].stride;
+-    native_pixmap_handle.planes[0].size = image_size.GetArea();
+-    native_pixmap_handle.planes[1].offset = image_size.GetArea();
+-    native_pixmap_handle.planes[1].size = image_size.GetArea() / 2;
+-
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+-    base::CheckedNumeric<uint64_t> checked_required =
+-        native_pixmap_handle.planes[1].offset;
+-    checked_required += native_pixmap_handle.planes[1].size;
+-    if (!checked_required.IsValid()) {
+-      return nullptr;
+-    }
+-    const uint64_t required_buf_size = checked_required.ValueOrDie();
+-    const off_t dmabuf_size =
+-        lseek(native_pixmap_handle.planes[0].fd.get(), 0, SEEK_END);
+-    if (dmabuf_size < 0 ||
+-        base::saturated_cast<uint64_t>(dmabuf_size) < required_buf_size) {
+-      LOG(ERROR) << "MT2T rewrite plane[1] end [" << required_buf_size
+-                 << "] exceeds FD[0] size [" << dmabuf_size << "]";
+-      return nullptr;
+-    }
+-#endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+-  }
+   std::unique_ptr<VulkanImage> vulkan_image;
+ #if BUILDFLAG(IS_OHOS)
+   if (image_format.is_single_plane()) {
+@@ -624,6 +590,55 @@ std::unique_ptr<VulkanImageRepresentation> OzoneImageBacking::ProduceVulkan(
+   } else
+ #endif
+   {
++    gfx::NativePixmapHandle native_pixmap_handle = pixmap_->ExportHandle();
++    if (needs_detiling && image_format == viz::MultiPlaneFormat::kP010) {
++      // This buffer is actually an MT2T buffer. MT2T is a 10-bit pixel format
++      // that only occupies 1.25 bytes per element. We plumb it as P010 since
++      // that's the closest existing pixel format, but import it into Vulkan as a
++      // "tall" NV12 image. The height adjustment is designed to make the plane
++      // size math work out, since NV12 is an 8-bit pixel format. This is how
++      // downstream detiling shaders expect the VkImage to be constructed.
++
++      CHECK(image_size.height() % 4 == 0);
++      constexpr int kMT2TBppNumerator = 5;
++      constexpr int kMT2TBppDenominator = 4;
++      image_format = viz::MultiPlaneFormat::kNV12;
++      image_format.SetPrefersExternalSampler();
++      image_size =
++          gfx::Size(image_size.width(), image_size.height() * kMT2TBppNumerator /
++                                            kMT2TBppDenominator);
++      base::CheckedNumeric<uint32_t> stride =
++          native_pixmap_handle.planes[0].stride;
++      stride *= kMT2TBppDenominator;
++      stride /= kMT2TBppNumerator;
++      if (!stride.IsValid()) {
++        return nullptr;
++      }
++      native_pixmap_handle.planes[0].stride = stride.ValueOrDie();
++      native_pixmap_handle.planes[1].stride =
++          native_pixmap_handle.planes[0].stride;
++      native_pixmap_handle.planes[0].size = image_size.GetArea();
++      native_pixmap_handle.planes[1].offset = image_size.GetArea();
++      native_pixmap_handle.planes[1].size = image_size.GetArea() / 2;
++
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++      base::CheckedNumeric<uint64_t> checked_required =
++          native_pixmap_handle.planes[1].offset;
++      checked_required += native_pixmap_handle.planes[1].size;
++      if (!checked_required.IsValid()) {
++        return nullptr;
++      }
++      const uint64_t required_buf_size = checked_required.ValueOrDie();
++      const off_t dmabuf_size =
++          lseek(native_pixmap_handle.planes[0].fd.get(), 0, SEEK_END);
++      if (dmabuf_size < 0 ||
++          base::saturated_cast<uint64_t>(dmabuf_size) < required_buf_size) {
++        LOG(ERROR) << "MT2T rewrite plane[1] end [" << required_buf_size
++                   << "] exceeds FD[0] size [" << dmabuf_size << "]";
++        return nullptr;
++      }
++#endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++    }
+     vulkan_image = vulkan_impl.CreateImageFromGpuMemoryHandle(
+         vulkan_device_queue,
+         gfx::GpuMemoryBufferHandle(std::move(native_pixmap_handle)), image_size,
+@@ -1049,6 +1064,11 @@ void OzoneImageBacking::EndAccess(bool readonly,
+     if (!fence.is_null()) {
+       read_fences_[access_stream] = std::move(fence);
+     }
++#if BUILDFLAG(IS_OHOS)
++    else if (producer_completed) {
++      read_fences_.erase(access_stream);
++    }
++#endif
+   } else {
+     DCHECK(!read_fences_.contains(access_stream));
+     write_fence_ = std::move(fence);
+diff --git a/gpu/command_buffer/service/shared_image/ozone_image_backing_factory.cc b/gpu/command_buffer/service/shared_image/ozone_image_backing_factory.cc
+index 654eec0..5259dc1 100644
+--- a/gpu/command_buffer/service/shared_image/ozone_image_backing_factory.cc
++++ b/gpu/command_buffer/service/shared_image/ozone_image_backing_factory.cc
+@@ -12,6 +12,7 @@
+ #include "base/memory/scoped_refptr.h"
+ #include "build/build_config.h"
+ #if BUILDFLAG(IS_OHOS)
++#include "gpu/command_buffer/service/feature_info.h"
+ #include "ui/ozone/platform/ohos/ohos_phone_gpu_channel.h"
+ #endif
+ #include "build/chromecast_buildflags.h"
+@@ -275,8 +276,16 @@ bool OzoneImageBackingFactory::IsSupported(
+   }
+ 
+ #if BUILDFLAG(IS_OHOS)
+-  // Native buffers also back the SDR primary plane of the RS presenter.
+-  // Keep unrelated single-plane GL allocations on their existing path.
++  if (thread_safe) {
++    return false;
++  }
++
++  // Native buffers also back the SDR primary plane of the RS presenter,
++  // software video overlays, and cross-API Vulkan/GLES SharedImages (e.g.
++  // WebGL drawing buffers and Canvas/WebGL transfers) so both APIs alias the
++  // same OH_NativeBuffer and synchronize via SYNC_FD instead of falling back
++  // to ExternalVkImageBacking's CPU readback/upload staging texture. Keep
++  // unrelated pure-Vulkan and pure-GL allocations on their existing backings.
+   const bool overlay_primary = usage.HasAll(
+       SHARED_IMAGE_USAGE_SCANOUT | SHARED_IMAGE_USAGE_DISPLAY_WRITE) &&
+       (format == viz::SinglePlaneFormat::kRGBA_8888 ||
+@@ -286,7 +295,52 @@ bool OzoneImageBackingFactory::IsSupported(
+                 SHARED_IMAGE_USAGE_RASTER_WRITE) &&
+       (format == viz::SinglePlaneFormat::kRGBA_8888 ||
+        format == viz::SinglePlaneFormat::kBGRA_8888);
++  const bool used_by_skia_ohos = usage.HasAny(
++      SHARED_IMAGE_USAGE_RASTER_READ | SHARED_IMAGE_USAGE_RASTER_WRITE |
++      SHARED_IMAGE_USAGE_DISPLAY_READ | SHARED_IMAGE_USAGE_DISPLAY_WRITE);
++  const auto* feature_info = shared_context_state_
++                                 ? shared_context_state_->feature_info()
++                                 : nullptr;
++  const bool gl_write = usage.Has(SHARED_IMAGE_USAGE_GLES2_WRITE);
++  bool vulkan_gl_interop_format = false;
++  if (format == viz::SinglePlaneFormat::kRGBA_8888) {
++    vulkan_gl_interop_format = true;
++  } else if (format == viz::SinglePlaneFormat::kBGRA_8888) {
++    vulkan_gl_interop_format =
++        feature_info &&
++        feature_info->feature_flags().ext_texture_format_bgra8888 &&
++        (!gl_write ||
++         feature_info->feature_flags().ext_render_buffer_format_bgra8888);
++  } else if (format == viz::SinglePlaneFormat::kRGBA_F16) {
++    vulkan_gl_interop_format =
++        feature_info &&
++        (!gl_write || feature_info->ext_color_buffer_float_available() ||
++         feature_info->ext_color_buffer_half_float_available());
++  }
++  const uint64_t ohos_bpp =
++      format == viz::SinglePlaneFormat::kRGBA_F16 ? 8u : 4u;
++  const uint64_t ohos_pixel_bytes =
++      size.width() > 0 && size.height() > 0
++          ? static_cast<uint64_t>(size.width()) * size.height() * ohos_bpp
++          : 0u;
++  // Leave headroom below phone broker kMaxFrameBytes (64 MiB) and Vulkan
++  // import cap (128 MiB) for optimal-tiling alignment padding.
++  const uint64_t ohos_max_bytes =
++      ui::IsOhosPhoneGpuChild() ? 48u * 1024u * 1024u : 96u * 1024u * 1024u;
++  const bool ohos_size_ok = !size.IsEmpty() && size.width() <= 8192 &&
++                            size.height() <= 8192 && ohos_pixel_bytes > 0 &&
++                            ohos_pixel_bytes <= ohos_max_bytes;
++  const bool vulkan_gl_interop =
++      gr_context_type == GrContextType::kVulkan &&
++      gmb_type == gfx::EMPTY_BUFFER &&
++      pixel_data.empty() &&
++      vulkan_gl_interop_format &&
++      ohos_size_ok &&
++      used_by_skia_ohos &&
++      HasGLES2ReadOrWriteUsage(usage) &&
++      !usage.Has(SHARED_IMAGE_USAGE_CPU_ONLY_READ_WRITE);
+   if (format.is_single_plane() && !overlay_primary && !overlay_software_video &&
++      !vulkan_gl_interop &&
+       gr_context_type != GrContextType::kGraphiteDawn &&
+       !usage.HasAny(SHARED_IMAGE_USAGE_WEBGPU_READ | SHARED_IMAGE_USAGE_WEBGPU_WRITE |
+                       SHARED_IMAGE_USAGE_WEBGPU_SWAP_CHAIN_TEXTURE |
+diff --git a/gpu/command_buffer/service/shared_image/shared_image_factory.cc b/gpu/command_buffer/service/shared_image/shared_image_factory.cc
+index 0a25ea6..04f8630 100644
+--- a/gpu/command_buffer/service/shared_image/shared_image_factory.cc
++++ b/gpu/command_buffer/service/shared_image/shared_image_factory.cc
+@@ -433,9 +433,16 @@ SharedImageFactory::SharedImageFactory(
+       factories_.push_back(std::make_unique<ExternalVkImageBackingFactory>(
+           context_state_, /*enable_webgpu_on_vk_via_gl_interop=*/false));
+     }
++    const bool native_buffer_interop =
++        gr_context_type_ == GrContextType::kVulkan && context_state_ &&
++        context_state_->vk_context_provider() &&
++        ui::CanImportOhosVideoVulkan(
++            context_state_->vk_context_provider()->GetDeviceQueue()) &&
++        gl::GLFence::IsGpuFenceSupported();
+     LOG(WARNING) << "OHOS Vulkan SharedImage bridge enabled; "
+                  << "external_object_interop="
+                  << context_state_->support_vulkan_external_object()
++                 << " native_buffer_interop=" << native_buffer_interop
+                  << "; WebGPU shared images disabled";
+   }
+ #endif
+diff --git a/gpu/command_buffer/service/shared_image/skia_vk_ozone_image_representation.cc b/gpu/command_buffer/service/shared_image/skia_vk_ozone_image_representation.cc
+index 6a83365..7e2ace9 100644
+--- a/gpu/command_buffer/service/shared_image/skia_vk_ozone_image_representation.cc
++++ b/gpu/command_buffer/service/shared_image/skia_vk_ozone_image_representation.cc
+@@ -213,7 +213,21 @@ bool SkiaVkOzoneImageRepresentation::BeginAccess(
+   for (auto& fence : fences) {
+     VkSemaphore vk_semaphore = implementation->ImportSemaphoreHandle(
+         device, SemaphoreHandle(std::move(fence)));
+-
++#if BUILDFLAG(IS_OHOS)
++    if (vk_semaphore == VK_NULL_HANDLE) {
++      LOG(ERROR) << "OHOS SkiaVkOzone: failed to import SYNC_FD semaphore";
++      auto imported = std::move(begin_access_semaphores_);
++      begin_access_semaphores_.clear();
++      for (VkSemaphore sem : imported) {
++        vkDestroySemaphore(device, sem, nullptr);
++      }
++      begin_semaphores->clear();
++      ozone_backing()->EndAccess(readonly,
++                                 OzoneImageBacking::AccessStream::kVulkan,
++                                 gfx::GpuFenceHandle());
++      return false;
++    }
++#endif
+     begin_access_semaphores_.emplace_back(vk_semaphore);
+     begin_semaphores->emplace_back(GrBackendSemaphores::MakeVk(vk_semaphore));
+   }
+@@ -244,31 +258,28 @@ void SkiaVkOzoneImageRepresentation::EndAccess(bool readonly) {
+   bool producer_completed = false;
+   if (end_access_semaphore_ != VK_NULL_HANDLE) {
+ #if BUILDFLAG(IS_OHOS)
+-    auto pixmap = ozone_backing()->GetNativePixmap();
+-    if (!readonly && pixmap && ui::IsOhosSoftwareVideoOverlay(*pixmap)) {
+-      // SYNC_FD export may succeed with -1: the submitted signal is already
+-      // complete. Preserve that proof instead of confusing it with an error.
+-      VkSemaphoreGetFdInfoKHR info = {};
+-      info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR;
+-      info.semaphore = end_access_semaphore_;
+-      info.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+-      int fd = -1;
+-      const VkResult result = vkGetSemaphoreFdKHR(vk_device(), &info, &fd);
+-      if (result == VK_SUCCESS && fd >= -1) {
+-        producer_completed = fd == -1;
+-        if (fd >= 0)
+-          fence.Adopt(base::ScopedFD(fd));
+-      } else {
+-        LOG(ERROR) << "OHOS software video: Vulkan sync export failed=" << result;
++    // SYNC_FD export may succeed with -1: the submitted signal is already
++    // complete. Preserve that proof instead of confusing it with an error.
++    VkSemaphoreGetFdInfoKHR info = {};
++    info.sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR;
++    info.semaphore = end_access_semaphore_;
++    info.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
++    int fd = -1;
++    const VkResult result = vkGetSemaphoreFdKHR(vk_device(), &info, &fd);
++    if (result == VK_SUCCESS && fd >= -1) {
++      producer_completed = fd == -1;
++      if (fd >= 0) {
++        fence.Adopt(base::ScopedFD(fd));
+       }
+-    } else
+-#endif
+-    {
+-      SemaphoreHandle semaphore_handle = vk_implementation()->GetSemaphoreHandle(
+-          vk_device(), end_access_semaphore_);
+-      fence = std::move(semaphore_handle).ToGpuFenceHandle();
+-      DLOG_IF(ERROR, fence.is_null()) << "Failed to convert the external semaphore to fence.";
++    } else {
++      LOG(ERROR) << "OHOS SkiaVkOzone: Vulkan sync export failed=" << result;
+     }
++#else
++    SemaphoreHandle semaphore_handle = vk_implementation()->GetSemaphoreHandle(
++        vk_device(), end_access_semaphore_);
++    fence = std::move(semaphore_handle).ToGpuFenceHandle();
++    DLOG_IF(ERROR, fence.is_null()) << "Failed to convert the external semaphore to fence.";
++#endif
+   }
+ 
+   ozone_backing()->EndAccess(readonly, OzoneImageBacking::AccessStream::kVulkan,
+diff --git a/gpu/vulkan/semaphore_handle.cc b/gpu/vulkan/semaphore_handle.cc
+index 4820d8f..0998605 100644
+--- a/gpu/vulkan/semaphore_handle.cc
++++ b/gpu/vulkan/semaphore_handle.cc
+@@ -39,7 +39,8 @@ SemaphoreHandle::SemaphoreHandle(gfx::GpuFenceHandle fence_handle) {
+   // https://fuchsia.dev/reference/fidl/fuchsia.ui.scenic.
+   Init(VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_ZIRCON_EVENT_BIT_FUCHSIA,
+        fence_handle.Release());
+-#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID)
++#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID) || \
++    BUILDFLAG(IS_OHOS)
+   Init(VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT_KHR,
+        fence_handle.Release());
+ #elif BUILDFLAG(IS_POSIX)
+@@ -64,7 +65,8 @@ gfx::GpuFenceHandle SemaphoreHandle::ToGpuFenceHandle() && {
+   // VkSemaphore, which can then be used to submit present work, see
+   // https://fuchsia.dev/reference/fidl/fuchsia.ui.scenic.
+   fence_handle.Adopt(TakeHandle());
+-#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID)
++#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID) || \
++    BUILDFLAG(IS_OHOS)
+   if (type_ == VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT_KHR) {
+     fence_handle.Adopt(TakeHandle());
+   } else {

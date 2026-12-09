@@ -1,0 +1,14 @@
+diff --git a/third_party/blink/renderer/modules/mediastream/user_media_processor.cc b/third_party/blink/renderer/modules/mediastream/user_media_processor.cc
+index d2d5ff7..cc9f0da 100644
+--- a/third_party/blink/renderer/modules/mediastream/user_media_processor.cc
++++ b/third_party/blink/renderer/modules/mediastream/user_media_processor.cc
+@@ -361,7 +361,8 @@ String ErrorCodeToString(MediaStreamRequestResult result) {
+   NOTREACHED();
+ }
+ 
+-#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_CHROMEOS) && !BUILDFLAG(IS_FUCHSIA)
++#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_CHROMEOS) && \
++    !BUILDFLAG(IS_FUCHSIA) && !BUILDFLAG(IS_OHOS)
+ // This only applies to user media requests.
+ bool ShouldDeferDeviceSettingsSelection(
+     UserMediaRequestType request_type,

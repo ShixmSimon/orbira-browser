@@ -1,0 +1,225 @@
+diff --git a/components/viz/host/gpu_client.cc b/components/viz/host/gpu_client.cc
+index ad05b4c..6395f4b 100644
+--- a/components/viz/host/gpu_client.cc
++++ b/components/viz/host/gpu_client.cc
+@@ -11,6 +11,7 @@
+ #include "base/numerics/checked_math.h"
+ #include "base/task/single_thread_task_runner.h"
+ #include "base/time/time.h"
++#include "build/build_config.h"
+ #include "components/viz/host/gpu_host_impl.h"
+ #include "gpu/config/gpu_finch_features.h"
+ #include "gpu/ipc/client/gpu_channel_host.h"
+@@ -317,6 +318,12 @@ void GpuClient::SetEstablishGpuChannelCallbackForTesting(
+ void GpuClient::CreateVideoEncodeAcceleratorProvider(
+     mojo::PendingReceiver<media::mojom::VideoEncodeAcceleratorProvider>
+         vea_provider_receiver) {
++#if BUILDFLAG(IS_OHOS)
++  if (delegate_->TryCreateVideoEncodeAcceleratorProvider(
++          vea_provider_receiver)) {
++    return;
++  }
++#endif
+   if (auto* gpu_host = delegate_->EnsureGpuHost()) {
+     gpu_host->gpu_service()->CreateVideoEncodeAcceleratorProvider(
+         std::move(vea_provider_receiver));
+diff --git a/components/viz/host/gpu_client_delegate.h b/components/viz/host/gpu_client_delegate.h
+index 473b3c6..641daf2 100644
+--- a/components/viz/host/gpu_client_delegate.h
++++ b/components/viz/host/gpu_client_delegate.h
+@@ -5,6 +5,16 @@
+ #ifndef COMPONENTS_VIZ_HOST_GPU_CLIENT_DELEGATE_H_
+ #define COMPONENTS_VIZ_HOST_GPU_CLIENT_DELEGATE_H_
+ 
++#include "build/build_config.h"
++
++#if BUILDFLAG(IS_OHOS)
++#include "mojo/public/cpp/bindings/pending_receiver.h"
++
++namespace media::mojom {
++class VideoEncodeAcceleratorProvider;
++}  // namespace media::mojom
++#endif
++
+ namespace viz {
+ 
+ class GpuHostImpl;
+@@ -19,6 +29,16 @@ class GpuClientDelegate {
+   // Returns the current instance of GpuHostImpl. If GPU service is not running,
+   // tries to launch it. If the launch is unsuccessful, returns nullptr.
+   virtual GpuHostImpl* EnsureGpuHost() = 0;
++
++#if BUILDFLAG(IS_OHOS)
++  // Allows phone-fork browser builds to serve VideoEncodeAcceleratorProvider
++  // outside the GPU child process where AVCodecKit is unavailable.
++  virtual bool TryCreateVideoEncodeAcceleratorProvider(
++      mojo::PendingReceiver<media::mojom::VideoEncodeAcceleratorProvider>&
++          vea_provider_receiver) {
++    return false;
++  }
++#endif
+ };
+ 
+ }  // namespace viz
+diff --git a/content/browser/gpu/browser_gpu_client_delegate.cc b/content/browser/gpu/browser_gpu_client_delegate.cc
+index a39c3b1..ca8fbcb 100644
+--- a/content/browser/gpu/browser_gpu_client_delegate.cc
++++ b/content/browser/gpu/browser_gpu_client_delegate.cc
+@@ -4,8 +4,15 @@
+ 
+ #include "content/browser/gpu/browser_gpu_client_delegate.h"
+ 
++#include "build/build_config.h"
+ #include "content/browser/gpu/gpu_process_host.h"
+ 
++#if BUILDFLAG(IS_OHOS)
++#include "base/command_line.h"
++#include "base/process/fork_server_ohos.h"
++#include "media/mojo/services/ohos_browser_media_client.h"
++#endif
++
+ namespace content {
+ 
+ BrowserGpuClientDelegate::BrowserGpuClientDelegate() = default;
+@@ -18,4 +25,19 @@ viz::GpuHostImpl* BrowserGpuClientDelegate::EnsureGpuHost() {
+   return nullptr;
+ }
+ 
++#if BUILDFLAG(IS_OHOS)
++bool BrowserGpuClientDelegate::TryCreateVideoEncodeAcceleratorProvider(
++    mojo::PendingReceiver<media::mojom::VideoEncodeAcceleratorProvider>&
++        vea_provider_receiver) {
++  const auto* command_line = base::CommandLine::ForCurrentProcess();
++  if (command_line->HasSwitch(base::internal::kOhosPhoneFork) &&
++      !command_line->HasSwitch("in-process-gpu")) {
++    media::BindOhosBrowserVideoEncodeAcceleratorProvider(
++        std::move(vea_provider_receiver));
++    return true;
++  }
++  return false;
++}
++#endif
++
+ }  // namespace content
+diff --git a/content/browser/gpu/browser_gpu_client_delegate.h b/content/browser/gpu/browser_gpu_client_delegate.h
+index 013cb44..2da4444 100644
+--- a/content/browser/gpu/browser_gpu_client_delegate.h
++++ b/content/browser/gpu/browser_gpu_client_delegate.h
+@@ -5,6 +5,7 @@
+ #ifndef CONTENT_BROWSER_GPU_BROWSER_GPU_CLIENT_DELEGATE_H_
+ #define CONTENT_BROWSER_GPU_BROWSER_GPU_CLIENT_DELEGATE_H_
+ 
++#include "build/build_config.h"
+ #include "components/viz/host/gpu_client_delegate.h"
+ 
+ namespace content {
+@@ -20,6 +21,11 @@ class BrowserGpuClientDelegate : public viz::GpuClientDelegate {
+ 
+   // GpuClientDelegate:
+   viz::GpuHostImpl* EnsureGpuHost() override;
++#if BUILDFLAG(IS_OHOS)
++  bool TryCreateVideoEncodeAcceleratorProvider(
++      mojo::PendingReceiver<media::mojom::VideoEncodeAcceleratorProvider>&
++          vea_provider_receiver) override;
++#endif
+ };
+ 
+ }  // namespace content
+diff --git a/content/browser/media/media_service.cc b/content/browser/media/media_service.cc
+index 06f035b..ca3ab23 100644
+--- a/content/browser/media/media_service.cc
++++ b/content/browser/media/media_service.cc
+@@ -31,6 +31,7 @@
+ #include "base/threading/sequence_bound.h"
+ #include "content/browser/gpu/browser_gpu_channel_host_factory.h"
+ #include "gpu/command_buffer/client/shared_image_interface.h"
++#include "gpu/config/gpu_driver_bug_workarounds.h"
+ #include "media/mojo/services/media_service.h"
+ #include "media/mojo/services/ohos_browser_media_client.h"
+ #endif
+@@ -68,20 +69,29 @@ media::mojom::MediaService& GetMediaService() {
+           media::CreateOhosBrowserMediaClient(
+               base::BindPostTaskToCurrentDefault(base::BindRepeating(
+                   [](base::OnceCallback<void(
+-                         scoped_refptr<gpu::SharedImageInterface>)> done) {
++                         scoped_refptr<gpu::SharedImageInterface>,
++                         gpu::GpuDriverBugWorkarounds)> done) {
+                     auto* factory = BrowserGpuChannelHostFactory::instance();
+                     if (!factory) {
+-                      std::move(done).Run(nullptr);
++                      std::move(done).Run(nullptr,
++                                          gpu::GpuDriverBugWorkarounds());
+                       return;
+                     }
+                     factory->EstablishGpuChannel(base::BindOnce(
+                         [](base::OnceCallback<void(
+-                               scoped_refptr<gpu::SharedImageInterface>)> done,
++                               scoped_refptr<gpu::SharedImageInterface>,
++                               gpu::GpuDriverBugWorkarounds)> done,
+                            scoped_refptr<gpu::GpuChannelHost> channel) {
++                          if (!channel) {
++                            std::move(done).Run(
++                                nullptr, gpu::GpuDriverBugWorkarounds());
++                            return;
++                          }
+                           std::move(done).Run(
+-                              channel
+-                                  ? channel->CreateClientSharedImageInterface()
+-                                  : nullptr);
++                              channel->CreateClientSharedImageInterface(),
++                              gpu::GpuDriverBugWorkarounds(
++                                  channel->gpu_feature_info()
++                                      .enabled_gpu_driver_bug_workarounds));
+                         },
+                         std::move(done)));
+                   }))),
+diff --git a/media/filters/dav1d_video_decoder.cc b/media/filters/dav1d_video_decoder.cc
+index f660fdd..802b8a6 100644
+--- a/media/filters/dav1d_video_decoder.cc
++++ b/media/filters/dav1d_video_decoder.cc
+@@ -10,6 +10,7 @@
+ #include <utility>
+ 
+ #include "base/bits.h"
++#include "base/feature_list.h"
+ #include "base/functional/bind.h"
+ #include "base/functional/callback.h"
+ #include "base/functional/callback_helpers.h"
+@@ -34,6 +35,12 @@ extern "C" {
+ 
+ namespace media {
+ 
++#if BUILDFLAG(IS_OHOS)
++BASE_FEATURE(kOhosAv1DisableFilmGrainOnHighRes,
++             "OhosAv1DisableFilmGrainOnHighRes",
++             base::FEATURE_DISABLED_BY_DEFAULT);
++#endif
++
+ #if !BUILDFLAG(IS_OHOS)
+ static void GetDecoderThreadCounts(const int coded_height,
+                                    int* tile_threads,
+@@ -308,11 +315,11 @@ void Dav1dVideoDecoder::Initialize(const VideoDecoderConfig& config,
+     // Allow deeper frame-level parallelism on 1440p/4K AV1 software decode.
+     s.max_frame_delay = std::min(s.n_threads, 5);
+   }
+-  if (high_spec_av1) {
+-    // Skip CPU film-grain synthesis on 1440p/4K software AV1 to save 15-30% CPU.
++  if (high_spec_av1 &&
++      base::FeatureList::IsEnabled(kOhosAv1DisableFilmGrainOnHighRes)) {
++    // Skip CPU film-grain synthesis on >= 1440p AV1 only when opted in.
+     s.apply_grain = 0;
+   }
+-  ohos_perf_hint_.SetActive(high_spec_av1);
+ #else
+   // Compute the ideal thread count values. We'll then clamp these based on the
+   // maximum number of recommended threads (using number of processors, etc).
+@@ -354,6 +361,9 @@ void Dav1dVideoDecoder::Initialize(const VideoDecoderConfig& config,
+     }
+     dav1d_decoder_.reset(decoder);
+   }
++#if BUILDFLAG(IS_OHOS)
++  ohos_perf_hint_.SetActive(high_spec_av1);
++#endif
+ 
+   config_ = config;
+   state_ = DecoderState::kNormal;

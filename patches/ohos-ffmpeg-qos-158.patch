@@ -1,0 +1,102 @@
+diff --git a/libavcodec/pthread_frame.c b/libavcodec/pthread_frame.c
+index 5ec9a8a..5334cec 100644
+--- a/libavcodec/pthread_frame.c
++++ b/libavcodec/pthread_frame.c
+@@ -24,6 +24,36 @@
+ 
+ #include <stdatomic.h>
+ 
++#if defined(__OHOS__) || defined(OS_OHOS)
++#include <dlfcn.h>
++#include <pthread.h>
++#include <string.h>
++
++typedef int (*ff_frame_ohos_set_qos_fn)(int);
++static pthread_once_t ff_frame_ohos_qos_once = PTHREAD_ONCE_INIT;
++static ff_frame_ohos_set_qos_fn ff_frame_ohos_set_qos = NULL;
++
++static void ff_frame_ohos_resolve_qos(void) {
++    void *handle = dlopen("libqos.so", RTLD_LAZY | RTLD_LOCAL);
++    if (!handle) {
++        handle = dlopen("libqos.z.so", RTLD_LAZY | RTLD_LOCAL);
++    }
++    if (handle) {
++        void *sym = dlsym(handle, "OH_QoS_SetThreadQoS");
++        if (sym) {
++            memcpy(&ff_frame_ohos_set_qos, &sym, sizeof(ff_frame_ohos_set_qos));
++        }
++    }
++}
++
++static void ff_frame_ohos_apply_worker_qos(void) {
++    pthread_once(&ff_frame_ohos_qos_once, ff_frame_ohos_resolve_qos);
++    if (ff_frame_ohos_set_qos) {
++        ff_frame_ohos_set_qos(5); /* QOS_USER_INTERACTIVE */
++    }
++}
++#endif
++
+ #include "avcodec.h"
+ #include "avcodec_internal.h"
+ #include "codec_internal.h"
+@@ -245,6 +275,9 @@ static attribute_align_arg void *frame_worker_thread(void *arg)
+     const FFCodec *codec = ffcodec(avctx->codec);
+ 
+     thread_set_name(p);
++#if defined(__OHOS__) || defined(OS_OHOS)
++    ff_frame_ohos_apply_worker_qos();
++#endif
+ 
+     pthread_mutex_lock(&p->mutex);
+     while (1) {
+diff --git a/libavutil/slicethread.c b/libavutil/slicethread.c
+index 60f0f8e..d55146d 100644
+--- a/libavutil/slicethread.c
++++ b/libavutil/slicethread.c
+@@ -28,6 +28,36 @@
+ 
+ #if HAVE_PTHREADS || HAVE_W32THREADS || HAVE_OS2THREADS
+ 
++#if defined(__OHOS__) || defined(OS_OHOS)
++#include <dlfcn.h>
++#include <pthread.h>
++#include <string.h>
++
++typedef int (*ff_slice_ohos_set_qos_fn)(int);
++static pthread_once_t ff_slice_ohos_qos_once = PTHREAD_ONCE_INIT;
++static ff_slice_ohos_set_qos_fn ff_slice_ohos_set_qos = NULL;
++
++static void ff_slice_ohos_resolve_qos(void) {
++    void *handle = dlopen("libqos.so", RTLD_LAZY | RTLD_LOCAL);
++    if (!handle) {
++        handle = dlopen("libqos.z.so", RTLD_LAZY | RTLD_LOCAL);
++    }
++    if (handle) {
++        void *sym = dlsym(handle, "OH_QoS_SetThreadQoS");
++        if (sym) {
++            memcpy(&ff_slice_ohos_set_qos, &sym, sizeof(ff_slice_ohos_set_qos));
++        }
++    }
++}
++
++static void ff_slice_ohos_apply_worker_qos(void) {
++    pthread_once(&ff_slice_ohos_qos_once, ff_slice_ohos_resolve_qos);
++    if (ff_slice_ohos_set_qos) {
++        ff_slice_ohos_set_qos(5); /* QOS_USER_INTERACTIVE */
++    }
++}
++#endif
++
+ typedef struct WorkerContext {
+     AVSliceThread   *ctx;
+     pthread_mutex_t mutex;
+@@ -88,6 +118,9 @@ static void *attribute_align_arg thread_worker(void *v)
+ {
+     WorkerContext *w = v;
+     AVSliceThread *ctx = w->ctx;
++#if defined(__OHOS__) || defined(OS_OHOS)
++    ff_slice_ohos_apply_worker_qos();
++#endif
+ 
+     pthread_mutex_lock(&w->mutex);
+     pthread_cond_signal(&w->cond);

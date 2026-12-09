@@ -1,0 +1,47 @@
+diff --git a/content/browser/media/system_media_controls/system_media_controls_notifier.cc b/content/browser/media/system_media_controls/system_media_controls_notifier.cc
+index 4c7ee8f..7b52c3b 100644
+--- a/content/browser/media/system_media_controls/system_media_controls_notifier.cc
++++ b/content/browser/media/system_media_controls/system_media_controls_notifier.cc
+@@ -97,6 +97,8 @@ void SystemMediaControlsNotifier::MediaSessionInfoChanged(
+     icon_update_timer_.Stop();
+     delayed_icon_update_ = std::nullopt;
+     system_media_controls_->ClearThumbnail();
++  } else if (delayed_icon_update_ && !icon_update_timer_.IsRunning()) {
++    UpdateIcon();
+   }
+ #endif
+   if (session_info_ptr_) {
+@@ -179,14 +181,14 @@ void SystemMediaControlsNotifier::MediaControllerImageChanged(
+   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+ 
+ #if BUILDFLAG(IS_OHOS)
+-  if (session_info_ptr_ && !session_info_ptr_->hide_metadata) {
+-    system_media_controls_->SetThumbnail(bitmap);
+-  } else {
++  if (session_info_ptr_ && session_info_ptr_->hide_metadata) {
++    icon_update_timer_.Stop();
++    delayed_icon_update_ = std::nullopt;
+     system_media_controls_->ClearThumbnail();
++    return;
+   }
+-#else
+-  DebounceIconUpdate(bitmap);
+ #endif
++  DebounceIconUpdate(bitmap);
+ }
+ 
+ void SystemMediaControlsNotifier::MediaSessionPositionChanged(
+@@ -342,7 +344,12 @@ void SystemMediaControlsNotifier::UpdateIcon() {
+   CHECK(delayed_icon_update_);
+ 
+ #if BUILDFLAG(IS_OHOS)
+-  if (!session_info_ptr_ || session_info_ptr_->hide_metadata) {
++  if (!session_info_ptr_) {
++    // Session info and artwork arrive on independent Mojo pipes; hold the
++    // debounced bitmap until MediaSessionInfoChanged reveals `hide_metadata`.
++    return;
++  }
++  if (session_info_ptr_->hide_metadata) {
+     system_media_controls_->ClearThumbnail();
+   } else {
+     system_media_controls_->SetThumbnail(*delayed_icon_update_);

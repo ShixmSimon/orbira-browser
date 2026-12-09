@@ -1,0 +1,16 @@
+diff --git a/modules/desktop_capture/BUILD.gn b/modules/desktop_capture/BUILD.gn
+index 1269f7e..590e0c7 100644
+--- a/modules/desktop_capture/BUILD.gn
++++ b/modules/desktop_capture/BUILD.gn
+@@ -754,7 +754,10 @@ rtc_library("desktop_capture") {
+       "//third_party/webrtc/modules/desktop_capture/screen_capturer_ohos.cc",
+       "mouse_cursor_monitor_null.cc",
+     ]
+-    libs = [
++    if (!defined(libs)) {
++      libs = []
++    }
++    libs += [
+       "native_avscreen_capture",
+       "native_buffer",
+       "native_display_manager",

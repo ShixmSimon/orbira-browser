@@ -1,0 +1,270 @@
+diff --git a/components/viz/service/display_embedder/skia_output_device_vulkan.cc b/components/viz/service/display_embedder/skia_output_device_vulkan.cc
+index 95999c4..2800806 100644
+--- a/components/viz/service/display_embedder/skia_output_device_vulkan.cc
++++ b/components/viz/service/display_embedder/skia_output_device_vulkan.cc
+@@ -427,6 +427,7 @@ bool SkiaOutputDeviceVulkan::Initialize() {
+   // channel, not the two alpha bits in an HDR-capable 10-bit swapchain.
+   const bool alpha_window =
+       requires_alpha_ || ui::IsOhosAnchoredWindow(surface_handle_);
++  vulkan_surface->SetOhosRequiresAlpha(alpha_window);
+   output_color_ = alpha_window ? ui::OhosOutputColor{}
+                                : ui::GetOhosRequestedOutputColor();
+   if (output_color_.mode == ui::OhosOutputMode::kHdr10 &&
+@@ -508,6 +509,10 @@ bool SkiaOutputDeviceVulkan::Initialize() {
+   // TODO(crbug.com/40711137): use hardware orientation mode for vulkan,
+   if (features::IsUsingVulkan())
+     capabilities_.orientation_mode = OutputSurface::OrientationMode::kLogic;
++#elif BUILDFLAG(IS_OHOS)
++  // Align with Android and SkiaOutputDeviceOhosPhoneVulkan to avoid blank or
++  // misoriented swapchains on landscape/rotated HarmonyOS displays.
++  capabilities_.orientation_mode = OutputSurface::OrientationMode::kLogic;
+ #endif
+   capabilities_.damage_area_from_skia_output_device = true;
+ 
+diff --git a/gpu/command_buffer/service/shared_context_state.cc b/gpu/command_buffer/service/shared_context_state.cc
+index ff91c8e..771d5b5 100644
+--- a/gpu/command_buffer/service/shared_context_state.cc
++++ b/gpu/command_buffer/service/shared_context_state.cc
+@@ -108,7 +108,7 @@ static constexpr size_t kInitialScratchDeserializationBufferSize = 1024;
+ 
+ size_t MaxNumSkSurface() {
+   static constexpr size_t kNormalMaxNumSkSurface = 16;
+-#if BUILDFLAG(IS_ANDROID)
++#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_OHOS)
+   static constexpr size_t kLowEndMaxNumSkSurface = 4;
+   if (base::SysInfo::IsLowEndDevice()) {
+     return kLowEndMaxNumSkSurface;
+diff --git a/gpu/ipc/service/gpu_init.cc b/gpu/ipc/service/gpu_init.cc
+index 0f63106..6556ebd 100644
+--- a/gpu/ipc/service/gpu_init.cc
++++ b/gpu/ipc/service/gpu_init.cc
+@@ -524,8 +524,10 @@ bool GpuInitLegacy::InitializeAndStartSandbox(
+   // SwiftShader needs to wait until creating a context.
+   bool needs_more_info = true;
+ #if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_CASTOS)
++#if !BUILDFLAG(IS_OHOS)
+   needs_more_info = false;
+   CollectBasicGraphicsInfo(command_line, &gpu_info_);
++#endif  // !BUILDFLAG(IS_OHOS)
+ 
+   // Set keys for crash logging based on preliminary gpu info, in case we
+   // crash during feature collection.
+@@ -1230,8 +1232,10 @@ void GpuInitLegacy::InitializeInProcess(base::CommandLine* command_line,
+   bool needs_more_info = true;
+ 
+ #if !BUILDFLAG(IS_CASTOS) && !BUILDFLAG(IS_CAST_ANDROID)
++#if !BUILDFLAG(IS_OHOS)
+   needs_more_info = false;
+   CollectBasicGraphicsInfo(command_line, &gpu_info_);
++#endif  // !BUILDFLAG(IS_OHOS)
+ #if defined(SUBPIXEL_FONT_RENDERING_DISABLED)
+   gpu_info_.subpixel_font_rendering = false;
+ #else
+@@ -1271,6 +1275,9 @@ void GpuInitLegacy::InitializeInProcess(base::CommandLine* command_line,
+     CollectContextGraphicsInfo(&gpu_info_);
+     gpu_feature_info_ = ComputeGpuFeatureInfo(gpu_info_, gpu_preferences_,
+                                               command_line, nullptr);
++#if BUILDFLAG(IS_OHOS)
++    OhosDisableGpuRasterizationWithoutFences(&gpu_feature_info_);
++#endif
+     gl_use_swiftshader_ = EnableSwiftShaderIfNeeded(
+         command_line, gpu_feature_info_,
+         gpu_preferences_.disable_software_rasterizer, false);
+@@ -1488,7 +1495,7 @@ bool GpuInitLegacy::InitializeDawn() {
+     return false;
+   }
+ 
+-#if BUILDFLAG(IS_ANDROID)
++#if BUILDFLAG(IS_ANDROID) || (BUILDFLAG(IS_OHOS) && BUILDFLAG(ENABLE_VULKAN))
+   auto validate_adapter_fn = [this](wgpu::BackendType backend_type,
+                                     wgpu::Adapter adapter) {
+     if (backend_type == wgpu::BackendType::Vulkan) {
+@@ -1521,7 +1528,7 @@ bool GpuInitLegacy::InitializeDawn() {
+   };
+ #else
+   auto validate_adapter_fn = DawnContextProvider::DefaultValidateAdapterFn;
+-#endif  // BUILDFLAG(IS_ANDROID)
++#endif  // BUILDFLAG(IS_ANDROID) || (BUILDFLAG(IS_OHOS) && BUILDFLAG(ENABLE_VULKAN))
+ 
+   static BASE_FEATURE(kGraphiteDawnReportWorkerTaskProgressToWatchdog,
+                       base::FEATURE_ENABLED_BY_DEFAULT);
+@@ -1619,10 +1626,10 @@ bool GpuInitLegacy::InitializeVulkan() {
+   // Limit the use of Vulkan's vendorID and deviceID to Android.
+   // This is because other platforms, for example, Linux, collect such
+   // information somewhere else and we don't want to overwrite it.
+-#if BUILDFLAG(IS_ANDROID)
++#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_OHOS)
+   gpu_info_.gpu.vendor_id = device_properties.vendor_id;
+   gpu_info_.gpu.device_id = device_properties.device_id;
+-#endif  // BUILDFLAG(IS_ANDROID)
++#endif  // BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_OHOS)
+ 
+   return true;
+ #else   // !BUILDFLAG(ENABLE_VULKAN)
+diff --git a/gpu/vulkan/vulkan_surface.cc b/gpu/vulkan/vulkan_surface.cc
+index ff2114a..690616d 100644
+--- a/gpu/vulkan/vulkan_surface.cc
++++ b/gpu/vulkan/vulkan_surface.cc
+@@ -199,7 +199,11 @@ bool VulkanSurface::Initialize(VulkanDeviceQueue* device_queue,
+   constexpr auto kRequiredUsageFlags =
+       VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+   constexpr auto kOptionalUsageFlags =
+-      VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
++      VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT
++#if BUILDFLAG(IS_OHOS)
++      | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT
++#endif
++      ;
+   if ((surface_caps.supportedUsageFlags & kRequiredUsageFlags) !=
+       kRequiredUsageFlags) {
+     DLOG(ERROR) << "Vulkan surface doesn't support necessary usage. "
+@@ -249,6 +253,9 @@ void VulkanSurface::Destroy() {
+   }
+   vkDestroySurfaceKHR(vk_instance_, surface_, nullptr);
+   surface_ = VK_NULL_HANDLE;
++#if BUILDFLAG(IS_OHOS)
++  native_window_release_.RunAndReset();
++#endif
+ }
+ 
+ gfx::SwapResult VulkanSurface::SwapBuffers(
+@@ -336,6 +343,24 @@ bool VulkanSurface::CreateSwapChain(const gfx::Size& size,
+     }
+   }
+ 
++#if BUILDFLAG(IS_OHOS)
++  if (surface_caps.maxImageExtent.width > 0 &&
++      surface_caps.maxImageExtent.height > 0) {
++    const uint32_t min_w = std::max(surface_caps.minImageExtent.width, 1u);
++    const uint32_t min_h = std::max(surface_caps.minImageExtent.height, 1u);
++    image_size.set_width(std::clamp(
++        static_cast<uint32_t>(image_size.width()), min_w,
++        std::max(min_w, surface_caps.maxImageExtent.width)));
++    image_size.set_height(std::clamp(
++        static_cast<uint32_t>(image_size.height()), min_h,
++        std::max(min_h, surface_caps.maxImageExtent.height)));
++  }
++  if (image_size.IsEmpty()) {
++    LOG(ERROR) << "VulkanSurface::CreateSwapChain: empty image_size";
++    return false;
++  }
++#endif
++
+   DCHECK_GE(static_cast<uint32_t>(image_size.width()),
+             surface_caps.minImageExtent.width);
+   DCHECK_GE(static_cast<uint32_t>(image_size.height()),
+@@ -364,12 +389,29 @@ bool VulkanSurface::CreateSwapChain(const gfx::Size& size,
+   image_size_ = image_size;
+   transform_ = transform;
+ 
++#if BUILDFLAG(IS_OHOS)
++  const VkCompositeAlphaFlagBitsKHR kAlphaCompositeAlphaBits[] = {
++      VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR,
++      VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR,
++      VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR,
++      VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
++  };
++  const VkCompositeAlphaFlagBitsKHR kOpaqueCompositeAlphaBits[] = {
++      VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
++      VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR,
++      VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR,
++      VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR,
++  };
++  const auto& kCompositeAlphaBits =
++      requires_alpha_ ? kAlphaCompositeAlphaBits : kOpaqueCompositeAlphaBits;
++#else
+   const VkCompositeAlphaFlagBitsKHR kCompositeAlphaBits[] = {
+       VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR,
+       VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR,
+       VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR,
+       VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR,
+   };
++#endif
+ 
+   for (auto composite_alpha_bit : kCompositeAlphaBits) {
+     if (surface_caps.supportedCompositeAlpha & composite_alpha_bit) {
+@@ -382,6 +424,9 @@ bool VulkanSurface::CreateSwapChain(const gfx::Size& size,
+       std::make_unique<VulkanSwapChain>(acquire_next_image_timeout_ns_);
+   // Create swap chain.
+   auto min_image_count = std::max(surface_caps.minImageCount, kMinImageCount);
++  if (surface_caps.maxImageCount > 0) {
++    min_image_count = std::min(min_image_count, surface_caps.maxImageCount);
++  }
+   if (!swap_chain->Initialize(device_queue_, surface_, surface_format_,
+                               image_size_, min_image_count, image_usage_flags_,
+                               vk_transform, composite_alpha_,
+diff --git a/gpu/vulkan/vulkan_surface.h b/gpu/vulkan/vulkan_surface.h
+index 5dd1ed5..ad58776 100644
+--- a/gpu/vulkan/vulkan_surface.h
++++ b/gpu/vulkan/vulkan_surface.h
+@@ -10,6 +10,9 @@
+ 
+ #include "base/component_export.h"
+ #include "base/functional/callback.h"
++#if BUILDFLAG(IS_OHOS)
++#include "base/functional/callback_helpers.h"
++#endif
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/weak_ptr.h"
+ #include "build/build_config.h"
+@@ -63,6 +66,12 @@ class COMPONENT_EXPORT(VULKAN) VulkanSurface {
+   // Stage a supported color-space change. Reshape retires the old swapchain
+   // through its normal fence-based lifetime path before presenting new pixels.
+   bool SetOhosColorSpace(VkColorSpaceKHR color_space);
++  void SetOhosRequiresAlpha(bool requires_alpha) {
++    requires_alpha_ = requires_alpha;
++  }
++  void SetOhosWindowRelease(base::OnceClosure release) {
++    native_window_release_.ReplaceClosure(std::move(release));
++  }
+ #endif
+   bool SetHdrMetadata(const VkHdrMetadataEXT& metadata) {
+     hdr_metadata_ = metadata;
+@@ -123,6 +132,10 @@ class COMPONENT_EXPORT(VULKAN) VulkanSurface {
+   VkSurfaceFormatKHR surface_format_ = {};
+   bool surface_format_dirty_ = false;
+   std::optional<VkHdrMetadataEXT> hdr_metadata_;
++#if BUILDFLAG(IS_OHOS)
++  bool requires_alpha_ = false;
++  base::ScopedClosureRunner native_window_release_;
++#endif
+   raw_ptr<VulkanDeviceQueue> device_queue_ = nullptr;
+   const uint64_t acquire_next_image_timeout_ns_;
+   std::unique_ptr<gfx::VSyncProvider> vsync_provider_;
+diff --git a/gpu/vulkan/vulkan_util.cc b/gpu/vulkan/vulkan_util.cc
+index 2866529..f6a3105 100644
+--- a/gpu/vulkan/vulkan_util.cc
++++ b/gpu/vulkan/vulkan_util.cc
+@@ -172,8 +172,8 @@ bool CheckVulkanCompatibilities(
+     const VulkanPhysicalDeviceProperties& device_properties,
+     const GPUInfo& gpu_info) {
+ // Android uses AHB and SyncFD for interop. They are imported into GL with other
+-// API.
+-#if !BUILDFLAG(IS_ANDROID)
++// API. OHOS uses OH_NativeBuffer and SyncFD through OzoneImageBacking.
++#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_OHOS)
+ #if BUILDFLAG(IS_WIN)
+   constexpr char kMemoryObjectExtension[] = "GL_EXT_memory_object_win32";
+   constexpr char kSemaphoreExtension[] = "GL_EXT_semaphore_win32";
+@@ -198,7 +198,7 @@ bool CheckVulkanCompatibilities(
+       return false;
+     }
+   }
+-#endif  // !BUILDFLAG(IS_ANDROID)
++#endif  // !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_OHOS)
+ 
+   return features::CheckVulkanCompatibilities(device_properties);
+ }
+diff --git a/skia/BUILD.gn b/skia/BUILD.gn
+index d0eb174..ffa0052 100644
+--- a/skia/BUILD.gn
++++ b/skia/BUILD.gn
+@@ -226,6 +226,8 @@ config("skia_library_config") {
+       # starts up, depending on the actual device memory).
+       "SK_DEFAULT_FONT_CACHE_LIMIT=1048576",  # 1024 * 1024
+     ]
++  } else if (is_ohos) {
++    defines += [ "SK_DEFAULT_FONT_CACHE_LIMIT=4194304" ]  # 4 * 1024 * 1024
+   } else {
+     defines += [ "SK_DEFAULT_FONT_CACHE_LIMIT=20971520" ]  # 20 * 1024 * 1024
+   }

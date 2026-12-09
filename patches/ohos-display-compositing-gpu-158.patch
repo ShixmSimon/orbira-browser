@@ -1,0 +1,360 @@
+diff --git a/components/viz/service/display_embedder/skia_output_device_vulkan.cc b/components/viz/service/display_embedder/skia_output_device_vulkan.cc
+index 2800806..0a71013 100644
+--- a/components/viz/service/display_embedder/skia_output_device_vulkan.cc
++++ b/components/viz/service/display_embedder/skia_output_device_vulkan.cc
+@@ -152,6 +152,27 @@ bool SkiaOutputDeviceVulkan::Reshape(const ReshapeParams& params) {
+   if (!vulkan_surface_)
+     return false;
+ #if BUILDFLAG(IS_OHOS)
++  const auto current = ui::IsOhosGpuChildProcess()
++                           ? ui::GetOhosGpuChildSurface(surface_handle_)
++                           : ui::GetOhosNativeSurface(surface_handle_);
++  if (!current || !current->window) {
++    return false;
++  }
++  if (vulkan_surface_->ohos_native_window() &&
++      current->window != vulkan_surface_->ohos_native_window()) {
++    DCHECK(!scoped_write_);
++    for (const auto& sk_surface_size_pair : sk_surface_size_pairs_) {
++      memory_type_tracker_->TrackMemFree(sk_surface_size_pair.bytes_allocated);
++    }
++    sk_surface_size_pairs_.clear();
++    damage_of_images_.clear();
++    auto* fence_helper = context_provider_->GetDeviceQueue()->GetFenceHelper();
++    fence_helper->EnqueueVulkanObjectCleanupForSubmittedWork(
++        std::move(vulkan_surface_));
++    if (!Initialize()) {
++      return false;
++    }
++  }
+   if (params.ohos_output_color && *params.ohos_output_color != output_color_) {
+     const auto color = *params.ohos_output_color;
+     if (!ui::ValidOhosOutputColor(color) ||
+@@ -202,7 +223,11 @@ bool SkiaOutputDeviceVulkan::Reshape(const ReshapeParams& params) {
+ 
+   const bool result = RecreateSwapChain(params.image_info, params.transform);
+ #if BUILDFLAG(IS_OHOS)
+-  if (!result && output_color_.mode != ui::OhosOutputMode::kSdr8)
++  const auto live_surface = ui::IsOhosGpuChildProcess()
++                                ? ui::GetOhosGpuChildSurface(surface_handle_)
++                                : ui::GetOhosNativeSurface(surface_handle_);
++  if (!result && output_color_.mode != ui::OhosOutputMode::kSdr8 &&
++      live_surface && live_surface->window == vulkan_surface_->ohos_native_window())
+     OhosColorFailure("WSI reshape");
+   if (result && !capabilities_published_ && !requires_alpha_ &&
+       !ui::IsOhosAnchoredWindow(surface_handle_) &&
+@@ -411,36 +436,42 @@ bool SkiaOutputDeviceVulkan::Initialize() {
+ #else
+   accelerated_widget = surface_handle_;
+ #endif
+-  auto vulkan_surface =
+-      context_provider_->GetVulkanImplementation()->CreateViewSurface(
+-          accelerated_widget);
+-  if (!vulkan_surface) [[unlikely]] {
+-    LOG(ERROR) << "Failed to create vulkan surface.";
+-    return false;
+-  }
+   auto* queue = context_provider_->GetDeviceQueue();
++  std::unique_ptr<gpu::VulkanSurface> vulkan_surface;
+   bool result = false;
+ #if BUILDFLAG(IS_OHOS)
+-  // Popup transparency is known by the platform window before Viz sees its
+-  // first render pass. RendererSettings alone can still say opaque here.
+-  // Match the EGL path: rounded corners and shadows need an 8-bit alpha
+-  // channel, not the two alpha bits in an HDR-capable 10-bit swapchain.
+   const bool alpha_window =
+       requires_alpha_ || ui::IsOhosAnchoredWindow(surface_handle_);
+-  vulkan_surface->SetOhosRequiresAlpha(alpha_window);
+-  output_color_ = alpha_window ? ui::OhosOutputColor{}
+-                               : ui::GetOhosRequestedOutputColor();
+-  if (output_color_.mode == ui::OhosOutputMode::kHdr10 &&
+-      (!hdr_display_guard_.Validate() ||
+-       !queue->enabled_extensions().contains(
+-           VK_EXT_HDR_METADATA_EXTENSION_NAME))) {
+-    LOG(WARNING) << "OHOS Vulkan: HDR10 display/WSI metadata unavailable; SDR8";
+-    output_color_ = {};
+-  }
+-  hdr_capable_ = false;
+-  p3_capable_ = false;
+-  const auto requested_color = output_color_;
+-  if (output_color_.mode != ui::OhosOutputMode::kSdr8) {
++  ui::OhosOutputColor requested_color;
++  for (int attempt = 0; attempt < 2; ++attempt) {
++    vulkan_surface =
++        context_provider_->GetVulkanImplementation()->CreateViewSurface(
++            accelerated_widget);
++    if (!vulkan_surface) [[unlikely]] {
++      LOG(ERROR) << "Failed to create vulkan surface.";
++      return false;
++    }
++    // Popup transparency is known by the platform window before Viz sees its
++    // first render pass. RendererSettings alone can still say opaque here.
++    // Match the EGL path: rounded corners and shadows need an 8-bit alpha
++    // channel, not the two alpha bits in an HDR-capable 10-bit swapchain.
++    vulkan_surface->SetOhosRequiresAlpha(alpha_window);
++    output_color_ = alpha_window ? ui::OhosOutputColor{}
++                                 : ui::GetOhosRequestedOutputColor();
++    if (output_color_.mode == ui::OhosOutputMode::kHdr10 &&
++        (!hdr_display_guard_.Validate() ||
++         !queue->enabled_extensions().contains(
++             VK_EXT_HDR_METADATA_EXTENSION_NAME))) {
++      LOG(WARNING) << "OHOS Vulkan: HDR10 display/WSI metadata unavailable; SDR8";
++      output_color_ = {};
++    }
++    hdr_capable_ = false;
++    p3_capable_ = false;
++    requested_color = output_color_;
++    result = false;
++    if (output_color_.mode == ui::OhosOutputMode::kSdr8) {
++      break;
++    }
+     const VkColorSpaceKHR space =
+         output_color_.mode == ui::OhosOutputMode::kHdr10
+             ? VK_COLOR_SPACE_HDR10_ST2084_EXT
+@@ -470,8 +501,10 @@ bool SkiaOutputDeviceVulkan::Initialize() {
+       if (p3_capable_ && !vulkan_surface->SetOhosColorSpace(
+                               VK_COLOR_SPACE_SRGB_NONLINEAR_KHR)) {
+         vulkan_surface->Destroy();
++        vulkan_surface.reset();
++        p3_capable_ = false;
+         OhosColorFailure("WSI P3 probe could not restore SDR");
+-        return Initialize();
++        continue;
+       }
+       LOG(WARNING) << "OHOS Vulkan: native P3 SDR WSI pair=" << p3_capable_;
+     }
+@@ -481,9 +514,22 @@ bool SkiaOutputDeviceVulkan::Initialize() {
+     // context recreation; an unlaid-out popup is not a format failure.
+     if (!result) {
+       vulkan_surface->Destroy();
++      vulkan_surface.reset();
+       OhosColorFailure("WSI 10-bit/PQ format pair");
+-      return Initialize();  // Marker forces SDR8; exactly one bounded retry.
++      continue;
+     }
++    break;
++  }
++  if (!vulkan_surface) {
++    return false;
++  }
++#else
++  vulkan_surface =
++      context_provider_->GetVulkanImplementation()->CreateViewSurface(
++          accelerated_widget);
++  if (!vulkan_surface) [[unlikely]] {
++    LOG(ERROR) << "Failed to create vulkan surface.";
++    return false;
+   }
+ #endif
+   if (!result)
+diff --git a/components/viz/service/gl/gpu_service_impl.cc b/components/viz/service/gl/gpu_service_impl.cc
+index 8bfaca2..b5f4891 100644
+--- a/components/viz/service/gl/gpu_service_impl.cc
++++ b/components/viz/service/gl/gpu_service_impl.cc
+@@ -295,6 +295,9 @@ GpuServiceImpl::GpuServiceImpl(
+         !vulkan_context_provider_->InitializeGrContext(GrContextOptions())) {
+       LOG(ERROR) << "OHOS Vulkan: Skia cannot make a GrContext on this "
+                     "device, Skia goes on GL";
++      if (ui::IsOhosPhoneGpuChild()) {
++        ui::ReportOhosPhoneVulkanFailure();
++      }
+       vulkan_context_provider_ = nullptr;
+       gpu_preferences_.gr_context_type = gpu::GrContextType::kGL;
+       gpu_feature_info_.status_values[gpu::GPU_FEATURE_TYPE_VULKAN] =
+@@ -1296,6 +1299,9 @@ void GpuServiceImpl::LoseContextForTesting() {
+     return;
+   }
+   LOG(WARNING) << "GPU: losing the shared context on request";
++  if (!gpu_channel_manager_) {
++    return;
++  }
+   // A count of -1 means "the next one", and not synthetic: this is meant to
+   // be indistinguishable, from here on, from the driver having lost it.
+   gpu_channel_manager_->OnContextLost(/*context_lost_count=*/-1,
+diff --git a/content/browser/gpu/gpu_data_manager_impl_private.cc b/content/browser/gpu/gpu_data_manager_impl_private.cc
+index 611c475..d1028de 100644
+--- a/content/browser/gpu/gpu_data_manager_impl_private.cc
++++ b/content/browser/gpu/gpu_data_manager_impl_private.cc
+@@ -1373,10 +1373,10 @@ void GpuDataManagerImplPrivate::UpdateGpuPreferences(
+     // feature is disabled.
+     // TODO(crbug.com/511049071): add a dedicated
+     // HARDWARE_MODE_GRAPHITE_OR_VULKAN
+-#if !BUILDFLAG(IS_OHOS)
+     gpu_preferences->fallback_gr_context_types.push_back(
+         gpu::GrContextType::kVulkan);
+ 
++#if !BUILDFLAG(IS_OHOS)
+     // However, the browser process shouldn't fall back from HARDWARE_GRAPHITE
+     // to HARDWARE_VULKAN after a crash.
+     CHECK(
+diff --git a/gpu/ipc/service/gpu_channel_shared_image_interface.cc b/gpu/ipc/service/gpu_channel_shared_image_interface.cc
+index 10b8fc4..45b76c6 100644
+--- a/gpu/ipc/service/gpu_channel_shared_image_interface.cc
++++ b/gpu/ipc/service/gpu_channel_shared_image_interface.cc
+@@ -167,6 +167,9 @@ GpuChannelSharedImageInterface::CreateSharedImageForOhosVideo(
+     return nullptr;
+   }
+   auto context = shared_image_stub_->shared_context_state();
++  if (!context) {
++    return nullptr;
++  }
+   const bool use_vulkan = context->GrContextIsVulkan();
+   const bool use_graphite = context->IsGraphiteDawnVulkan();
+   if (context->context_lost() ||
+diff --git a/gpu/vulkan/vulkan_surface.cc b/gpu/vulkan/vulkan_surface.cc
+index 690616d..76214ed 100644
+--- a/gpu/vulkan/vulkan_surface.cc
++++ b/gpu/vulkan/vulkan_surface.cc
+@@ -254,6 +254,9 @@ void VulkanSurface::Destroy() {
+   vkDestroySurfaceKHR(vk_instance_, surface_, nullptr);
+   surface_ = VK_NULL_HANDLE;
+ #if BUILDFLAG(IS_OHOS)
++  surface_format_dirty_ = false;
++  hdr_metadata_.reset();
++  ohos_native_window_ = nullptr;
+   native_window_release_.RunAndReset();
+ #endif
+ }
+@@ -386,8 +389,6 @@ bool VulkanSurface::CreateSwapChain(const gfx::Size& size,
+   if (swap_chain_)
+     Finish();
+ #endif
+-  image_size_ = image_size;
+-  transform_ = transform;
+ 
+ #if BUILDFLAG(IS_OHOS)
+   const VkCompositeAlphaFlagBitsKHR kAlphaCompositeAlphaBits[] = {
+@@ -428,16 +429,22 @@ bool VulkanSurface::CreateSwapChain(const gfx::Size& size,
+     min_image_count = std::min(min_image_count, surface_caps.maxImageCount);
+   }
+   if (!swap_chain->Initialize(device_queue_, surface_, surface_format_,
+-                              image_size_, min_image_count, image_usage_flags_,
++                              image_size, min_image_count, image_usage_flags_,
+                               vk_transform, composite_alpha_,
+                               std::move(swap_chain_))) {
++    image_size_ = gfx::Size();
++    transform_ = gfx::OVERLAY_TRANSFORM_INVALID;
+     return false;
+   }
+ 
+   if (hdr_metadata_ && !swap_chain->SetHdrMetadata(*hdr_metadata_)) {
+     swap_chain->Destroy();
++    image_size_ = gfx::Size();
++    transform_ = gfx::OVERLAY_TRANSFORM_INVALID;
+     return false;
+   }
++  image_size_ = image_size;
++  transform_ = transform;
+   swap_chain_ = std::move(swap_chain);
+   surface_format_dirty_ = false;
+   ++swap_chain_generation_;
+diff --git a/gpu/vulkan/vulkan_surface.h b/gpu/vulkan/vulkan_surface.h
+index ad58776..da8e657 100644
+--- a/gpu/vulkan/vulkan_surface.h
++++ b/gpu/vulkan/vulkan_surface.h
+@@ -72,6 +72,8 @@ class COMPONENT_EXPORT(VULKAN) VulkanSurface {
+   void SetOhosWindowRelease(base::OnceClosure release) {
+     native_window_release_.ReplaceClosure(std::move(release));
+   }
++  void SetOhosNativeWindow(void* window) { ohos_native_window_ = window; }
++  void* ohos_native_window() const { return ohos_native_window_; }
+ #endif
+   bool SetHdrMetadata(const VkHdrMetadataEXT& metadata) {
+     hdr_metadata_ = metadata;
+@@ -134,6 +136,7 @@ class COMPONENT_EXPORT(VULKAN) VulkanSurface {
+   std::optional<VkHdrMetadataEXT> hdr_metadata_;
+ #if BUILDFLAG(IS_OHOS)
+   bool requires_alpha_ = false;
++  void* ohos_native_window_ = nullptr;
+   base::ScopedClosureRunner native_window_release_;
+ #endif
+   raw_ptr<VulkanDeviceQueue> device_queue_ = nullptr;
+diff --git a/ui/gfx/mojom/native_handle_types.mojom b/ui/gfx/mojom/native_handle_types.mojom
+index 8d983e8..443995f 100644
+--- a/ui/gfx/mojom/native_handle_types.mojom
++++ b/ui/gfx/mojom/native_handle_types.mojom
+@@ -33,10 +33,10 @@ struct NativePixmapHandle {
+   [EnableIf=is_ohos]
+   uint64 ohos_overlay_token;
+ 
+-  [EnableIf=is_chromeos|is_linux]
++  [EnableIf=is_chromeos|is_linux|is_ohos]
+   uint64 modifier;
+ 
+-  [EnableIf=is_chromeos|is_linux]
++  [EnableIf=is_chromeos|is_linux|is_ohos]
+   bool supports_zero_copy_webgpu_import;
+ 
+   [EnableIf=is_fuchsia]
+diff --git a/ui/gfx/mojom/native_handle_types_mojom_traits.cc b/ui/gfx/mojom/native_handle_types_mojom_traits.cc
+index 524c3d9..2574745 100644
+--- a/ui/gfx/mojom/native_handle_types_mojom_traits.cc
++++ b/ui/gfx/mojom/native_handle_types_mojom_traits.cc
+@@ -126,7 +126,7 @@ bool StructTraits<
+     gfx::mojom::NativePixmapHandleDataView,
+     gfx::NativePixmapHandle>::Read(gfx::mojom::NativePixmapHandleDataView data,
+                                    gfx::NativePixmapHandle* out) {
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_OHOS)
+   out->modifier = data.modifier();
+   out->supports_zero_copy_webgpu_import =
+       data.supports_zero_copy_webgpu_import();
+@@ -149,7 +149,8 @@ bool StructTraits<
+   data.GetOhosBufferTailDataView(&tail);
+   data.GetOhosBufferFdsDataView(&fds);
+   if ((prefix.size() != 0 && prefix.size() != 14) || tail.size() > 1044 ||
+-      fds.size() > 7)
++      fds.size() > 7 ||
++      (prefix.size() == 0 && (tail.size() != 0 || fds.size() != 0)))
+     return false;
+   std::vector<mojo::PlatformHandle> handles;
+   if (!data.ReadOhosBufferPrefix(&out->ohos_buffer_prefix) ||
+diff --git a/ui/gfx/mojom/native_handle_types_mojom_traits.h b/ui/gfx/mojom/native_handle_types_mojom_traits.h
+index 2f08081..d8e81b2 100644
+--- a/ui/gfx/mojom/native_handle_types_mojom_traits.h
++++ b/ui/gfx/mojom/native_handle_types_mojom_traits.h
+@@ -77,13 +77,13 @@ struct COMPONENT_EXPORT(GFX_NATIVE_HANDLE_TYPES_SHARED_MOJOM_TRAITS)
+     return pixmap_handle.planes;
+   }
+ 
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_OHOS)
+   static uint64_t modifier(const gfx::NativePixmapHandle& pixmap_handle) {
+     return pixmap_handle.modifier;
+   }
+ #endif
+ 
+-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_OHOS)
+   static bool supports_zero_copy_webgpu_import(
+       const gfx::NativePixmapHandle& pixmap_handle) {
+     return pixmap_handle.supports_zero_copy_webgpu_import;
+diff --git a/ui/gfx/native_pixmap_handle.cc b/ui/gfx/native_pixmap_handle.cc
+index 6b59252..b7a9a44 100644
+--- a/ui/gfx/native_pixmap_handle.cc
++++ b/ui/gfx/native_pixmap_handle.cc
+@@ -16,6 +16,7 @@
+ #endif
+ 
+ #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_OHOS)
++#include <fcntl.h>
+ #include <unistd.h>
+ 
+ #include "base/posix/eintr_wrapper.h"
+@@ -144,14 +145,14 @@ NativePixmapHandle CloneHandleForIPC(const NativePixmapHandle& handle) {
+   clone.ohos_buffer_prefix = handle.ohos_buffer_prefix;
+   clone.ohos_buffer_tail = handle.ohos_buffer_tail;
+   for (const auto& fd : handle.ohos_buffer_fds) {
+-    base::ScopedFD copy(HANDLE_EINTR(dup(fd.get())));
++    base::ScopedFD copy(HANDLE_EINTR(fcntl(fd.get(), F_DUPFD_CLOEXEC, 0)));
+     if (!copy.is_valid())
+       return NativePixmapHandle();
+     clone.ohos_buffer_fds.push_back(std::move(copy));
+   }
+   if (handle.ohos_video_release_fd.is_valid()) {
+     clone.ohos_video_release_fd.reset(
+-        HANDLE_EINTR(dup(handle.ohos_video_release_fd.get())));
++        HANDLE_EINTR(fcntl(handle.ohos_video_release_fd.get(), F_DUPFD_CLOEXEC, 0)));
+     if (!clone.ohos_video_release_fd.is_valid())
+       return NativePixmapHandle();
+   }

@@ -1,0 +1,466 @@
+diff --git a/gpu/command_buffer/service/shared_image/dawn_ozone_image_representation.cc b/gpu/command_buffer/service/shared_image/dawn_ozone_image_representation.cc
+index 92799ab..0d6abfe 100644
+--- a/gpu/command_buffer/service/shared_image/dawn_ozone_image_representation.cc
++++ b/gpu/command_buffer/service/shared_image/dawn_ozone_image_representation.cc
+@@ -10,11 +10,13 @@
+ #include "build/build_config.h"
+ 
+ #if BUILDFLAG(IS_OHOS)
++#include <fcntl.h>
+ #include <linux/sync_file.h>
+ #include <sys/ioctl.h>
+ 
+ #include <cstring>
+ 
++#include "base/posix/eintr_wrapper.h"
+ #include "ui/ozone/platform/ohos/ohos_native_pixmap.h"  // nogncheck
+ #else
+ #include <sync/sync.h>
+@@ -52,9 +54,12 @@ int sync_merge(const char* name, int fd1, int fd2) {
+   struct sync_merge_data data = {};
+   strncpy(data.name, name, sizeof(data.name) - 1);
+   data.fd2 = fd2;
+-  if (ioctl(fd1, SYNC_IOC_MERGE, &data) < 0) {
++  if (HANDLE_EINTR(ioctl(fd1, SYNC_IOC_MERGE, &data)) < 0) {
+     return -1;
+   }
++  if (data.fence >= 0) {
++    HANDLE_EINTR(fcntl(data.fence, F_SETFD, FD_CLOEXEC));
++  }
+   return data.fence;
+ }
+ 
+@@ -115,6 +120,7 @@ wgpu::Texture DawnOzoneImageRepresentation::BeginAccess(
+   }
+ 
+ #if BUILDFLAG(IS_OHOS)
++  logical_readonly_ = is_readonly_;
+   // Even a read acquires exclusive queue ownership from FOREIGN. Serialize
+   // it with Skia/GL reads and retain the completion fence for the next owner.
+   is_readonly_ = false;
+@@ -129,27 +135,9 @@ wgpu::Texture DawnOzoneImageRepresentation::BeginAccess(
+ 
+ #if BUILDFLAG(IS_OHOS)
+   auto restore_begin_fences = [&]() {
+-    gfx::GpuFenceHandle recovery_fence;
+-    for (auto& pending : fences) {
+-      if (pending.is_null())
+-        continue;
+-      if (recovery_fence.is_null()) {
+-        recovery_fence = std::move(pending);
+-        continue;
+-      }
+-      base::ScopedFD merged(
+-          sync_merge("ohos-dawn-recover", recovery_fence.Peek(), pending.Peek()));
+-      if (!merged.is_valid()) {
+-        // Keep the backing locked rather than let a later access omit a
+-        // producer dependency. Teardown can still reclaim the allocation.
+-        LOG(ERROR) << "Failed to preserve OHOS shared image producer fences";
+-        return;
+-      }
+-      recovery_fence.Adopt(std::move(merged));
+-    }
+-    ozone_backing()->EndAccess(is_readonly_,
+-                              OzoneImageBacking::AccessStream::kWebGPU,
+-                              std::move(recovery_fence));
++    ozone_backing()->CancelBeginAccess(
++        is_readonly_, OzoneImageBacking::AccessStream::kWebGPU,
++        std::move(fences));
+   };
+ #endif
+ 
+@@ -344,7 +332,7 @@ void DawnOzoneImageRepresentation::EndAccess() {
+       continue;
+     base::ScopedFD merged(
+         fence.is_null()
+-            ? dup(sync_info.handle)
++            ? HANDLE_EINTR(fcntl(sync_info.handle, F_DUPFD_CLOEXEC, 0))
+             : sync_merge("ohos-dawn-release", fence.Peek(), sync_info.handle));
+     if (!merged.is_valid()) {
+       fences_valid = false;
+@@ -360,6 +348,12 @@ void DawnOzoneImageRepresentation::EndAccess() {
+     texture_ = nullptr;
+     return;
+   }
++  const bool producer_completed =
++      end_access_desc.fenceCount > 0 && fence.is_null();
++  ozone_backing()->EndAccess(is_readonly_,
++                             OzoneImageBacking::AccessStream::kWebGPU,
++                             std::move(fence), producer_completed,
++                             /*content_modified=*/!logical_readonly_);
+ #else
+   if (end_access_desc.fenceCount) {
+     wgpu::SharedFenceExportInfo export_info;
+@@ -382,10 +376,9 @@ void DawnOzoneImageRepresentation::EndAccess() {
+     fence.Adopt(std::move(fd_handle_merged));
+   }
+ 
+-#endif
+-
+   ozone_backing()->EndAccess(
+       is_readonly_, OzoneImageBacking::AccessStream::kWebGPU, std::move(fence));
++#endif
+ 
+   texture_.Destroy();
+   texture_ = nullptr;
+diff --git a/gpu/command_buffer/service/shared_image/dawn_ozone_image_representation.h b/gpu/command_buffer/service/shared_image/dawn_ozone_image_representation.h
+index 72eaf54..6e712bc 100644
+--- a/gpu/command_buffer/service/shared_image/dawn_ozone_image_representation.h
++++ b/gpu/command_buffer/service/shared_image/dawn_ozone_image_representation.h
+@@ -9,6 +9,7 @@
+ #include <dawn/webgpu.h>
+ 
+ #include "base/memory/scoped_refptr.h"
++#include "build/build_config.h"
+ #include "gpu/command_buffer/service/shared_image/ozone_image_backing.h"
+ #include "gpu/command_buffer/service/shared_image/shared_image_representation.h"
+ 
+@@ -54,6 +55,9 @@ class DawnOzoneImageRepresentation : public DawnImageRepresentation {
+   scoped_refptr<gfx::NativePixmap> pixmap_;
+   wgpu::Texture texture_;
+   bool is_readonly_ = false;
++#if BUILDFLAG(IS_OHOS)
++  bool logical_readonly_ = false;
++#endif
+   wgpu::SharedTextureMemory shared_texture_memory_;
+ };
+ 
+diff --git a/gpu/command_buffer/service/shared_image/external_vk_image_backing.cc b/gpu/command_buffer/service/shared_image/external_vk_image_backing.cc
+index 0675add..1b4903b 100644
+--- a/gpu/command_buffer/service/shared_image/external_vk_image_backing.cc
++++ b/gpu/command_buffer/service/shared_image/external_vk_image_backing.cc
+@@ -16,6 +16,10 @@
+ #include "base/time/time.h"
+ #include "base/trace_event/trace_event.h"
+ #include "build/build_config.h"
++#if BUILDFLAG(IS_OHOS)
++#include <fcntl.h>
++#include "base/posix/eintr_wrapper.h"
++#endif
+ #include "components/viz/common/resources/shared_image_format_utils.h"
+ #include "gpu/command_buffer/common/shared_image_info.h"
+ #include "gpu/command_buffer/common/shared_image_usage.h"
+@@ -337,7 +341,14 @@ class OhosNativeBufferDawnRepresentation final : public DawnImageRepresentation
+         FailRelease("fence type");
+         return;
+       }
++#if BUILDFLAG(IS_OHOS)
++      base::ScopedFD fd(
++          exported_fd >= 0
++              ? HANDLE_EINTR(fcntl(exported_fd, F_DUPFD_CLOEXEC, 0))
++              : -1);
++#else
+       base::ScopedFD fd(exported_fd >= 0 ? dup(exported_fd) : -1);
++#endif
+       if (!fd.is_valid()) {
+         FailRelease("duplicate fence fd");
+         return;
+diff --git a/gpu/command_buffer/service/shared_image/gl_ozone_image_representation.cc b/gpu/command_buffer/service/shared_image/gl_ozone_image_representation.cc
+index 9660178..4fa35d5 100644
+--- a/gpu/command_buffer/service/shared_image/gl_ozone_image_representation.cc
++++ b/gpu/command_buffer/service/shared_image/gl_ozone_image_representation.cc
+@@ -68,24 +68,32 @@ bool GLTexturePassthroughOzoneImageRepresentation::BeginAccess(GLenum mode) {
+   // ChromeOS VMs don't support gpu fences, so there is no good way to
+   // synchronize with GL.
+   if (gl::GLFence::IsGpuFenceSupported()) {
+-    for (auto& fence : fences) {
+-      std::unique_ptr<gl::GLFence> gl_fence =
+-          gl::GLFence::CreateFromGpuFenceHandle(std::move(fence));
+-
+-      // Adding a CHECK instead of returning false since we can not gracefully
+-      // recover in these cases.
+ #if BUILDFLAG(IS_OHOS)
++    for (size_t i = 0; i < fences.size(); ++i) {
++      gfx::GpuFenceHandle fence_copy = fences[i].Clone();
++      std::unique_ptr<gl::GLFence> gl_fence =
++          fence_copy.is_null()
++              ? nullptr
++              : gl::GLFence::CreateFromGpuFenceHandle(std::move(fence_copy));
+       if (!gl_fence) {
+         LOG(ERROR) << "OHOS Ozone GL BeginAccess: failed to import SYNC_FD fence";
+-        ozone_backing->EndAccess(readonly, OzoneImageBacking::AccessStream::kGL,
+-                                 gfx::GpuFenceHandle());
++        ozone_backing->CancelBeginAccess(
++            readonly, OzoneImageBacking::AccessStream::kGL, std::move(fences));
+         return false;
+       }
++      gl_fence->ServerWait();
++    }
+ #else
++    for (auto& fence : fences) {
++      std::unique_ptr<gl::GLFence> gl_fence =
++          gl::GLFence::CreateFromGpuFenceHandle(std::move(fence));
++
++      // Adding a CHECK instead of returning false since we can not gracefully
++      // recover in these cases.
+       CHECK(gl_fence);
+-#endif
+       gl_fence->ServerWait();
+     }
++#endif
+   }
+ 
+   current_access_mode_ = mode;
+diff --git a/gpu/command_buffer/service/shared_image/ozone_image_backing.cc b/gpu/command_buffer/service/shared_image/ozone_image_backing.cc
+index 1297990..d16202f 100644
+--- a/gpu/command_buffer/service/shared_image/ozone_image_backing.cc
++++ b/gpu/command_buffer/service/shared_image/ozone_image_backing.cc
+@@ -554,10 +554,11 @@ OzoneImageBacking::~OzoneImageBacking() {
+     // destroyed. Preserve both dropped-frame producer dependencies and each
+     // stream's last GPU read until their actual sync-file fences signal.
+     ohos_native_video::Retire(pixmap_, context_state_,
+-                              external_write_fence_.Clone());
+-    ohos_native_video::Retire(pixmap_, context_state_, write_fence_.Clone());
++                              std::move(external_write_fence_));
++    ohos_native_video::Retire(pixmap_, context_state_, std::move(write_fence_));
+     for (auto& [stream, fence] : read_fences_)
+-      ohos_native_video::Retire(pixmap_, context_state_, fence.Clone());
++      ohos_native_video::Retire(pixmap_, context_state_, std::move(fence));
++    read_fences_.clear();
+   }
+ #endif
+   for (auto& [context, holder] : per_context_cached_textures_holders_) {
+@@ -1034,18 +1035,23 @@ bool OzoneImageBacking::BeginAccess(bool readonly,
+ void OzoneImageBacking::EndAccess(bool readonly,
+                                   AccessStream access_stream,
+                                   gfx::GpuFenceHandle fence,
+-                                  bool producer_completed) {
++                                  bool producer_completed,
++                                  bool content_modified) {
+ #if BUILDFLAG(IS_OHOS)
+-  if (!readonly && pixmap_) {
+-    if (ui::IsOhosSoftwareVideoOverlay(*pixmap_) && fence.is_null() && !producer_completed) {
++  if (!readonly && content_modified && pixmap_) {
++    if (ui::IsOhosSoftwareVideoOverlay(*pixmap_) && fence.is_null() &&
++        !producer_completed) {
+       LOG(ERROR) << "OHOS software video: producer write has no export fence"
+                  << " stream=" << static_cast<int>(access_stream)
+                  << " format=" << format().ToString();
+     }
+-    ui::AdvanceOhosSoftwareVideoFrame(*pixmap_, !fence.is_null() || producer_completed);
++    ui::AdvanceOhosSoftwareVideoFrame(*pixmap_,
++                                      !fence.is_null() || producer_completed);
++    ui::AdvanceOhosPrimaryContent(*pixmap_);
+   }
+   if (readonly && access_stream == AccessStream::kGL && pixmap_ &&
+-      format().PrefersExternalSampler() && fence.is_null()) {
++      format().PrefersExternalSampler() && fence.is_null() &&
++      !producer_completed) {
+     // Export failure must never turn an unfinished read into early reuse.
+     ohos_native_video::Quarantine(pixmap_, context_state_);
+   }
+@@ -1077,6 +1083,47 @@ void OzoneImageBacking::EndAccess(bool readonly,
+   }
+ }
+ 
++#if BUILDFLAG(IS_OHOS)
++void OzoneImageBacking::CancelBeginAccess(
++    bool readonly,
++    AccessStream access_stream,
++    std::vector<gfx::GpuFenceHandle> unconsumed_fences) {
++  if (!readonly) {
++    if (!write_fence_.is_null()) {
++      unconsumed_fences.emplace_back(std::move(write_fence_));
++    }
++    base::ScopedFD merged;
++    bool merge_failed = false;
++    for (auto& pending : unconsumed_fences) {
++      if (pending.is_null()) {
++        continue;
++      }
++      if (!ohos_native_video::Merge(merged, pending.Peek())) {
++        merge_failed = true;
++        break;
++      }
++    }
++    if (merge_failed) {
++      LOG(ERROR) << "Failed to preserve OHOS shared image begin fences";
++      ohos_native_video::Quarantine(pixmap_, context_state_);
++      return;
++    }
++    if (merged.is_valid()) {
++      external_write_fence_.Adopt(std::move(merged));
++    }
++  }
++  if (!usage().Has(SHARED_IMAGE_USAGE_CONCURRENT_READ_WRITE)) {
++    if (readonly) {
++      DCHECK_GT(reads_in_progress_, 0u);
++      --reads_in_progress_;
++    } else {
++      DCHECK(is_write_in_progress_);
++      is_write_in_progress_ = false;
++    }
++  }
++}
++#endif
++
+ void OzoneImageBacking::OnGLContextLost(gl::GLContext* context) {
+   OnGLContextLostOrDestroy(context, /*mark_context_lost=*/true);
+ }
+diff --git a/gpu/command_buffer/service/shared_image/ozone_image_backing.h b/gpu/command_buffer/service/shared_image/ozone_image_backing.h
+index 95cdbf7..6bbcd69 100644
+--- a/gpu/command_buffer/service/shared_image/ozone_image_backing.h
++++ b/gpu/command_buffer/service/shared_image/ozone_image_backing.h
+@@ -140,7 +140,13 @@ class GPU_GLES2_EXPORT OzoneImageBacking final
+   void EndAccess(bool readonly,
+                  AccessStream access_stream,
+                  gfx::GpuFenceHandle fence,
+-                 bool producer_completed = false);
++                 bool producer_completed = false,
++                 bool content_modified = true);
++#if BUILDFLAG(IS_OHOS)
++  void CancelBeginAccess(bool readonly,
++                         AccessStream access_stream,
++                         std::vector<gfx::GpuFenceHandle> unconsumed_fences);
++#endif
+ 
+   scoped_refptr<OzoneImageGLTexturesHolder> RetainGLTexturePerContextCache();
+ 
+diff --git a/gpu/command_buffer/service/shared_image/skia_vk_ozone_image_representation.cc b/gpu/command_buffer/service/shared_image/skia_vk_ozone_image_representation.cc
+index 7e2ace9..6c002b6 100644
+--- a/gpu/command_buffer/service/shared_image/skia_vk_ozone_image_representation.cc
++++ b/gpu/command_buffer/service/shared_image/skia_vk_ozone_image_representation.cc
+@@ -210,10 +210,14 @@ bool SkiaVkOzoneImageRepresentation::BeginAccess(
+   VkDevice device = vk_device();
+   auto* implementation = vk_implementation();
+ 
+-  for (auto& fence : fences) {
+-    VkSemaphore vk_semaphore = implementation->ImportSemaphoreHandle(
+-        device, SemaphoreHandle(std::move(fence)));
+ #if BUILDFLAG(IS_OHOS)
++  for (size_t i = 0; i < fences.size(); ++i) {
++    gfx::GpuFenceHandle fence_copy = fences[i].Clone();
++    VkSemaphore vk_semaphore =
++        fence_copy.is_null()
++            ? VK_NULL_HANDLE
++            : implementation->ImportSemaphoreHandle(
++                  device, SemaphoreHandle(std::move(fence_copy)));
+     if (vk_semaphore == VK_NULL_HANDLE) {
+       LOG(ERROR) << "OHOS SkiaVkOzone: failed to import SYNC_FD semaphore";
+       auto imported = std::move(begin_access_semaphores_);
+@@ -222,15 +226,22 @@ bool SkiaVkOzoneImageRepresentation::BeginAccess(
+         vkDestroySemaphore(device, sem, nullptr);
+       }
+       begin_semaphores->clear();
+-      ozone_backing()->EndAccess(readonly,
+-                                 OzoneImageBacking::AccessStream::kVulkan,
+-                                 gfx::GpuFenceHandle());
++      ozone_backing()->CancelBeginAccess(
++          readonly, OzoneImageBacking::AccessStream::kVulkan,
++          std::move(fences));
+       return false;
+     }
+-#endif
+     begin_access_semaphores_.emplace_back(vk_semaphore);
+     begin_semaphores->emplace_back(GrBackendSemaphores::MakeVk(vk_semaphore));
+   }
++#else
++  for (auto& fence : fences) {
++    VkSemaphore vk_semaphore = implementation->ImportSemaphoreHandle(
++        device, SemaphoreHandle(std::move(fence)));
++    begin_access_semaphores_.emplace_back(vk_semaphore);
++    begin_semaphores->emplace_back(GrBackendSemaphores::MakeVk(vk_semaphore));
++  }
++#endif
+ 
+   if (end_semaphores && need_end_fence_) {
+     end_access_semaphore_ =
+@@ -238,9 +249,21 @@ bool SkiaVkOzoneImageRepresentation::BeginAccess(
+ 
+     if (end_access_semaphore_ == VK_NULL_HANDLE) {
+       DLOG(ERROR) << "Failed to create the external semaphore.";
++#if BUILDFLAG(IS_OHOS)
++      auto imported = std::move(begin_access_semaphores_);
++      begin_access_semaphores_.clear();
++      for (VkSemaphore sem : imported) {
++        vkDestroySemaphore(device, sem, nullptr);
++      }
++      begin_semaphores->clear();
++      ozone_backing()->CancelBeginAccess(
++          readonly, OzoneImageBacking::AccessStream::kVulkan,
++          std::move(fences));
++#else
+       ozone_backing()->EndAccess(readonly,
+                                  OzoneImageBacking::AccessStream::kVulkan,
+                                  gfx::GpuFenceHandle());
++#endif
+       return false;
+     }
+ 
+diff --git a/gpu/command_buffer/service/webgpu_decoder_impl.cc b/gpu/command_buffer/service/webgpu_decoder_impl.cc
+index 2c13630..471c64f 100644
+--- a/gpu/command_buffer/service/webgpu_decoder_impl.cc
++++ b/gpu/command_buffer/service/webgpu_decoder_impl.cc
+@@ -2240,17 +2240,25 @@ error::Error WebGPUDecoderImpl::HandleDawnCommands(
+       suspend_native_reads();
+       // A Skia read can span scheduler tasks. Retry without consuming the
+       // command; never remove its fences or allow simultaneous ownership.
+-      return shared_context_state_->context_lost()
+-                 ? error::kLostContext
+-                 : error::kDeferCommandUntilLater;
++      if (shared_context_state_->context_lost() ||
++          current_decoder_error_ != error::kNoError) {
++        return current_decoder_error_ != error::kNoError
++                   ? current_decoder_error_
++                   : error::kLostContext;
++      }
++      return error::kDeferCommandUntilLater;
+     }
+     if (multiple_native_devices) {
+       // Preflight each acquire independently before consuming the batch.
+       // Skia accesses run on this same GPU sequence, so each queue proc can
+       // then acquire its own device's reads without a new intervening reader.
+       entry.second->SuspendOhosNativeReadAccess();
+-      if (shared_context_state_->context_lost())
+-        return error::kLostContext;
++      if (shared_context_state_->context_lost() ||
++          current_decoder_error_ != error::kNoError) {
++        return current_decoder_error_ != error::kNoError
++                   ? current_decoder_error_
++                   : error::kLostContext;
++      }
+     }
+   }
+ #endif
+@@ -2267,8 +2275,12 @@ error::Error WebGPUDecoderImpl::HandleDawnCommands(
+   // EndAccess submits pending native reads and exports their completion
+   // fences. The textures stay valid for a later BeginAccess/command batch.
+   suspend_native_reads();
+-  if (shared_context_state_->context_lost())
+-    return error::kLostContext;
++  if (shared_context_state_->context_lost() ||
++      current_decoder_error_ != error::kNoError) {
++    return current_decoder_error_ != error::kNoError
++               ? current_decoder_error_
++               : error::kLostContext;
++  }
+ #endif
+   if (!handled)
+     return error::kLostContext;
+diff --git a/media/gfx/video_resource_updater.cc b/media/gfx/video_resource_updater.cc
+index 25e8c61..3421bff 100644
+--- a/media/gfx/video_resource_updater.cc
++++ b/media/gfx/video_resource_updater.cc
+@@ -1194,10 +1194,13 @@ VideoFrameExternalResource VideoResourceUpdater::CreateForSoftwareFrame(
+   // Stage one: opaque 8-bit SDR YUV. Keep HDR and other primaries on their
+   // existing path; converting those to an SDR RGBA8 buffer loses information.
+   const auto rgb_space = video_frame->ColorSpace().GetAsFullRangeRGB();
++  const auto ohos_rgb_format =
++      PaintCanvasVideoRenderer::GetRGBPixelsOutputFormat();
+   ohos_software_overlay =
+       !software_compositor() && IsYuvPlanar(input_frame_format) &&
+       IsOpaque(input_frame_format) && bits_per_channel == 8 &&
+       video_frame->visible_rect().origin().IsOrigin() &&
++      CanCreateNativeBufferForFormat(ohos_rgb_format) &&
+       (rgb_space == gfx::ColorSpace::CreateSRGB() ||
+        rgb_space == gfx::ColorSpace::CreateREC709().GetAsFullRangeRGB()) &&
+       context_provider_->SharedImageInterface()->GetCapabilities()
+@@ -1211,7 +1214,7 @@ VideoFrameExternalResource VideoResourceUpdater::CreateForSoftwareFrame(
+                  << " color=" << rgb_space.ToString();
+   }
+   if (ohos_software_overlay)
+-    output_si_format = PaintCanvasVideoRenderer::GetRGBPixelsOutputFormat();
++    output_si_format = ohos_rgb_format;
+ #endif
+   gfx::ColorSpace output_color_space = video_frame->ColorSpace();
+   SkAlphaType output_alpha_type =

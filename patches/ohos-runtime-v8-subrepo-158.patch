@@ -1,0 +1,37 @@
+diff --git a/src/base/emulated-virtual-address-subspace.cc b/src/base/emulated-virtual-address-subspace.cc
+index 5b27eac..fd2b9f3 100644
+--- a/src/base/emulated-virtual-address-subspace.cc
++++ b/src/base/emulated-virtual-address-subspace.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "src/base/emulated-virtual-address-subspace.h"
+ 
++#include <cerrno>
++
+ #include "src/base/bits.h"
+ #include "src/base/platform/platform.h"
+ 
+@@ -108,6 +110,10 @@ Address EmulatedVirtualAddressSubspace::AllocateSharedPages(
+     Address hint, size_t size, PagePermissions permissions,
+     SharedMemoryHandle handle, uint64_t offset) {
+ #if defined(__OHOS__)
++  if (!IsSubset(permissions, max_page_permissions())) {
++    errno = EACCES;
++    return kNullAddress;
++  }
+   // A partial sandbox may extend past the kernel's mappable address range.
+   // Random mmap hints in its unreserved portion can therefore all be rejected
+   // even when a small shared buffer would fit in the existing reservation.
+@@ -144,7 +150,12 @@ Address EmulatedVirtualAddressSubspace::AllocateSharedPages(
+                                      access, handle, offset)) {
+         return address;
+       }
++      const int saved_errno = errno;
+       CHECK_EQ(size, region_allocator_.FreeRegion(address));
++      if (saved_errno != ENOMEM) {
++        errno = saved_errno;
++        return kNullAddress;
++      }
+     }
+   }
+ #endif

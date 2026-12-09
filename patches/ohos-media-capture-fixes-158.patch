@@ -1,0 +1,152 @@
+diff --git a/chrome/browser/ui/exclusive_access/fullscreen_controller.cc b/chrome/browser/ui/exclusive_access/fullscreen_controller.cc
+index ca336fe..1dd833a 100644
+--- a/chrome/browser/ui/exclusive_access/fullscreen_controller.cc
++++ b/chrome/browser/ui/exclusive_access/fullscreen_controller.cc
+@@ -293,7 +293,7 @@ void FullscreenController::EnterFullscreenModeForTab(
+ 
+ void FullscreenController::ExitFullscreenModeForTab(WebContents* web_contents) {
+ #if BUILDFLAG(IS_OHOS)
+-  LOG(WARNING) << "OHOS fullscreen transition: ExitFullscreenModeForTab"
++  DVLOG(1) << "OHOS fullscreen transition: ExitFullscreenModeForTab"
+                << " tab=" << tab_fullscreen_
+                << " exclusive_tab=" << (exclusive_access_tab() != nullptr)
+                << " transition=" << started_fullscreen_transition_;
+@@ -416,7 +416,7 @@ void FullscreenController::OnTabClosing(WebContents* web_contents) {
+ 
+ void FullscreenController::WindowFullscreenStateChanged() {
+ #if BUILDFLAG(IS_OHOS)
+-  LOG(WARNING) << "OHOS fullscreen transition: WindowFullscreenStateChanged"
++  DVLOG(1) << "OHOS fullscreen transition: WindowFullscreenStateChanged"
+                << " tab=" << tab_fullscreen_
+                << " exclusive_tab=" << (exclusive_access_tab() != nullptr)
+                << " transition=" << started_fullscreen_transition_;
+@@ -495,7 +495,7 @@ void FullscreenController::RunOrDeferUntilTransitionIsComplete(
+ 
+ bool FullscreenController::HandleUserPressedEscape() {
+ #if BUILDFLAG(IS_OHOS)
+-  LOG(WARNING) << "OHOS fullscreen transition: HandleUserPressedEscape"
++  DVLOG(1) << "OHOS fullscreen transition: HandleUserPressedEscape"
+                << " tab=" << tab_fullscreen_
+                << " exclusive_tab=" << (exclusive_access_tab() != nullptr)
+                << " transition=" << started_fullscreen_transition_;
+@@ -520,7 +520,7 @@ bool FullscreenController::HandleUserPressedEscape() {
+ 
+ void FullscreenController::HandleUserHeldEscape() {
+ #if BUILDFLAG(IS_OHOS)
+-  LOG(WARNING) << "OHOS fullscreen transition: HandleUserHeldEscape"
++  DVLOG(1) << "OHOS fullscreen transition: HandleUserHeldEscape"
+                << " tab=" << tab_fullscreen_
+                << " exclusive_tab=" << (exclusive_access_tab() != nullptr)
+                << " transition=" << started_fullscreen_transition_;
+@@ -546,7 +546,7 @@ bool FullscreenController::RequiresPressAndHoldEscToExit() const {
+ 
+ void FullscreenController::ExitExclusiveAccessToPreviousState() {
+ #if BUILDFLAG(IS_OHOS)
+-  LOG(WARNING) << "OHOS fullscreen transition: ExitExclusiveAccessToPreviousState"
++  DVLOG(1) << "OHOS fullscreen transition: ExitExclusiveAccessToPreviousState"
+                << " tab=" << tab_fullscreen_
+                << " exclusive_tab=" << (exclusive_access_tab() != nullptr)
+                << " transition=" << started_fullscreen_transition_;
+@@ -573,7 +573,7 @@ url::Origin FullscreenController::GetOriginForExclusiveAccessBubble() const {
+ 
+ void FullscreenController::ExitExclusiveAccessIfNecessary() {
+ #if BUILDFLAG(IS_OHOS)
+-  LOG(WARNING) << "OHOS fullscreen transition: ExitExclusiveAccessIfNecessary"
++  DVLOG(1) << "OHOS fullscreen transition: ExitExclusiveAccessIfNecessary"
+                << " tab=" << tab_fullscreen_
+                << " exclusive_tab=" << (exclusive_access_tab() != nullptr)
+                << " transition=" << started_fullscreen_transition_;
+@@ -598,7 +598,7 @@ void FullscreenController::NotifyFullscreenChange() {
+ 
+ void FullscreenController::NotifyTabExclusiveAccessLost() {
+ #if BUILDFLAG(IS_OHOS)
+-  LOG(WARNING) << "OHOS fullscreen transition: NotifyTabExclusiveAccessLost"
++  DVLOG(1) << "OHOS fullscreen transition: NotifyTabExclusiveAccessLost"
+                << " tab=" << tab_fullscreen_
+                << " exclusive_tab=" << (exclusive_access_tab() != nullptr)
+                << " transition=" << started_fullscreen_transition_;
+@@ -714,7 +714,7 @@ void FullscreenController::EnterFullscreenModeInternal(
+ 
+ void FullscreenController::ExitFullscreenModeInternal() {
+ #if BUILDFLAG(IS_OHOS)
+-  LOG(WARNING) << "OHOS fullscreen transition: ExitFullscreenModeInternal"
++  DVLOG(1) << "OHOS fullscreen transition: ExitFullscreenModeInternal"
+                << " tab=" << tab_fullscreen_
+                << " exclusive_tab=" << (exclusive_access_tab() != nullptr)
+                << " transition=" << started_fullscreen_transition_;
+diff --git a/chrome/browser/ui/views/exclusive_access/exclusive_access_bubble_views.cc b/chrome/browser/ui/views/exclusive_access/exclusive_access_bubble_views.cc
+index bce4992..bcb087d 100644
+--- a/chrome/browser/ui/views/exclusive_access/exclusive_access_bubble_views.cc
++++ b/chrome/browser/ui/views/exclusive_access/exclusive_access_bubble_views.cc
+@@ -617,7 +617,7 @@ void ExclusiveAccessBubbleViews::OnFirstPresentation(
+     const viz::FrameTimingDetails& details) {
+   waiting_for_bubble_presentation_ = false;
+ #if BUILDFLAG(IS_OHOS)
+-  LOG(WARNING) << "OHOS fullscreen presentation: bubble successful";
++  DVLOG(1) << "OHOS fullscreen presentation: bubble successful";
+ #endif
+   presentation_watchdog_timer_.Stop();
+   StartHideTimer();
+@@ -632,7 +632,7 @@ void ExclusiveAccessBubbleViews::RunHideCallbackIfNeeded(
+ 
+ void ExclusiveAccessBubbleViews::OnPresentationTimeout() {
+ #if BUILDFLAG(IS_OHOS)
+-  LOG(WARNING) << "OHOS fullscreen presentation: bubble timeout";
++  DVLOG(1) << "OHOS fullscreen presentation: bubble timeout";
+ #endif
+   bubble_view_context_->GetExclusiveAccessManager()->ExitExclusiveAccess();
+ }
+diff --git a/content/browser/renderer_host/media/video_capture_controller.cc b/content/browser/renderer_host/media/video_capture_controller.cc
+index e58038e..82bd56c 100644
+--- a/content/browser/renderer_host/media/video_capture_controller.cc
++++ b/content/browser/renderer_host/media/video_capture_controller.cc
+@@ -474,7 +474,14 @@ void VideoCaptureController::OnFrameReadyInBuffer(
+     if (first_camera_reference_time_.is_null()) {
+       first_camera_reference_time_ = *reference_time;
+     }
+-    frame.frame_info->timestamp = *reference_time - first_camera_reference_time_;
++    base::TimeDelta relative =
++        std::max(base::TimeDelta(),
++                 *reference_time - first_camera_reference_time_);
++    if (last_camera_timestamp_ && relative < *last_camera_timestamp_) {
++      relative = *last_camera_timestamp_;
++    }
++    last_camera_timestamp_ = relative;
++    frame.frame_info->timestamp = relative;
+   }
+ #endif
+ 
+diff --git a/content/browser/renderer_host/media/video_capture_controller.h b/content/browser/renderer_host/media/video_capture_controller.h
+index 2df7fa7..32d1b0c 100644
+--- a/content/browser/renderer_host/media/video_capture_controller.h
++++ b/content/browser/renderer_host/media/video_capture_controller.h
+@@ -278,6 +278,7 @@ class CONTENT_EXPORT VideoCaptureController
+ #if BUILDFLAG(IS_OHOS)
+   // Kept across native device release/relaunch for the lifetime of the tracks.
+   base::TimeTicks first_camera_reference_time_;
++  std::optional<base::TimeDelta> last_camera_timestamp_;
+ #endif
+ 
+   std::optional<media::VideoCaptureFormat> video_capture_format_;
+diff --git a/media/capture/BUILD.gn b/media/capture/BUILD.gn
+index 6aeb6dc..4896ac0 100644
+--- a/media/capture/BUILD.gn
++++ b/media/capture/BUILD.gn
+@@ -190,7 +190,16 @@ component("capture_lib") {
+       "video/ohos/video_capture_device_ohos.cc",
+       "video/ohos/video_capture_device_ohos.h",
+     ]
+-    libs = [ "native_buffer", "native_image", "native_window", "ohcamera" ]
++    if (!defined(libs)) {
++      libs = []
++    }
++    libs += [
++      "native_buffer",
++      "native_display_manager",
++      "native_image",
++      "native_window",
++      "ohcamera",
++    ]
+   }
+ 
+   if (is_android) {

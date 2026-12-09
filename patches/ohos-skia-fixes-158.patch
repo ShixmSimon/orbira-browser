@@ -1,0 +1,113 @@
+diff --git a/src/gpu/ganesh/gl/GrGLCaps.cpp b/src/gpu/ganesh/gl/GrGLCaps.cpp
+index faa946c..5b15666 100644
+--- a/src/gpu/ganesh/gl/GrGLCaps.cpp
++++ b/src/gpu/ganesh/gl/GrGLCaps.cpp
+@@ -122,6 +122,7 @@ static bool angle_backend_is_metal(GrGLANGLEBackend backend) {
+ namespace {
+ bool is_tiler_gpu(GrGLVendor vendor) {
+     return vendor == GrGLVendor::kARM         ||
++           vendor == GrGLVendor::kHuawei      ||
+            vendor == GrGLVendor::kImagination ||
+            vendor == GrGLVendor::kQualcomm;
+ }
+@@ -229,7 +230,9 @@ void GrGLCaps::init(const GrContextOptions& contextOptions,
+         }
+     }
+ 
+-    if (is_tiler_gpu(ctxInfo.vendor())) {
++    if (is_tiler_gpu(ctxInfo.vendor()) ||
++        (ctxInfo.angleBackend() == GrGLANGLEBackend::kVulkan &&
++         is_tiler_gpu(ctxInfo.angleVendor()))) {
+         fPreferFullscreenClears = true;
+         fDiscardStencilValuesAfterRenderPass = true;
+         fClearsAreFasterThanLoads = true;
+diff --git a/src/gpu/ganesh/gl/GrGLUtil.cpp b/src/gpu/ganesh/gl/GrGLUtil.cpp
+index 16353d9..4772bfd 100644
+--- a/src/gpu/ganesh/gl/GrGLUtil.cpp
++++ b/src/gpu/ganesh/gl/GrGLUtil.cpp
+@@ -152,6 +152,9 @@ static GrGLVendor get_vendor(const char* vendorString) {
+     if (0 == strcmp(vendorString, "Google Inc.")) {
+         return GrGLVendor::kGoogle;
+     }
++    if (0 == strcmp(vendorString, "HUAWEI") || 0 == strcmp(vendorString, "Huawei")) {
++        return GrGLVendor::kHuawei;
++    }
+     if (0 == strcmp(vendorString, "Imagination Technologies")) {
+         return GrGLVendor::kImagination;
+     }
+@@ -668,6 +671,10 @@ static GrGLVendor get_angle_vulkan_vendor(const char* innerString) {
+     if (strstr(innerString, "ARM")) {
+         return GrGLVendor::kARM;
+     }
++    if (strstr(innerString, "Huawei") || strstr(innerString, "HUAWEI") ||
++        strstr(innerString, "Maleoon")) {
++        return GrGLVendor::kHuawei;
++    }
+     if (strstr(innerString, "Imagination")) {
+         return GrGLVendor::kImagination;
+     }
+diff --git a/src/gpu/ganesh/gl/GrGLUtil.h b/src/gpu/ganesh/gl/GrGLUtil.h
+index ef29282..68c36b1 100644
+--- a/src/gpu/ganesh/gl/GrGLUtil.h
++++ b/src/gpu/ganesh/gl/GrGLUtil.h
+@@ -143,6 +143,7 @@ static constexpr GrColorFormatDesc GrGLFormatDesc(GrGLFormat format) {
+ enum class GrGLVendor {
+     kARM,
+     kGoogle,
++    kHuawei,
+     kImagination,
+     kIntel,
+     kQualcomm,
+diff --git a/src/gpu/ganesh/vk/GrVkCaps.cpp b/src/gpu/ganesh/vk/GrVkCaps.cpp
+index 56b6c29..560a3ce 100644
+--- a/src/gpu/ganesh/vk/GrVkCaps.cpp
++++ b/src/gpu/ganesh/vk/GrVkCaps.cpp
+@@ -305,6 +305,7 @@ bool GrVkCaps::onCanCopySurface(const GrSurfaceProxy* dst, const SkIRect& dstRec
+ namespace {
+ bool is_tiler_gpu(uint32_t vendorId) {
+     return vendorId == skgpu::kARM_VkVendor ||
++           vendorId == skgpu::kHuawei_VkVendor ||
+            vendorId == skgpu::kQualcomm_VkVendor ||
+            vendorId == skgpu::kImagination_VkVendor;
+ }
+@@ -401,7 +402,8 @@ void GrVkCaps::init(const GrContextOptions& contextOptions,
+     // we do expect this to be a big win on tilers.
+     //
+     // On ARM devices we are seeing an average perf win of around 50%-60% across the board.
+-    if (skgpu::kARM_VkVendor == properties.vendorID) {
++    if (skgpu::kARM_VkVendor == properties.vendorID ||
++        skgpu::kHuawei_VkVendor == properties.vendorID) {
+         VkMemoryPropertyFlags requiredLazyFlags = VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT;
+         if (fSupportsProtectedContent) {
+             // If we have a protected context we can only use memoryless images if they also support
+@@ -506,6 +508,10 @@ void GrVkCaps::applyDriverCorrectnessWorkarounds(const GrContextOptions& context
+     // Defaults to zero since most checks care if it is greater than a specific value. So this will
+     // just default to it being less.
+     androidAPIVersion = (strLength == 0) ? 0 : atoi(androidAPIVersionStr);
++#elif defined(__OHOS__)
++    // HarmonyOS / OpenHarmony is not Android; avoid triggering Android 9 (API <= 28)
++    // legacy ARM/Qualcomm workarounds when ro.build.version.sdk is unavailable.
++    androidAPIVersion = INT_MAX;
+ #endif
+ 
+     // Protected memory features have problems in Android P and earlier.
+@@ -572,6 +578,7 @@ void GrVkCaps::applyDriverCorrectnessWorkarounds(const GrContextOptions& context
+     // This also occurs on swiftshader: b/303705884
+     if (properties.vendorID == skgpu::kQualcomm_VkVendor ||
+         properties.vendorID == skgpu::kARM_VkVendor ||
++        properties.vendorID == skgpu::kHuawei_VkVendor ||
+         (properties.vendorID == skgpu::kImagination_VkVendor &&
+          contextOptions.fAllowMSAAOnImagination) ||
+         (properties.vendorID == skgpu::kGoogle_VkVendor &&
+diff --git a/src/gpu/vk/VulkanUtilsPriv.h b/src/gpu/vk/VulkanUtilsPriv.h
+index 9865b0d..37bdc14 100644
+--- a/src/gpu/vk/VulkanUtilsPriv.h
++++ b/src/gpu/vk/VulkanUtilsPriv.h
+@@ -48,6 +48,7 @@ enum VkVendor {
+     kARM_VkVendor = 0x13B5,
+     kBroadcom_VkVendor = 0x14E4,
+     kGoogle_VkVendor = 0x1AE0,
++    kHuawei_VkVendor = 0x19E5,
+     kImagination_VkVendor = 0x1010,
+     kIntel_VkVendor = 0x8086,
+     kKazan_VkVendor = 0x10003,

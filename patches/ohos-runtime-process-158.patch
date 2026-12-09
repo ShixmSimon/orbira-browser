@@ -1,0 +1,230 @@
+diff --git a/base/process/kill_posix.cc b/base/process/kill_posix.cc
+index 7b2d966..a58f148 100644
+--- a/base/process/kill_posix.cc
++++ b/base/process/kill_posix.cc
+@@ -174,7 +174,7 @@ TerminationStatus GetKnownDeadTerminationStatus(ProcessHandle handle,
+   if (auto state = internal::GetOhosForkChildStatus(handle)) {
+     if (state->running) {
+       internal::SignalOhosForkChild(handle, SIGKILL);
+-      internal::WaitForOhosForkChild(handle, 5000, nullptr);
++      internal::WaitForOhosForkChild(handle, 50, nullptr);
+       state = internal::GetOhosForkChildStatus(handle);
+     }
+     return GetOhosForkTerminationStatus(handle, *state, exit_code);
+@@ -192,9 +192,17 @@ TerminationStatus GetKnownDeadTerminationStatus(ProcessHandle handle,
+     return TERMINATION_STATUS_ABNORMAL_TERMINATION;
+   }
+ 
+-  const bool process_was_alive = kill(handle, 0) == 0 || errno == EPERM;
++  errno = 0;
++  const bool kill_probe_ok = kill(handle, 0) == 0;
++  const int probe_errno = errno;
++  const bool process_was_alive = kill_probe_ok || probe_errno == EPERM;
+   LOG(WARNING) << "OHOS known-dead cleanup pid=" << handle
+-               << " alive_before_kill=" << process_was_alive;
++               << " alive_before_kill=" << process_was_alive
++               << " probe_errno=" << probe_errno;
++  if (!kill_probe_ok && probe_errno == EPERM) {
++    *exit_code = -1;
++    return TERMINATION_STATUS_ABNORMAL_TERMINATION;
++  }
+ #endif
+   bool result = kill(handle, SIGKILL) == 0;
+ 
+@@ -263,9 +271,20 @@ class BackgroundReaper : public PlatformThread::Delegate, public SelfDeleting {
+   void ThreadMain() override {
+     if (!wait_time_.is_zero()) {
+       child_process_.WaitForExitWithTimeout(wait_time_, nullptr);
++#if BUILDFLAG(IS_OHOS)
++      if (!internal::SignalOhosForkChild(child_process_.Handle(), SIGKILL)
++               .has_value()) {
++        kill(child_process_.Handle(), SIGKILL);
++      }
++#else
+       kill(child_process_.Handle(), SIGKILL);
++#endif
+     }
++#if BUILDFLAG(IS_OHOS)
++    child_process_.WaitForExitWithTimeout(Seconds(5), nullptr);
++#else
+     child_process_.WaitForExit(nullptr);
++#endif
+     delete this;
+   }
+ 
+diff --git a/base/process/process_posix.cc b/base/process/process_posix.cc
+index ab36127..63841ec 100644
+--- a/base/process/process_posix.cc
++++ b/base/process/process_posix.cc
+@@ -27,6 +27,7 @@
+ 
+ #if BUILDFLAG(IS_OHOS)
+ #include "base/process/fork_server_ohos.h"
++#include "base/process/launch_ohos.h"
+ #endif
+ 
+ #if BUILDFLAG(IS_MAC)
+@@ -408,6 +409,9 @@ bool Process::WaitForExitWithTimeout(TimeDelta timeout, int* exit_code) const {
+           Handle(), timeout.is_max() ? -1 : timeout.InMilliseconds(),
+           &local_exit_code)) {
+     exited = *waited;
++  } else if (auto waited_native =
++                 internal::WaitForOhosNativeChildExit(Handle(), timeout)) {
++    exited = *waited_native;
+   } else
+ #endif
+   {
+diff --git a/content/app/content_main_runner_impl.cc b/content/app/content_main_runner_impl.cc
+index 622a591..46cef09 100644
+--- a/content/app/content_main_runner_impl.cc
++++ b/content/app/content_main_runner_impl.cc
+@@ -917,16 +917,12 @@ int ContentMainRunnerImpl::Initialize(ContentMainParams params) {
+       base::GlobalDescriptors::GetInstance();
+ 
+ // On Android, the shared descriptors are passed through the Java service,
+-// which takes care of updating these mappings; otherwise, we need to update
+-// the mappings explicitly.
+-#if !BUILDFLAG(IS_ANDROID)
++// which takes care of updating these mappings; on OHOS, GlobalDescriptors are
++// mapped dynamically by appspawn / fork-server bootstrap. Otherwise, we need
++// to update the mappings explicitly.
++#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_OHOS)
+   const auto set_default_descriptor =
+       [g_fds](base::GlobalDescriptors::Key key) {
+-#if BUILDFLAG(IS_OHOS)
+-        if (g_fds->MaybeGet(key) != -1) {
+-          return;
+-        }
+-#endif
+         g_fds->Set(key, key + base::GlobalDescriptors::kBaseDescriptor);
+       };
+   set_default_descriptor(kMojoIPCChannel);
+@@ -935,7 +931,7 @@ int ContentMainRunnerImpl::Initialize(ContentMainParams params) {
+   set_default_descriptor(kTraceConfigSharedMemoryDescriptor);
+   set_default_descriptor(kTraceOutputSharedMemoryDescriptor);
+   set_default_descriptor(kPseudonymizationSaltDescriptor);
+-#endif  // !BUILDFLAG(IS_ANDROID)
++#endif  // !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_OHOS)
+ 
+ #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_OPENBSD)
+   g_fds->Set(kCrashDumpSignal,
+diff --git a/content/browser/renderer_host/render_process_host_impl.cc b/content/browser/renderer_host/render_process_host_impl.cc
+index d33a851..5bf58d1 100644
+--- a/content/browser/renderer_host/render_process_host_impl.cc
++++ b/content/browser/renderer_host/render_process_host_impl.cc
+@@ -2016,6 +2016,9 @@ bool RenderProcessHostImpl::Init() {
+ 
+   is_initialized_ = true;
+   is_dead_ = false;
++#if BUILDFLAG(IS_OHOS)
++  ohos_channel_error_pending_ = false;
++#endif
+   sent_render_process_ready_ = false;
+ 
+   // We may reach Init() during process death notification (e.g.
+@@ -4512,7 +4515,7 @@ void RenderProcessHostImpl::OnChannelError() {
+         FROM_HERE,
+         base::BindOnce(
+             [](base::WeakPtr<RenderProcessHostImpl> host) {
+-              if (!host) {
++              if (!host || host->deleting_soon_ || host->is_dead_) {
+                 return;
+               }
+               host->ohos_channel_error_pending_ = false;
+@@ -5339,7 +5342,12 @@ bool RenderProcessHostImpl::MayReuseAndIsSuitable(
+   // it's unresponsive we can't create another one and trying will crash us.
+   return host->MayReuseHost() &&
+          IsSuitableHost(host, isolation_context, site_info) &&
+-         (run_renderer_in_process() || !IsRendererUnresponsive(host));
++         (run_renderer_in_process() || !IsRendererUnresponsive(host))
++#if BUILDFLAG(IS_OHOS)
++         && !static_cast<RenderProcessHostImpl*>(host)
++                 ->ohos_channel_error_pending_
++#endif
++      ;
+ }
+ 
+ // static
+@@ -5921,7 +5929,10 @@ void RenderProcessHostImpl::ProcessDied(
+ 
+ #if BUILDFLAG(IS_OHOS)
+   const base::ProcessId process_id =
+-      child_process_launcher_->GetProcess().Pid();
++      child_process_launcher_ && !child_process_launcher_->IsStarting() &&
++              child_process_launcher_->GetProcess().IsValid()
++          ? child_process_launcher_->GetProcess().Pid()
++          : base::kNullProcessId;
+   LOG(WARNING) << "OHOS renderer process died host=" << GetDeprecatedID()
+                << " pid=" << process_id
+                << " status=" << static_cast<int>(termination_info.status)
+@@ -6010,6 +6021,9 @@ void RenderProcessHostImpl::FastShutdown() {
+ 
+ void RenderProcessHostImpl::ResetIPC() {
+   CHECK_CURRENTLY_ON(BrowserThread::UI, base::NotFatalUntil::M152);
++#if BUILDFLAG(IS_OHOS)
++  ohos_channel_error_pending_ = false;
++#endif
+   media_interface_proxy_.reset();
+   renderer_host_receiver_.reset();
+   io_thread_host_impl_.reset();
+diff --git a/extensions/browser/process_map.cc b/extensions/browser/process_map.cc
+index ed29c43..917b3a4 100644
+--- a/extensions/browser/process_map.cc
++++ b/extensions/browser/process_map.cc
+@@ -20,6 +20,7 @@
+ #include "extensions/browser/process_map_factory.h"
+ #include "extensions/browser/script_injection_tracker.h"
+ #include "extensions/buildflags/buildflags.h"
++#include "extensions/common/constants.h"
+ #include "extensions/common/extension.h"
+ #include "extensions/common/extension_id.h"
+ #include "extensions/common/features/feature.h"
+@@ -31,7 +32,6 @@
+ #endif
+ 
+ #if BUILDFLAG(ENABLE_PDF)
+-#include "extensions/common/constants.h"
+ #include "pdf/pdf_features.h"
+ #endif
+ 
+@@ -221,10 +221,16 @@ mojom::ContextType ProcessMap::GetMostLikelyContextType(
+   // other extension event then failed the availability check at dispatch
+   // and were dropped without a word. An extension's contexts are
+   // classified as an extension's; WebUI pages, which have no extension,
+-  // still come out as WebUI.
+-  if (ProcessHasWebUIBindings(process_id) &&
+-      !(content::RenderProcessHost::run_renderer_in_process() && extension)) {
+-    return mojom::ContextType::kWebUi;
++  // still come out as WebUI. In single-process mode, also restrict kWebUi
++  // classification to actual chrome:// URLs so regular/other schemes are not
++  // misclassified by shared process bindings.
++  if (ProcessHasWebUIBindings(process_id)) {
++    if (!content::RenderProcessHost::run_renderer_in_process()) {
++      return mojom::ContextType::kWebUi;
++    }
++    if (!extension && url && url->SchemeIs(content::kChromeUIScheme)) {
++      return mojom::ContextType::kWebUi;
++    }
+   }
+ #else
+   if (ProcessHasWebUIBindings(process_id)) {
+@@ -245,13 +251,14 @@ mojom::ContextType ProcessMap::GetMostLikelyContextType(
+   const ExtensionId& extension_id = extension->id();
+ #if BUILDFLAG(IS_OHOS)
+   // With one process for everything, Contains() is true for every
+-  // extension, and without this every context an extension has on a web
+-  // page -- its content scripts -- would be classified as the extension's
++  // extension, and without this every context an extension has on a non-
++  // extension page (content scripts) would be classified as the extension's
+   // own privileged pages. What the process cannot tell apart, the URL can:
+-  // an extension's own contexts are on its own origin, and anything it
+-  // runs on an http(s) page is a content script.
++  // an extension's own contexts are on its own chrome-extension:// origin,
++  // and contexts on other URLs are content scripts.
+   if (content::RenderProcessHost::run_renderer_in_process() && url &&
+-      url->SchemeIsHTTPOrHTTPS()) {
++      (!url->SchemeIs(extensions::kExtensionScheme) ||
++       url->host() != extension->id())) {
+     return mojom::ContextType::kContentScript;
+   }
+ #endif

@@ -1,0 +1,26 @@
+diff --git a/BUILD.gn b/BUILD.gn
+index a00ce51..2d52bae 100644
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -84,6 +84,10 @@ if (has_nasm_deps) {
+   }
+ }
+ 
++config("ffmpeg_ohos_thinlto_link") {
++  ldflags = [ "-Wl,--lto-O3" ]
++}
++
+ config("ffmpeg_dependent_config") {
+   include_dirs = [
+     platform_config_root,
+@@ -296,6 +300,10 @@ target(link_target_type, "ffmpeg_internal") {
+   # when for example it tries to link an ARM symbol on X86.
+   configs -= [ "//build/config/compiler:default_optimization" ]
+   configs += [ "//build/config/compiler:optimize_max" ]
++  if (!is_debug && is_ohos && use_lld) {
++    cflags_c = [ "-flto=thin" ]
++    all_dependent_configs = [ ":ffmpeg_ohos_thinlto_link" ]
++  }
+ 
+   if (ffmpeg_use_unsafe_atomics) {
+     if (is_posix || is_fuchsia) {

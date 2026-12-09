@@ -1,0 +1,43 @@
+diff --git a/components/viz/service/display/display.cc b/components/viz/service/display/display.cc
+index 3acf497..6214add 100644
+--- a/components/viz/service/display/display.cc
++++ b/components/viz/service/display/display.cc
+@@ -521,7 +521,9 @@ void Display::SetDisplayColorSpaces(
+   const auto& caps = output_surface_->capabilities();
+   if (caps.ohos_output_color_spaces) {
+     display_color_spaces_ = *caps.ohos_output_color_spaces;
+-    if (caps.ohos_dynamic_output_luminance) {
++    if (caps.ohos_dynamic_output_luminance &&
++        (incoming.SupportsHDR() ||
++         incoming.GetHDRMaxLuminanceRelative() > 1.0f)) {
+       display_color_spaces_.SetSDRMaxLuminanceNits(
+           incoming.GetSDRMaxLuminanceNits());
+       display_color_spaces_.SetHDRMaxLuminanceRelative(
+diff --git a/components/viz/service/display_embedder/skia_output_device_gl.cc b/components/viz/service/display_embedder/skia_output_device_gl.cc
+index 5c99a03..139efd4 100644
+--- a/components/viz/service/display_embedder/skia_output_device_gl.cc
++++ b/components/viz/service/display_embedder/skia_output_device_gl.cc
+@@ -166,6 +166,7 @@ SkiaOutputDeviceGL::SkiaOutputDeviceGL(
+       ui::GetOhosEglOutputColorSpaces(gl_surface_.get());
+   capabilities_.ohos_dynamic_output_luminance =
+       capabilities_.ohos_output_color_spaces.has_value() &&
++      capabilities_.ohos_output_color_spaces->SupportsHDR() &&
+       ui::OhosDynamicOutputLuminance();
+ #endif
+   // SRGB
+diff --git a/components/viz/service/frame_sinks/root_compositor_frame_sink_impl.cc b/components/viz/service/frame_sinks/root_compositor_frame_sink_impl.cc
+index 001cb31..a6344a9 100644
+--- a/components/viz/service/frame_sinks/root_compositor_frame_sink_impl.cc
++++ b/components/viz/service/frame_sinks/root_compositor_frame_sink_impl.cc
+@@ -789,9 +789,9 @@ void RootCompositorFrameSinkImpl::UpdateFrameIntervalDeciderSettings() {
+   // results keep the decider's immediate-boost/delayed-downshift ordering.
+   FrameIntervalMatcher::ContinuousRangeSettings range;
+   // Allow 1000/1001 cadences and integer-microsecond rounding at the bounds.
+-  // The NativeVSync provider clamps the final integer request to 60..120 Hz.
++  // The NativeVSync provider clamps the final integer request to 24..120 Hz.
+   range.min_interval = base::Hertz(120) - base::Microseconds(50);
+-  range.max_interval = base::Hertz(60) + base::Microseconds(50);
++  range.max_interval = base::Hertz(24) + base::Microseconds(50);
+   range.default_interval = base::Hertz(120);
+   settings.interval_settings = range;
+   settings.increase_frame_interval_timeout = base::Milliseconds(500);

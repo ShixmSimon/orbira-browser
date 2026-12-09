@@ -1,0 +1,63 @@
+diff --git a/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc b/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc
+index 086f79d..4a395b3 100644
+--- a/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc
++++ b/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc
+@@ -431,7 +431,8 @@ int BrowserWebContentsDelegate::GetTopControlsHeight() {
+   if (app_browser_controller_) {
+     return 0;
+   }
+-  if (const int height = chrome::ohos::GetAuraShellTopControlsHeight();
++  if (const int height = chrome::ohos::GetAuraShellTopControlsHeight(
++          window_->GetNativeWindow());
+       height > 0) {
+     return height;
+   }
+@@ -444,7 +445,8 @@ int BrowserWebContentsDelegate::GetTopControlsMinHeight() {
+   if (app_browser_controller_) {
+     return 0;
+   }
+-  return chrome::ohos::GetAuraShellTopControlsMinHeight();
++  return chrome::ohos::GetAuraShellTopControlsMinHeight(
++      window_->GetNativeWindow());
+ #else
+   return content::WebContentsDelegate::GetTopControlsMinHeight();
+ #endif
+@@ -459,7 +461,8 @@ bool BrowserWebContentsDelegate::DoBrowserControlsShrinkRendererSize(
+   // Room is made for the shell's bar rather than the page drawing under it
+   // at the top: shrink the viewport while the controls show at all, and
+   // give the page their room once they have slid away, as Android does.
+-  if (chrome::ohos::GetAuraShellTopControlsHeight() > 0) {
++  if (chrome::ohos::GetAuraShellTopControlsHeight(
++          window_->GetNativeWindow()) > 0) {
+     return !chrome::ohos::AreAuraShellBrowserControlsHidden(contents);
+   }
+ #endif
+diff --git a/content/browser/renderer_host/render_widget_host_view_aura.cc b/content/browser/renderer_host/render_widget_host_view_aura.cc
+index ff01761..3308d94 100644
+--- a/content/browser/renderer_host/render_widget_host_view_aura.cc
++++ b/content/browser/renderer_host/render_widget_host_view_aura.cc
+@@ -1111,10 +1111,21 @@ gfx::Size RenderWidgetHostViewAura::GetCompositorViewportPixelSize() {
+ }
+ 
+ gfx::Size RenderWidgetHostViewAura::GetRequestedRendererSize() {
++  gfx::Size size = RenderWidgetHostViewBase::GetRequestedRendererSize();
+   const float scale = GetDeviceScaleFactor();
+-  return scale > 0.0f ? gfx::ScaleToCeiledSize(
+-                            GetRequestedRendererSizeDevicePx(), 1.0f / scale)
+-                      : RenderWidgetHostViewBase::GetRequestedRendererSize();
++  const OhosReservedHeight reserved = GetOhosReservedHeight(host());
++  const int reserved_px =
++      reserved.controls_px +
++      (reserved.reserves_insets
++           ? static_cast<int>(std::ceil(insets_.bottom() * scale))
++           : 0);
++  if (scale <= 0.0f || reserved_px <= 0) {
++    return size;
++  }
++  const int height_dip =
++      static_cast<int>(std::floor(GetRequestedRendererSizeDevicePx().height() / scale));
++  size.set_height(std::clamp(height_dip, 0, size.height()));
++  return size;
+ }
+ #endif
+ 

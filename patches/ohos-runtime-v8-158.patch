@@ -1,0 +1,35 @@
+diff --git a/gin/array_buffer.cc b/gin/array_buffer.cc
+index 87e3f67..0b8a0d5 100644
+--- a/gin/array_buffer.cc
++++ b/gin/array_buffer.cc
+@@ -214,24 +214,13 @@ class ArrayBufferSharedMemoryMapper : public base::SharedMemoryMapper {
+     if (!mapping) {
+ #if BUILDFLAG(IS_OHOS)
+       const int sandbox_errno = errno;
+-      // Diagnostic only: test this same fd outside the V8 reservation, then
+-      // immediately unmap it. Never expose an out-of-sandbox ArrayBuffer.
+-      errno = 0;
+-      void* probe = mmap(nullptr, mapping_size,
+-                         PROT_READ | (write_allowed ? PROT_WRITE : 0),
+-                         MAP_SHARED, handle.fd, offset);
+-      const int probe_errno = probe == MAP_FAILED ? errno : 0;
+-      const bool probe_ok = probe != MAP_FAILED;
+-      if (probe_ok) {
+-        CHECK_EQ(0, munmap(probe, mapping_size));
+-      }
+       TRACE_EVENT_INSTANT("gpu", "OHOS.ArrayBufferSharedMemoryMapFailed",
+-                         "size", mapping_size, "offset", offset,
+-                         "write_allowed", write_allowed, "errno", sandbox_errno,
+-                         "sandbox_base", address_space->base(),
+-                         "sandbox_size", address_space->size(),
+-                         "subspaces", address_space->CanAllocateSubspaces(),
+-                         "plain_mmap_ok", probe_ok, "plain_mmap_errno", probe_errno);
++                          "size", mapping_size, "offset", offset,
++                          "write_allowed", write_allowed,
++                          "errno", sandbox_errno,
++                          "sandbox_base", address_space->base(),
++                          "sandbox_size", address_space->size(),
++                          "subspaces", address_space->CanAllocateSubspaces());
+       errno = sandbox_errno;
+ #endif
+       return std::nullopt;

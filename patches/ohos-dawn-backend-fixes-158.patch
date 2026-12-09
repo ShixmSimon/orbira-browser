@@ -1,0 +1,226 @@
+diff --git a/gpu/command_buffer/service/dawn_context_provider.cc b/gpu/command_buffer/service/dawn_context_provider.cc
+index d4793fd..07c41af 100644
+--- a/gpu/command_buffer/service/dawn_context_provider.cc
++++ b/gpu/command_buffer/service/dawn_context_provider.cc
+@@ -282,9 +282,9 @@ std::vector<const char*> GetEnabledToggles(
+ #endif
+ 
+   if (backend_type == wgpu::BackendType::Vulkan) {
+-#if BUILDFLAG(IS_ANDROID)
+-    // Enable this toggle for all Android devices suspecting vulkan image size
+-    // mismatch causing SharedTextureMemory creation failures, leading to
++#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_OHOS)
++    // Enable this toggle for all Android/OHOS devices suspecting vulkan image
++    // size mismatch causing SharedTextureMemory creation failures, leading to
+     // promise image creation failures. See https://crbug.com/377935752 for
+     // details.
+     enabled_toggles.push_back(
+@@ -314,7 +314,7 @@ std::vector<wgpu::FeatureName> GetRequiredFeatures(
+   std::vector<wgpu::FeatureName> features = {
+       wgpu::FeatureName::DawnInternalUsages,
+       wgpu::FeatureName::ImplicitDeviceSynchronization,
+-#if BUILDFLAG(IS_ANDROID)
++#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_OHOS)
+       wgpu::FeatureName::TextureCompressionETC2,
+ #endif
+   };
+@@ -504,7 +504,8 @@ wgpu::BackendType DawnContextProvider::GetDefaultBackendType() {
+   }
+ #if BUILDFLAG(IS_WIN)
+   return wgpu::BackendType::D3D11;
+-#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID)
++#elif BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID) || \
++    BUILDFLAG(IS_OHOS)
+   return wgpu::BackendType::Vulkan;
+ #elif BUILDFLAG(IS_APPLE)
+   return wgpu::BackendType::Metal;
+@@ -985,10 +986,11 @@ bool DawnSharedContext::Initialize(
+   }
+ 
+   if (adapters.empty()) {
+-    // On Android, it's expected that some devices might not support Dawn atm.
++    // On Android/OHOS, it's expected that some devices might not support Dawn atm.
+     // So don't generate report for it.
+     LogInitFailure("No adapters found.",
+-                   /*generate_crash_report=*/!BUILDFLAG(IS_ANDROID),
++                   /*generate_crash_report=*/!BUILDFLAG(IS_ANDROID) &&
++                       !BUILDFLAG(IS_OHOS),
+                    backend_type, force_fallback_adapter);
+     return false;
+   }
+@@ -996,7 +998,8 @@ bool DawnSharedContext::Initialize(
+ 
+   if (!validate_adapter_fn(backend_type, adapter_)) {
+     LogInitFailure("Validate adapter failed.",
+-                   /*generate_crash_report=*/!BUILDFLAG(IS_ANDROID),
++                   /*generate_crash_report=*/!BUILDFLAG(IS_ANDROID) &&
++                       !BUILDFLAG(IS_OHOS),
+                    backend_type, force_fallback_adapter);
+     return false;
+   }
+diff --git a/gpu/command_buffer/service/shared_image/ozone_image_backing.cc b/gpu/command_buffer/service/shared_image/ozone_image_backing.cc
+index e4a4239..1297990 100644
+--- a/gpu/command_buffer/service/shared_image/ozone_image_backing.cc
++++ b/gpu/command_buffer/service/shared_image/ozone_image_backing.cc
+@@ -209,8 +209,9 @@ std::unique_ptr<DawnImageRepresentation> OzoneImageBacking::ProduceDawn(
+   const bool native_yuv = dawn_format == viz::MultiPlaneFormat::kNV12 ||
+                           dawn_format == viz::MultiPlaneFormat::kP010;
+   if (native_yuv && backend_type == wgpu::BackendType::Vulkan &&
+-      context_state && (context_state->GrContextIsGL() ||
+-                        context_state->IsGraphiteDawnVulkan())) {
++      context_state &&
++      (context_state->GrContextIsGL() || context_state->GrContextIsVulkan() ||
++       context_state->IsGraphiteDawnVulkan())) {
+     wgpu::SharedTextureMemory imported_memory;
+     if (context_state->IsGraphiteDawnVulkan() &&
+         device.Get() == context_state_->dawn_context_provider()->GetDevice().Get()) {
+diff --git a/gpu/command_buffer/service/shared_image/shared_image_factory.cc b/gpu/command_buffer/service/shared_image/shared_image_factory.cc
+index 04f8630..6c36ec8 100644
+--- a/gpu/command_buffer/service/shared_image/shared_image_factory.cc
++++ b/gpu/command_buffer/service/shared_image/shared_image_factory.cc
+@@ -432,18 +432,24 @@ SharedImageFactory::SharedImageFactory(
+     if (gr_context_type_ == GrContextType::kVulkan) {
+       factories_.push_back(std::make_unique<ExternalVkImageBackingFactory>(
+           context_state_, /*enable_webgpu_on_vk_via_gl_interop=*/false));
++      const bool native_buffer_interop =
++          context_state_ && context_state_->vk_context_provider() &&
++          ui::CanImportOhosVideoVulkan(
++              context_state_->vk_context_provider()->GetDeviceQueue()) &&
++          gl::GLFence::IsGpuFenceSupported();
++      LOG(WARNING) << "OHOS Vulkan SharedImage bridge enabled; "
++                   << "external_object_interop="
++                   << context_state_->support_vulkan_external_object()
++                   << " native_buffer_interop=" << native_buffer_interop
++                   << "; external_vk_webgpu_gl_interop=0";
+     }
+-    const bool native_buffer_interop =
+-        gr_context_type_ == GrContextType::kVulkan && context_state_ &&
+-        context_state_->vk_context_provider() &&
+-        ui::CanImportOhosVideoVulkan(
+-            context_state_->vk_context_provider()->GetDeviceQueue()) &&
+-        gl::GLFence::IsGpuFenceSupported();
+-    LOG(WARNING) << "OHOS Vulkan SharedImage bridge enabled; "
+-                 << "external_object_interop="
+-                 << context_state_->support_vulkan_external_object()
+-                 << " native_buffer_interop=" << native_buffer_interop
+-                 << "; WebGPU shared images disabled";
++#if BUILDFLAG(SKIA_USE_DAWN)
++    else {
++      LOG(WARNING) << "OHOS Graphite Dawn SharedImage bridge enabled; "
++                   << "video_native_buffers="
++                   << SupportsOhosGraphiteVideo(context_state_.get());
++    }
++#endif
+   }
+ #endif
+ #endif  // BUILDFLAG(IS_OZONE)
+diff --git a/gpu/command_buffer/service/webgpu_decoder_impl.cc b/gpu/command_buffer/service/webgpu_decoder_impl.cc
+index f080696..2c13630 100644
+--- a/gpu/command_buffer/service/webgpu_decoder_impl.cc
++++ b/gpu/command_buffer/service/webgpu_decoder_impl.cc
+@@ -1680,7 +1680,6 @@ WGPUFuture WebGPUDecoderImpl::RequestDeviceImpl(
+ 
+ #if BUILDFLAG(IS_OHOS)
+       wgpu::FeatureName::OpaqueYCbCrAndroidForExternalTexture,
+-      wgpu::FeatureName::SharedFenceVkSemaphoreOpaqueFD,
+ #endif
+ 
+       wgpu::FeatureName::SharedTextureMemoryD3D11Texture2D,
+@@ -1697,6 +1696,13 @@ WGPUFuture WebGPUDecoderImpl::RequestDeviceImpl(
+       required_features.push_back(feature);
+     }
+   }
++#if BUILDFLAG(IS_OHOS)
++  // Dawn enforces that SyncFD and VkSemaphoreOpaqueFD are mutually exclusive.
++  if (!adapter_obj.HasFeature(wgpu::FeatureName::SharedFenceSyncFD) &&
++      adapter_obj.HasFeature(wgpu::FeatureName::SharedFenceVkSemaphoreOpaqueFD)) {
++    required_features.push_back(wgpu::FeatureName::SharedFenceVkSemaphoreOpaqueFD);
++  }
++#endif
+ 
+   // Require platform-specific SharedBufferMemory feature to support
+   // importing transfer buffer into Dawn as shared buffer memory in dawn
+diff --git a/gpu/config/gpu_finch_features.cc b/gpu/config/gpu_finch_features.cc
+index dff99c9..5dbc438 100644
+--- a/gpu/config/gpu_finch_features.cc
++++ b/gpu/config/gpu_finch_features.cc
+@@ -437,7 +437,7 @@ BASE_FEATURE(kSkiaGraphitePrecompilation, base::FEATURE_DISABLED_BY_DEFAULT);
+ 
+ // Whether to use PersistentCache for Skia Graphite's pipeline cache.
+ BASE_FEATURE(kSkiaGraphiteUsePersistentCache,
+-#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_WIN)
++#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_WIN) || BUILDFLAG(IS_OHOS)
+              base::FEATURE_ENABLED_BY_DEFAULT
+ #else
+              base::FEATURE_DISABLED_BY_DEFAULT
+@@ -559,9 +559,9 @@ namespace {
+ bool IsSkiaGraphiteSupportedByDevice() {
+ #if BUILDFLAG(IS_APPLE)
+   return true;
+-#elif BUILDFLAG(IS_ANDROID)
+-  // Graphite on Android uses the Dawn Vulkan backend. Only enable Graphite if
+-  // device would already be using Ganesh/Vulkan.
++#elif BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_OHOS)
++  // Graphite on Android/OHOS uses the Dawn Vulkan backend. Only enable Graphite
++  // if device would already be using Ganesh/Vulkan.
+   return IsUsingVulkan();
+ #elif BUILDFLAG(IS_CHROMEOS)
+   // Graphite on ChromeOS uses the Dawn Vulkan backend. Only enable Graphite
+diff --git a/gpu/config/gpu_info_collector.cc b/gpu/config/gpu_info_collector.cc
+index 8b3210f..4e3aaaa 100644
+--- a/gpu/config/gpu_info_collector.cc
++++ b/gpu/config/gpu_info_collector.cc
+@@ -301,7 +301,7 @@ void GetDawnTogglesForSkiaGraphite(
+ #endif  // BUILDFLAG(IS_WIN)
+   if (backend_type == wgpu::BackendType::Vulkan) {
+     force_enabled_toggles->push_back("vulkan_monolithic_pipeline_cache");
+-#if BUILDFLAG(IS_ANDROID)
++#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_OHOS)
+     force_enabled_toggles->push_back(
+         "ignore_imported_ahardwarebuffer_vulkan_image_size");
+ #endif
+@@ -366,7 +366,8 @@ void ReportWebGPUAdapterMetrics(dawn::native::Instance* instance) {
+ 
+ void ReportWebGPUSupportMetrics(dawn::native::Instance* instance) {
+   static BASE_FEATURE(kCollectWebGPUSupportMetrics,
+-#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_LINUX) || \
++    BUILDFLAG(IS_OHOS)
+                       base::FEATURE_DISABLED_BY_DEFAULT);
+ #else
+                       base::FEATURE_ENABLED_BY_DEFAULT);
+diff --git a/gpu/ipc/service/gpu_init.cc b/gpu/ipc/service/gpu_init.cc
+index 6556ebd..81e0108 100644
+--- a/gpu/ipc/service/gpu_init.cc
++++ b/gpu/ipc/service/gpu_init.cc
+@@ -1376,7 +1376,7 @@ void GpuInitLegacy::InitializeInProcess(base::CommandLine* command_line,
+ #endif  // BUILDFLAG(IS_ANDROID)
+ 
+   InitializeDawnProcs();
+-#if !BUILDFLAG(IS_ANDROID)
++#if !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_OHOS)
+   if (gpu_preferences_.gr_context_type == GrContextType::kGraphiteDawn) {
+     if (!InitializeDawn()) {
+       if (gpu_feature_info_.status_values[GPU_FEATURE_TYPE_SKIA_GRAPHITE] !=
+@@ -1388,7 +1388,7 @@ void GpuInitLegacy::InitializeInProcess(base::CommandLine* command_line,
+       }
+     }
+   }
+-#endif  // BUILDFLAG(IS_ANDROID)
++#endif  // !BUILDFLAG(IS_ANDROID) && !BUILDFLAG(IS_OHOS)
+ 
+   SetSkiaBackendType();
+   RecordUMA();
+diff --git a/third_party/blink/renderer/modules/webgpu/gpu.cc b/third_party/blink/renderer/modules/webgpu/gpu.cc
+index 74daeb1..b795fde 100644
+--- a/third_party/blink/renderer/modules/webgpu/gpu.cc
++++ b/third_party/blink/renderer/modules/webgpu/gpu.cc
+@@ -401,7 +401,7 @@ V8GPUTextureFormat GPU::getPreferredCanvasFormat() {
+ }
+ 
+ wgpu::TextureFormat GPU::GetPreferredCanvasFormat() {
+-#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_LINUX)
++#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_OHOS)
+   // Interop of vulkan and GL has mesa driver bugs for BGRA format
+   // See anglebug.com/40644739
+   return wgpu::TextureFormat::RGBA8Unorm;

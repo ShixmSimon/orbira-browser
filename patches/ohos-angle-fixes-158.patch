@@ -1,0 +1,815 @@
+diff --git a/gni/angle.gni b/gni/angle.gni
+index 8e9f1c9..da058bf 100644
+--- a/gni/angle.gni
++++ b/gni/angle.gni
+@@ -245,7 +245,7 @@ declare_args() {
+ 
+   # Disable null backend to save space for official build.
+   angle_enable_null = !is_official_build
+-  angle_enable_gl_desktop_backend = !is_android && !is_ios
++  angle_enable_gl_desktop_backend = !is_android && !is_ios && !is_ohos
+ 
+   angle_enable_metal = is_apple
+ 
+@@ -465,7 +465,7 @@ if (angle_has_build) {
+ }
+ 
+ # Enable max lto optimization
+-if (is_android && angle_enable_vulkan) {
++if ((is_android || (is_ohos && angle_has_build)) && angle_enable_vulkan) {
+   angle_common_configs += [ "//build/config/compiler:thinlto_optimize_max" ]
+   angle_remove_configs += [ "//build/config/compiler:thinlto_optimize_default" ]
+ }
+diff --git a/include/platform/autogen/FeaturesVk_autogen.h b/include/platform/autogen/FeaturesVk_autogen.h
+index f76e82f..e75ecfd 100644
+--- a/include/platform/autogen/FeaturesVk_autogen.h
++++ b/include/platform/autogen/FeaturesVk_autogen.h
+@@ -1796,6 +1796,12 @@ struct FeaturesVk : FeatureSetBase
+         &members,
+     };
+ 
++    FeatureInfo bindEmptyUniformsAndXfbDescriptorSet = {
++        "bindEmptyUniformsAndXfbDescriptorSet",
++        FeatureCategory::VulkanWorkarounds,
++        &members,
++    };
++
+ };
+ 
+ inline FeaturesVk::FeaturesVk()  = default;
+diff --git a/include/platform/vk_features.json b/include/platform/vk_features.json
+index ccfa653..c2cd072 100644
+--- a/include/platform/vk_features.json
++++ b/include/platform/vk_features.json
+@@ -2362,6 +2362,13 @@
+                 "Allow preferPipelineBinaries where VK_KHR_pipeline_binary is supported, for testing."
+             ],
+             "issue": "http://anglebug.com/481364092"
++        },
++        {
++            "name": "bind_empty_uniforms_and_xfb_descriptor_set",
++            "category": "Workarounds",
++            "description": [
++                "Always bind a valid descriptor set for UniformsAndXfb (set 0) even when a program has no default uniforms."
++            ]
+         }
+     ]
+ }
+diff --git a/src/common/platform_helpers.h b/src/common/platform_helpers.h
+index d078be1..b2ce1ec 100644
+--- a/src/common/platform_helpers.h
++++ b/src/common/platform_helpers.h
+@@ -78,6 +78,15 @@ inline constexpr bool IsMac()
+ #endif
+ }
+ 
++inline constexpr bool IsOhos()
++{
++#if defined(ANGLE_PLATFORM_OHOS)
++    return true;
++#else
++    return false;
++#endif
++}
++
+ inline constexpr bool IsWindows()
+ {
+ #if defined(ANGLE_PLATFORM_WINDOWS)
+diff --git a/src/common/vulkan/vulkan_icd.cpp b/src/common/vulkan/vulkan_icd.cpp
+index 934fd84..0709fcf 100644
+--- a/src/common/vulkan/vulkan_icd.cpp
++++ b/src/common/vulkan/vulkan_icd.cpp
+@@ -116,10 +116,10 @@ ScopedVkLoaderEnvironment::ScopedVkLoaderEnvironment(bool enableDebugLayers, vk:
+       mChangedICDEnv(false),
+       mChangedNoDeviceSelect(false)
+ {
+-// Changing CWD and setting environment variables makes no sense on Android,
+-// since this code is a part of Java application there.
+-// Android Vulkan loader doesn't need this either.
+-#if !defined(ANGLE_PLATFORM_ANDROID)
++// Changing CWD and setting environment variables makes no sense on Android/OHOS,
++// since this code runs inside an app process and mutating process-global CWD is
++// not thread-safe. The platform Vulkan loader doesn't need this either.
++#if !defined(ANGLE_PLATFORM_ANDROID) && !defined(ANGLE_PLATFORM_OHOS)
+     if (icd == vk::ICD::Mock)
+     {
+         if (!setICDEnvironment(WrapICDEnvironment(ANGLE_VK_MOCK_ICD_JSON).c_str()))
+@@ -173,7 +173,7 @@ ScopedVkLoaderEnvironment::ScopedVkLoaderEnvironment(bool enableDebugLayers, vk:
+         }
+ #    endif  // defined(ANGLE_VK_LAYERS_DIR)
+     }
+-#endif  // !defined(ANGLE_PLATFORM_ANDROID)
++#endif  // !defined(ANGLE_PLATFORM_ANDROID) && !defined(ANGLE_PLATFORM_OHOS)
+ 
+     if (IsMSan() || IsASan())
+     {
+@@ -189,10 +189,10 @@ ScopedVkLoaderEnvironment::~ScopedVkLoaderEnvironment()
+ {
+     if (mChangedCWD)
+     {
+-#if !defined(ANGLE_PLATFORM_ANDROID)
++#if !defined(ANGLE_PLATFORM_ANDROID) && !defined(ANGLE_PLATFORM_OHOS)
+         ASSERT(mPreviousCWD.valid());
+         angle::SetCWD(mPreviousCWD.value().c_str());
+-#endif  // !defined(ANGLE_PLATFORM_ANDROID)
++#endif  // !defined(ANGLE_PLATFORM_ANDROID) && !defined(ANGLE_PLATFORM_OHOS)
+     }
+     if (mChangedICDEnv)
+     {
+diff --git a/src/gpu_info_util/SystemInfo.cpp b/src/gpu_info_util/SystemInfo.cpp
+index e4699c4..29dc7be 100644
+--- a/src/gpu_info_util/SystemInfo.cpp
++++ b/src/gpu_info_util/SystemInfo.cpp
+@@ -36,6 +36,8 @@ std::string VendorName(VendorID vendor)
+             return "Broadcom";
+         case kVendorID_GOOGLE:
+             return "Google";
++        case kVendorID_Huawei:
++            return "Huawei";
+         case kVendorID_ImgTec:
+             return "ImgTec";
+         case kVendorID_Intel:
+@@ -143,6 +145,11 @@ bool IsBroadcom(VendorID vendorId)
+     return vendorId == kVendorID_Broadcom;
+ }
+ 
++bool IsHuawei(VendorID vendorId)
++{
++    return vendorId == kVendorID_Huawei;
++}
++
+ bool IsImgTec(VendorID vendorId)
+ {
+     return vendorId == kVendorID_ImgTec;
+diff --git a/src/gpu_info_util/SystemInfo.h b/src/gpu_info_util/SystemInfo.h
+index c9e5e8b..df45a1d 100644
+--- a/src/gpu_info_util/SystemInfo.h
++++ b/src/gpu_info_util/SystemInfo.h
+@@ -106,6 +106,7 @@ constexpr VendorID kVendorID_AMD           = 0x1002;
+ constexpr VendorID kVendorID_ARM           = 0x13B5;
+ constexpr VendorID kVendorID_Broadcom      = 0x14E4;
+ constexpr VendorID kVendorID_GOOGLE        = 0x1AE0;
++constexpr VendorID kVendorID_Huawei        = 0x19E5;
+ constexpr VendorID kVendorID_ImgTec        = 0x1010;
+ constexpr VendorID kVendorID_Intel         = 0x8086;
+ constexpr VendorID kVendorID_NVIDIA        = 0x10DE;
+@@ -137,6 +138,7 @@ constexpr DeviceID kDeviceID_UHD630Mobile = 0x3E9B;
+ bool IsAMD(VendorID vendorId);
+ bool IsARM(VendorID vendorId);
+ bool IsBroadcom(VendorID vendorId);
++bool IsHuawei(VendorID vendorId);
+ bool IsImgTec(VendorID vendorId);
+ bool IsIntel(VendorID vendorId);
+ bool IsKazan(VendorID vendorId);
+diff --git a/src/gpu_info_util/SystemInfo_vulkan.cpp b/src/gpu_info_util/SystemInfo_vulkan.cpp
+index adfea9e..965c91a 100644
+--- a/src/gpu_info_util/SystemInfo_vulkan.cpp
++++ b/src/gpu_info_util/SystemInfo_vulkan.cpp
+@@ -62,6 +62,11 @@ VersionInfo ParseSwiftShaderVulkanDriverVersion(uint32_t driverVersion)
+     return ParseGenericDriverVersion(driverVersion);
+ }
+ 
++VersionInfo ParseHuaweiVulkanDriverVersion(uint32_t driverVersion)
++{
++    return ParseGenericDriverVersion(driverVersion);
++}
++
+ VersionInfo ParseImaginationVulkanDriverVersion(uint32_t driverVersion)
+ {
+     return ParseGenericDriverVersion(driverVersion);
+@@ -604,6 +609,10 @@ bool GetSystemInfoVulkanWithICD(SystemInfo *info, vk::ICD preferredICD)
+                 gpu.detailedDriverVersion =
+                     ParseSwiftShaderVulkanDriverVersion(properties.driverVersion);
+                 break;
++            case kVendorID_Huawei:
++                gpu.driverVendor          = "Huawei";
++                gpu.detailedDriverVersion = ParseHuaweiVulkanDriverVersion(properties.driverVersion);
++                break;
+             case kVendorID_ImgTec:
+                 gpu.driverVendor                = "Imagination Technologies Limited";
+                 gpu.detailedDriverVersion =
+diff --git a/src/gpu_info_util/SystemInfo_vulkan.h b/src/gpu_info_util/SystemInfo_vulkan.h
+index 5d633fc..1b22dba 100644
+--- a/src/gpu_info_util/SystemInfo_vulkan.h
++++ b/src/gpu_info_util/SystemInfo_vulkan.h
+@@ -24,6 +24,7 @@ VersionInfo ParseAMDVulkanDriverVersion(uint32_t version);
+ VersionInfo ParseArmVulkanDriverVersion(uint32_t version);
+ VersionInfo ParseBroadcomVulkanDriverVersion(uint32_t version);
+ VersionInfo ParseSwiftShaderVulkanDriverVersion(uint32_t version);
++VersionInfo ParseHuaweiVulkanDriverVersion(uint32_t version);
+ VersionInfo ParseImaginationVulkanDriverVersion(uint32_t version);
+ VersionInfo ParseIntelWindowsVulkanDriverVersion(uint32_t version);
+ VersionInfo ParseKazanVulkanDriverVersion(uint32_t version);
+diff --git a/src/libANGLE/Display.cpp b/src/libANGLE/Display.cpp
+index 8c68550..22e307b 100644
+--- a/src/libANGLE/Display.cpp
++++ b/src/libANGLE/Display.cpp
+@@ -505,7 +505,7 @@ EGLAttrib GetDisplayTypeFromEnvironment()
+ #elif defined(ANGLE_ENABLE_VULKAN) && defined(ANGLE_PLATFORM_ANDROID)
+     return EGL_PLATFORM_ANGLE_TYPE_VULKAN_ANGLE;
+ #elif defined(ANGLE_ENABLE_OPENGL)
+-#    if defined(ANGLE_PLATFORM_ANDROID) || defined(ANGLE_USE_GBM)
++#    if defined(ANGLE_PLATFORM_ANDROID) || defined(ANGLE_PLATFORM_OHOS) || defined(ANGLE_USE_GBM)
+     return EGL_PLATFORM_ANGLE_TYPE_OPENGLES_ANGLE;
+ #    else
+     return EGL_PLATFORM_ANGLE_TYPE_OPENGL_ANGLE;
+diff --git a/src/libANGLE/renderer/driver_utils.cpp b/src/libANGLE/renderer/driver_utils.cpp
+index 6ae49b8..81eb9e8 100644
+--- a/src/libANGLE/renderer/driver_utils.cpp
++++ b/src/libANGLE/renderer/driver_utils.cpp
+@@ -236,6 +236,8 @@ std::string GetVendorString(uint32_t vendorId)
+             return "Broadcom";
+         case VENDOR_ID_GOOGLE:
+             return "Google";
++        case VENDOR_ID_HUAWEI:
++            return "Huawei";
+         case VENDOR_ID_INTEL:
+             return "Intel";
+         case VENDOR_ID_MESA:
+diff --git a/src/libANGLE/renderer/driver_utils.h b/src/libANGLE/renderer/driver_utils.h
+index 1b86d3c..0d3a67b 100644
+--- a/src/libANGLE/renderer/driver_utils.h
++++ b/src/libANGLE/renderer/driver_utils.h
+@@ -32,6 +32,7 @@ enum VendorID : uint32_t
+     // Broadcom devices won't use PCI, but this is their Vulkan vendor id.
+     VENDOR_ID_BROADCOM      = 0x14E4,
+     VENDOR_ID_GOOGLE        = 0x1AE0,
++    VENDOR_ID_HUAWEI        = 0x19E5,
+     VENDOR_ID_INTEL         = 0x8086,
+     VENDOR_ID_MESA          = 0x10005,
+     VENDOR_ID_MICROSOFT     = 0x1414,
+@@ -87,6 +88,11 @@ inline bool IsGoogle(uint32_t vendorId)
+     return vendorId == VENDOR_ID_GOOGLE;
+ }
+ 
++inline bool IsHuawei(uint32_t vendorId)
++{
++    return vendorId == VENDOR_ID_HUAWEI;
++}
++
+ inline bool IsMicrosoft(uint32_t vendorId)
+ {
+     return vendorId == VENDOR_ID_MICROSOFT;
+@@ -211,6 +217,7 @@ using angle::IsFuchsia;
+ using angle::IsIOS;
+ using angle::IsLinux;
+ using angle::IsMac;
++using angle::IsOhos;
+ using angle::IsWindows;
+ using angle::IsWindows10OrLater;
+ using angle::IsWindows8OrLater;
+diff --git a/src/libANGLE/renderer/gl/BUILD.gn b/src/libANGLE/renderer/gl/BUILD.gn
+index b2869f8..17adf0a 100644
+--- a/src/libANGLE/renderer/gl/BUILD.gn
++++ b/src/libANGLE/renderer/gl/BUILD.gn
+@@ -54,13 +54,18 @@ angle_source_set("angle_gl_backend") {
+     deps += [ "$angle_root:angle_d3d_format_tables" ]
+   }
+ 
++  libs = []
+   if (angle_use_x11) {
+-    libs = [
++    libs += [
+       "X11",
+       "Xi",
+       "Xext",
+     ]
+   }
++  if (is_ohos) {
++    # OHNativeWindowBuffer helpers used by DisplayEGL's OHOS image sibling.
++    libs += [ "native_window" ]
++  }
+   if (is_android || is_linux || is_chromeos || is_ohos) {
+     deps += [ "$angle_root/src/common/linux:angle_dma_buf" ]
+   }
+diff --git a/src/libANGLE/renderer/gl/egl/DisplayEGL.cpp b/src/libANGLE/renderer/gl/egl/DisplayEGL.cpp
+index 0a0d99f..e7732e7 100644
+--- a/src/libANGLE/renderer/gl/egl/DisplayEGL.cpp
++++ b/src/libANGLE/renderer/gl/egl/DisplayEGL.cpp
+@@ -29,6 +29,7 @@
+ #include "libANGLE/renderer/gl/renderergl_utils.h"
+ 
+ #if defined(ANGLE_PLATFORM_OHOS)
++#    include <native_buffer/native_buffer.h>
+ #    include <native_window/external_window.h>
+ #endif
+ 
+@@ -105,40 +106,53 @@ class NativeBufferImageSiblingOHOS : public ExternalImageSiblingEGL
+     explicit NativeBufferImageSiblingOHOS(EGLClientBuffer buffer)
+         : mBuffer(static_cast<OHNativeWindowBuffer *>(buffer)), mFormat(GL_NONE)
+     {
+-        OH_NativeWindow_NativeObjectReference(mBuffer);
++        if (mBuffer != nullptr)
++        {
++            OH_NativeWindow_NativeObjectReference(mBuffer);
++        }
+     }
+     ~NativeBufferImageSiblingOHOS() override
+     {
+-        OH_NativeWindow_NativeObjectUnreference(mBuffer);
++        if (mBuffer != nullptr)
++        {
++            OH_NativeWindow_NativeObjectUnreference(mBuffer);
++        }
+     }
+ 
+     egl::Error initialize(const egl::Display *display) override
+     {
+-        BufferHandle *handle = OH_NativeWindow_GetBufferHandleFromNative(mBuffer);
++        BufferHandle *handle =
++            mBuffer != nullptr ? OH_NativeWindow_GetBufferHandleFromNative(mBuffer) : nullptr;
+         if (handle == nullptr)
+         {
+             return egl::Error(EGL_BAD_PARAMETER, "No BufferHandle for the OHNativeWindowBuffer.");
+         }
+         mSize = gl::Extents(handle->width, handle->height, 1);
+-        // OH_NativeBuffer_Format values.
+         switch (handle->format)
+         {
+-            case 11:  // NATIVEBUFFER_PIXEL_FMT_RGBX_8888
++            case NATIVEBUFFER_PIXEL_FMT_RGB_565:
++                mFormat = gl::Format(GL_RGB565);
++                break;
++            case NATIVEBUFFER_PIXEL_FMT_RGB_888:
++            case NATIVEBUFFER_PIXEL_FMT_RGBX_8888:
+                 mFormat = gl::Format(GL_RGB8);
+                 break;
+-            case 12:  // NATIVEBUFFER_PIXEL_FMT_RGBA_8888
++            case NATIVEBUFFER_PIXEL_FMT_RGBA_8888:
+                 mFormat = gl::Format(GL_RGBA8);
+                 break;
+-            case 34:  // NATIVEBUFFER_PIXEL_FMT_RGBA_1010102
++            case NATIVEBUFFER_PIXEL_FMT_RGBA_1010102:
+                 mFormat = gl::Format(GL_RGB10_A2);
+                 break;
+-            case 20:  // NATIVEBUFFER_PIXEL_FMT_BGRA_8888
++            case NATIVEBUFFER_PIXEL_FMT_RGBA16_FLOAT:
++                mFormat = gl::Format(GL_RGBA16F);
++                break;
++            case NATIVEBUFFER_PIXEL_FMT_BGRA_8888:
+                 mFormat = gl::Format(GL_BGRA8_EXT);
+                 break;
+-            case 24:  // NATIVEBUFFER_PIXEL_FMT_YCBCR_420_SP
+-            case 25:  // NATIVEBUFFER_PIXEL_FMT_YCRCB_420_SP
+-            case 35:  // NATIVEBUFFER_PIXEL_FMT_YCBCR_P010
+-            case 36:  // NATIVEBUFFER_PIXEL_FMT_YCRCB_P010
++            case NATIVEBUFFER_PIXEL_FMT_YCBCR_420_SP:
++            case NATIVEBUFFER_PIXEL_FMT_YCRCB_420_SP:
++            case NATIVEBUFFER_PIXEL_FMT_YCBCR_P010:
++            case NATIVEBUFFER_PIXEL_FMT_YCRCB_P010:
+                 mFormat = gl::Format(GL_RGB8);
+                 mYUV    = true;
+                 break;
+@@ -795,7 +809,11 @@ egl::ConfigSet DisplayEGL::generateConfigs()
+ 
+ bool DisplayEGL::isValidNativeWindow(EGLNativeWindowType window) const
+ {
++#if defined(ANGLE_PLATFORM_OHOS)
++    return window != 0;
++#else
+     return true;
++#endif
+ }
+ 
+ egl::Error DisplayEGL::validateClientBuffer(const egl::Config *configuration,
+@@ -968,6 +986,12 @@ void DisplayEGL::generateExtensions(egl::DisplayExtensions *outExtensions) const
+             mEGL->hasExtension("EGL_EXT_gl_colorspace_scrgb_linear");
+         outExtensions->glColorspaceDisplayP3Passthrough =
+             mEGL->hasExtension("EGL_EXT_gl_colorspace_display_p3_passthrough");
++        outExtensions->glColorspaceBt2020Linear =
++            mEGL->hasExtension("EGL_EXT_gl_colorspace_bt2020_linear");
++        outExtensions->glColorspaceBt2020Pq =
++            mEGL->hasExtension("EGL_EXT_gl_colorspace_bt2020_pq");
++        outExtensions->glColorspaceBt2020Hlg =
++            mEGL->hasExtension("EGL_EXT_gl_colorspace_bt2020_hlg");
+         outExtensions->imageGlColorspace = mEGL->hasExtension("EGL_EXT_image_gl_colorspace");
+     }
+ 
+diff --git a/src/libANGLE/renderer/gl/egl/FunctionsEGLDL.cpp b/src/libANGLE/renderer/gl/egl/FunctionsEGLDL.cpp
+index 2f03098..f5993dc 100644
+--- a/src/libANGLE/renderer/gl/egl/FunctionsEGLDL.cpp
++++ b/src/libANGLE/renderer/gl/egl/FunctionsEGLDL.cpp
+@@ -64,42 +64,70 @@ egl::Error FunctionsEGLDL::initialize(EGLAttrib platformType,
+     return FunctionsEGL::initialize(platformType, nativeDisplay);
+ }
+ 
++#if defined(ANGLE_PLATFORM_OHOS)
++namespace
++{
++void *GetNativeGLESHandle()
++{
++    static void *gles = dlopen("libGLESv3.so", RTLD_NOW | RTLD_LOCAL);
++    return gles;
++}
++}  // namespace
++#endif
++
+ void *FunctionsEGLDL::getProcAddress(const char *name) const
+ {
+ #if defined(ANGLE_PLATFORM_OHOS)
+-    // EGLImages of HarmonyOS native buffers (EGL_NATIVE_BUFFER_OHOS) have to
+-    // be made by the wrapper's own eglCreateImageKHR. The entry point
+-    // eglGetProcAddress hands back goes past the wrapper, does not know the
+-    // display the wrapper gave out, and fails with EGL_BAD_DISPLAY -- in
+-    // every process, not only where OHOS_ANGLE_WRAPPER_EXPORTS is set. So the
+-    // image functions, and binding an image to a texture, always come from
+-    // the wrapper's exports, the way an NDK app reaches them.
+-    static const char *const kImageEntryPoints[] = {
+-        "eglCreateImage", "eglCreateImageKHR", "eglDestroyImage", "eglDestroyImageKHR"};
+-    for (const char *imageEntryPoint : kImageEntryPoints)
++    // EGLImages of HarmonyOS native buffers (EGL_NATIVE_BUFFER_OHOS) and EGL
++    // sync objects operating on the wrapper's EGLDisplay have to go through
++    // the wrapper's own exports rather than raw vendor entry points returned
++    // by eglGetProcAddress, which can reject the wrapped display with
++    // EGL_BAD_DISPLAY -- in every process, not only where
++    // OHOS_ANGLE_WRAPPER_EXPORTS is set. If the wrapper does not export a
++    // given symbol, lookup falls through cleanly to eglGetProcAddress below.
++    static const char *const kWrapperDisplayEntryPoints[] = {
++        "eglCreateImage",
++        "eglCreateImageKHR",
++        "eglDestroyImage",
++        "eglDestroyImageKHR",
++        "eglCreateSync",
++        "eglCreateSyncKHR",
++        "eglDestroySync",
++        "eglDestroySyncKHR",
++        "eglClientWaitSync",
++        "eglClientWaitSyncKHR",
++        "eglWaitSync",
++        "eglWaitSyncKHR",
++        "eglGetSyncAttrib",
++        "eglGetSyncAttribKHR",
++        "eglDupNativeFenceFDANDROID",
++    };
++    if (nativeEGLHandle != nullptr)
+     {
+-        if (strcmp(name, imageEntryPoint) == 0)
++        for (const char *entryPoint : kWrapperDisplayEntryPoints)
+         {
+-            if (void *exported = dlsym(nativeEGLHandle, name))
++            if (strcmp(name, entryPoint) == 0)
+             {
+-                return exported;
++                if (void *exported = dlsym(nativeEGLHandle, name))
++                {
++                    return exported;
++                }
++                break;
+             }
+         }
+     }
+     if (strcmp(name, "glEGLImageTargetTexture2DOES") == 0 ||
+         strcmp(name, "glEGLImageTargetRenderbufferStorageOES") == 0)
+     {
+-        static void *glesForImages = dlopen("libGLESv3.so", RTLD_NOW | RTLD_LOCAL);
+-        if (glesForImages != nullptr)
++        if (void *gles = GetNativeGLESHandle())
+         {
+-            if (void *exported = dlsym(glesForImages, name))
++            if (void *exported = dlsym(gles, name))
+             {
+                 return exported;
+             }
+         }
+     }
+-#endif
+-#if defined(ANGLE_PLATFORM_OHOS)
++
+     // HarmonyOS's libEGL.so and libGLESv3.so are a wrapper over the vendor
+     // driver. A GLES call is dispatched through the table the wrapper's own
+     // eglMakeCurrent installs for the calling thread, and eglGetProcAddress
+@@ -121,15 +149,17 @@ void *FunctionsEGLDL::getProcAddress(const char *name) const
+     }
+     else if (strncmp(name, "egl", 3) == 0)
+     {
+-        if (void *exported = dlsym(nativeEGLHandle, name))
++        if (nativeEGLHandle != nullptr)
+         {
+-            return exported;
++            if (void *exported = dlsym(nativeEGLHandle, name))
++            {
++                return exported;
++            }
+         }
+     }
+     else if (strncmp(name, "gl", 2) == 0)
+     {
+-        static void *gles = dlopen("libGLESv3.so", RTLD_NOW | RTLD_LOCAL);
+-        if (gles != nullptr)
++        if (void *gles = GetNativeGLESHandle())
+         {
+             if (void *exported = dlsym(gles, name))
+             {
+diff --git a/src/libANGLE/renderer/gl/renderergl_utils.cpp b/src/libANGLE/renderer/gl/renderergl_utils.cpp
+index 4e2b32a..0c0cc5f 100644
+--- a/src/libANGLE/renderer/gl/renderergl_utils.cpp
++++ b/src/libANGLE/renderer/gl/renderergl_utils.cpp
+@@ -329,6 +329,11 @@ VendorID GetVendorID(const FunctionsGL *functions)
+     {
+         return VENDOR_ID_ARM;
+     }
++    else if (nativeVendorString.find("HUAWEI") != std::string::npos ||
++             nativeVendorString.find("Maleoon") != std::string::npos)
++    {
++        return VENDOR_ID_HUAWEI;
++    }
+     else
+     {
+         return VENDOR_ID_UNKNOWN;
+@@ -2208,9 +2213,10 @@ bool GetSystemInfoVendorIDAndDeviceID(const FunctionsGL *functions,
+     *outDevice = 0;
+ 
+     // Gather additional information from the system to detect multi-GPU scenarios. Do not collect
+-    // system info on Android as it may use Vulkan which can crash on older devices. All the system
+-    // info we need is available in the version and renderer strings on Android.
+-    bool isGetSystemInfoSuccess = !IsAndroid() && angle::GetSystemInfo(outSystemInfo);
++    // system info on Android/OHOS as it may load Vulkan in a GLES-only process. All the system
++    // info we need is available in the version and renderer strings on mobile platforms.
++    bool isGetSystemInfoSuccess =
++        !IsAndroid() && !IsOhos() && angle::GetSystemInfo(outSystemInfo);
+ 
+     // Get the device id from system info, corresponding to the vendor of the active GPU.
+     if (isGetSystemInfoSuccess && !outSystemInfo->gpus.empty())
+@@ -2373,7 +2379,7 @@ void InitializeFeatures(const FunctionsGL *functions, angle::FeaturesGL *feature
+     ANGLE_FEATURE_CONDITION(features, emulateAtan2Float, isNvidia);
+ 
+     ANGLE_FEATURE_CONDITION(features, reapplyUBOBindingsAfterUsingBinaryProgram,
+-                            isAMD || IsAndroid());
++                            isAMD || IsAndroid() || IsOhos());
+ 
+     // TODO(oetuaho): Make this specific to the affected driver versions. Versions at least up to
+     // 390 are known to be affected. Versions after that are expected not to be affected.
+@@ -2385,7 +2391,7 @@ void InitializeFeatures(const FunctionsGL *functions, angle::FeaturesGL *feature
+ 
+     // TODO(jmadill): Narrow workaround range for specific devices.
+ 
+-    ANGLE_FEATURE_CONDITION(features, clampPointSize, IsAndroid() || isNvidia);
++    ANGLE_FEATURE_CONDITION(features, clampPointSize, IsAndroid() || IsOhos() || isNvidia);
+ 
+     // Ported from gpu_driver_bug_list.json (#246, #258)
+     ANGLE_FEATURE_CONDITION(features, dontUseLoopsToInitializeVariables,
+@@ -2403,11 +2409,13 @@ void InitializeFeatures(const FunctionsGL *functions, angle::FeaturesGL *feature
+         isIntel && IsLinux() && GetLinuxOSVersion() < OSVersion(5, 0, 0);
+     ANGLE_FEATURE_CONDITION(features, limitWebglMaxTextureSizeTo4096,
+                             isAndroidLessThan14 || isIntelLinuxLessThanKernelVersion5);
+-    ANGLE_FEATURE_CONDITION(features, limitWebglMaxTextureSizeTo8192, isAndroidAtLeast14);
++    ANGLE_FEATURE_CONDITION(features, limitWebglMaxTextureSizeTo8192,
++                            isAndroidAtLeast14 || IsOhos());
+     // On Apple switchable graphics, GL_MAX_SAMPLES may differ between the GPUs.
+     // 4 is a lowest common denominator that is always supported.
+     ANGLE_FEATURE_CONDITION(features, limitMaxMSAASamplesTo4,
+-                            IsAndroid() || (IsApple() && (isIntel || isAMD || isNvidia)));
++                            IsAndroid() || IsOhos() ||
++                                (IsApple() && (isIntel || isAMD || isNvidia)));
+     ANGLE_FEATURE_CONDITION(features, disableMSAASampleCount1, isHuaweiMaleoon);
+     ANGLE_FEATURE_CONDITION(features, limitMax3dArrayTextureSizeTo1024,
+                             isIntelLinuxLessThanKernelVersion5);
+@@ -2425,9 +2433,9 @@ void InitializeFeatures(const FunctionsGL *functions, angle::FeaturesGL *feature
+     // on AMD and Android devices.
+     // This test is also flaky on Linux Nvidia. So we just turn it on everywhere and don't rely on
+     // driver since security is important.
+-    ANGLE_FEATURE_CONDITION(
+-        features, clampArrayAccess,
+-        IsAndroid() || isAMD || !functions->hasExtension("GL_KHR_robust_buffer_access_behavior"));
++    ANGLE_FEATURE_CONDITION(features, clampArrayAccess,
++                            IsAndroid() || IsOhos() || isAMD ||
++                                !functions->hasExtension("GL_KHR_robust_buffer_access_behavior"));
+ 
+     ANGLE_FEATURE_CONDITION(features, resetTexImage2DBaseLevel,
+                             IsApple() && isIntel && GetMacOSVersion() >= OSVersion(10, 12, 4));
+@@ -2441,10 +2449,10 @@ void InitializeFeatures(const FunctionsGL *functions, angle::FeaturesGL *feature
+     ANGLE_FEATURE_CONDITION(features, readback3DDepthStencilPbosDuringUpload, isPowerVR);
+ 
+     ANGLE_FEATURE_CONDITION(features, recreateTextureOnTexImage3dDepthIncrease,
+-                            isQualcomm && IsAndroid());
++                            isQualcomm && (IsAndroid() || IsOhos()));
+ 
+     ANGLE_FEATURE_CONDITION(features, adjustSrcDstRegionForBlitFramebuffer,
+-                            IsLinux() || (IsAndroid() && (isNvidia || isMali)) ||
++                            IsLinux() || ((IsAndroid() || IsOhos()) && (isNvidia || isMali)) ||
+                                 (IsWindows() && isNvidia) ||
+                                 (IsApple() && functions->standard == STANDARD_GL_ES));
+ 
+@@ -2732,7 +2740,8 @@ void InitializeFeatures(const FunctionsGL *functions, angle::FeaturesGL *feature
+     ANGLE_FEATURE_CONDITION(features, scalarizeVecAndMatConstructorArgs, isMali || isNvidia);
+ 
+     // http://crbug.com/40066076
+-    ANGLE_FEATURE_CONDITION(features, ensureNonEmptyBufferIsBoundForDraw, IsApple() || IsAndroid());
++    ANGLE_FEATURE_CONDITION(features, ensureNonEmptyBufferIsBoundForDraw,
++                            IsApple() || IsAndroid() || IsOhos());
+ 
+     // https://anglebug.com/42266857
+     ANGLE_FEATURE_CONDITION(features, preTransformTextureCubeGradDerivatives, isApple);
+@@ -2818,7 +2827,7 @@ void InitializeFeatures(const FunctionsGL *functions, angle::FeaturesGL *feature
+ 
+     // http://crbug.com/499602793
+     ANGLE_FEATURE_CONDITION(features, reattachTextureToFboAfterLayerIncrease,
+-                            isPowerVR && IsAndroid());
++                            isPowerVR && (IsAndroid() || IsOhos()));
+ 
+     // crbug.com/553172761
+     ANGLE_FEATURE_CONDITION(features, useTexSubImageForClientDataNpotUploads,
+diff --git a/src/libANGLE/renderer/vulkan/ContextVk.cpp b/src/libANGLE/renderer/vulkan/ContextVk.cpp
+index 6903238..ff8b434 100644
+--- a/src/libANGLE/renderer/vulkan/ContextVk.cpp
++++ b/src/libANGLE/renderer/vulkan/ContextVk.cpp
+@@ -3738,6 +3738,25 @@ template <typename CommandBufferHelperT>
+ angle::Result ContextVk::handleDirtyDescriptorSetsImpl(CommandBufferHelperT *commandBufferHelper,
+                                                        PipelineType pipelineType)
+ {
++    ProgramExecutableVk *executableVk = vk::GetImpl(mState.getProgramExecutable());
++    if (getFeatures().bindEmptyUniformsAndXfbDescriptorSet.enabled)
++    {
++        const gl::ProgramExecutable *executable = mState.getProgramExecutable();
++        const bool hasXfbOutput                 = executable->hasTransformFeedbackOutput();
++        const bool xfbActiveUnpaused            = pipelineType == PipelineType::Graphics &&
++                                       mState.isTransformFeedbackActiveUnpaused() && hasXfbOutput &&
++                                       getFeatures().emulateTransformFeedback.enabled;
++        if (!xfbActiveUnpaused &&
++            executableVk->needsEmptyUniformsAndXfbDescriptorSet(mEmptyBuffer.getBufferSerial()))
++        {
++            TransformFeedbackVk *transformFeedbackVk =
++                hasXfbOutput ? vk::SafeGetImpl(mState.getCurrentTransformFeedback()) : nullptr;
++            ANGLE_TRY(executableVk->updateUniformsAndXfbDescInfo(
++                this, &mEmptyBuffer, mEmptyBuffer, getCurrentFrameCount(),
++                mShareGroupVk->getUpdateDescriptorSetsBuilder(), false, transformFeedbackVk));
++        }
++    }
++
+     // When using Vulkan secondary command buffers, the descriptor sets need to be updated before
+     // they are bound.
+     if (!CommandBufferHelperT::ExecutesInline())
+@@ -3745,7 +3764,6 @@ angle::Result ContextVk::handleDirtyDescriptorSetsImpl(CommandBufferHelperT *com
+         flushDescriptorSetUpdates();
+     }
+ 
+-    ProgramExecutableVk *executableVk = vk::GetImpl(mState.getProgramExecutable());
+     return executableVk->bindDescriptorSets(this, getCurrentFrameCount(), commandBufferHelper,
+                                             &commandBufferHelper->getCommandBuffer(), pipelineType);
+ }
+@@ -6430,7 +6448,8 @@ void ContextVk::invalidateCurrentDefaultUniforms()
+     const gl::ProgramExecutable *executable = mState.getProgramExecutable();
+     ASSERT(executable);
+ 
+-    if (executable->hasDefaultUniforms())
++    if (executable->hasDefaultUniforms() ||
++        getFeatures().bindEmptyUniformsAndXfbDescriptorSet.enabled)
+     {
+         mGraphicsDirtyBits.set(DIRTY_BIT_DESCRIPTOR_SETS);
+         mComputeDirtyBits.set(DIRTY_BIT_DESCRIPTOR_SETS);
+diff --git a/src/libANGLE/renderer/vulkan/ProgramExecutableVk.cpp b/src/libANGLE/renderer/vulkan/ProgramExecutableVk.cpp
+index 1fa1ed2..efe6051 100644
+--- a/src/libANGLE/renderer/vulkan/ProgramExecutableVk.cpp
++++ b/src/libANGLE/renderer/vulkan/ProgramExecutableVk.cpp
+@@ -2129,6 +2129,20 @@ angle::Result ProgramExecutableVk::updateTexturesDescriptorSet(
+     return angle::Result::Continue;
+ }
+ 
++bool ProgramExecutableVk::needsEmptyUniformsAndXfbDescriptorSet(
++    vk::BufferSerial emptyBufferSerial) const
++{
++    for (gl::ShaderType shaderType : mExecutable->getLinkedShaderStages())
++    {
++        if (!mDefaultUniformBlocks[shaderType]->uniformData.empty())
++        {
++            return false;
++        }
++    }
++    return !mValidDescriptorSetIndices.test(DescriptorSetIndex::UniformsAndXfb) ||
++           mCurrentDefaultUniformBufferSerial != emptyBufferSerial;
++}
++
+ angle::Result ProgramExecutableVk::updateUniformsAndXfbDescInfo(
+     vk::Context *context,
+     const vk::BufferHelper *currentUniformBuffer,
+diff --git a/src/libANGLE/renderer/vulkan/ProgramExecutableVk.h b/src/libANGLE/renderer/vulkan/ProgramExecutableVk.h
+index 69585b9..cb1b417 100644
+--- a/src/libANGLE/renderer/vulkan/ProgramExecutableVk.h
++++ b/src/libANGLE/renderer/vulkan/ProgramExecutableVk.h
+@@ -324,6 +324,7 @@ class ProgramExecutableVk : public ProgramExecutableImpl
+ 
+     angle::Result mergePipelineCacheToRenderer(vk::ErrorContext *context) const;
+ 
++    bool needsEmptyUniformsAndXfbDescriptorSet(vk::BufferSerial emptyBufferSerial) const;
+     angle::Result updateUniformsAndXfbDescInfo(vk::Context *context,
+                                                const vk::BufferHelper *currentUniformBuffer,
+                                                const vk::BufferHelper &emptyBuffer,
+diff --git a/src/libANGLE/renderer/vulkan/SurfaceVk.cpp b/src/libANGLE/renderer/vulkan/SurfaceVk.cpp
+index 5a8505f..8c597a4 100644
+--- a/src/libANGLE/renderer/vulkan/SurfaceVk.cpp
++++ b/src/libANGLE/renderer/vulkan/SurfaceVk.cpp
+@@ -1406,15 +1406,39 @@ angle::Result WindowSurfaceVk::initializeImpl(ThreadSafeDisplayVk *displayVk, bo
+     // hint for RGBX backed VK_FORMAT_R8G8B8A8_* surface format. So here we would default to the
+     // INHERTI bit if detecting Android and the client has explicitly requested alpha channel.
+     mCompositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
++#if defined(ANGLE_PLATFORM_OHOS)
++    // Preserve alpha compositing for translucent OHOS windows/popups when the
++    // WSI advertises INHERIT alongside OPAQUE, matching Android semantics.
++    if (mState.config->alphaSize != 0 &&
++        (surfaceCaps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR) != 0)
++    {
++        mCompositeAlpha = VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
++    }
++#else
+     if (IsAndroid() && mState.config->alphaSize != 0)
+     {
+         mCompositeAlpha = VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
+     }
++#endif
+ 
+     if ((surfaceCaps.supportedCompositeAlpha & mCompositeAlpha) == 0)
+     {
+         mCompositeAlpha = VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
+     }
++#if defined(ANGLE_PLATFORM_OHOS)
++    if ((surfaceCaps.supportedCompositeAlpha & mCompositeAlpha) == 0)
++    {
++        if ((surfaceCaps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR) != 0)
++        {
++            mCompositeAlpha = VK_COMPOSITE_ALPHA_PRE_MULTIPLIED_BIT_KHR;
++        }
++        else if ((surfaceCaps.supportedCompositeAlpha &
++                  VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR) != 0)
++        {
++            mCompositeAlpha = VK_COMPOSITE_ALPHA_POST_MULTIPLIED_BIT_KHR;
++        }
++    }
++#endif
+     ANGLE_VK_CHECK(displayVk, (surfaceCaps.supportedCompositeAlpha & mCompositeAlpha) != 0,
+                    VK_ERROR_INITIALIZATION_FAILED);
+ 
+diff --git a/src/libANGLE/renderer/vulkan/vk_renderer.cpp b/src/libANGLE/renderer/vulkan/vk_renderer.cpp
+index 524120c..68b9ebb 100644
+--- a/src/libANGLE/renderer/vulkan/vk_renderer.cpp
++++ b/src/libANGLE/renderer/vulkan/vk_renderer.cpp
+@@ -5721,6 +5721,7 @@ void Renderer::initFeatures(const vk::ExtensionNameList &deviceExtensionNames,
+     const bool isAMD      = IsAMD(mPhysicalDeviceProperties.vendorID);
+     const bool isApple    = IsAppleGPU(mPhysicalDeviceProperties.vendorID);
+     const bool isARM      = IsARM(mPhysicalDeviceProperties.vendorID);
++    const bool isHuawei   = IsHuawei(mPhysicalDeviceProperties.vendorID);
+     const bool isIntel    = IsIntel(mPhysicalDeviceProperties.vendorID);
+     const bool isNvidia   = IsNvidia(mPhysicalDeviceProperties.vendorID);
+     const bool isPowerVR  = IsPowerVR(mPhysicalDeviceProperties.vendorID);
+@@ -5790,6 +5791,11 @@ void Renderer::initFeatures(const vk::ExtensionNameList &deviceExtensionNames,
+         driverVersion =
+             angle::ParseSamsungVulkanDriverVersion(mPhysicalDeviceProperties.driverVersion);
+     }
++    else if (isHuawei)
++    {
++        driverVersion =
++            angle::ParseHuaweiVulkanDriverVersion(mPhysicalDeviceProperties.driverVersion);
++    }
+ 
+     INFO() << "driverVersion: " << driverVersion.major << "." << driverVersion.minor << "."
+            << driverVersion.subMinor << "." << driverVersion.patch;
+@@ -5806,7 +5812,8 @@ void Renderer::initFeatures(const vk::ExtensionNameList &deviceExtensionNames,
+     // the device architecture for optimal performance on both.
+     const bool isImmediateModeRenderer =
+         isNvidia || isAMD || isIntel || isSamsung || isSoftwareRenderer;
+-    const bool isTileBasedRenderer = isARM || isPowerVR || isQualcomm || isBroadcom || isApple;
++    const bool isTileBasedRenderer =
++        isARM || isPowerVR || isQualcomm || isBroadcom || isApple || isHuawei;
+ 
+     // Make sure all known architectures are accounted for.
+     if (!isImmediateModeRenderer && !isTileBasedRenderer && !isMockICDEnabled())
+@@ -6176,7 +6183,8 @@ void Renderer::initFeatures(const vk::ExtensionNameList &deviceExtensionNames,
+     // (if applicable) into account.
+     mMaxBufferMemorySizeLimit = mMaxMemoryAllocationSize - mMaxVertexAttribStride;
+ 
+-    ANGLE_FEATURE_CONDITION(&mFeatures, forceD16TexFilter, IsAndroid() && isQualcommProprietary);
++    ANGLE_FEATURE_CONDITION(&mFeatures, forceD16TexFilter,
++                            (IsAndroid() || IsOhos()) && isQualcommProprietary);
+ 
+     // Allocation sanitization disabled by default because of a heavyweight implementation
+     // that can cause OOM and timeouts.
+@@ -6198,7 +6206,7 @@ void Renderer::initFeatures(const vk::ExtensionNameList &deviceExtensionNames,
+     // conditions are the same. Set to zero will use GPU to do copy. This is subject to further
+     // tuning for each platform https://issuetracker.google.com/201826021
+     mMaxCopyBytesUsingCPUWhenPreservingBufferData =
+-        IsAndroid() ? std::numeric_limits<uint32_t>::max() : 0;
++        (IsAndroid() || IsOhos()) ? std::numeric_limits<uint32_t>::max() : 0;
+ 
+     ANGLE_FEATURE_CONDITION(&mFeatures, persistentlyMappedBuffers, true);
+ 
+@@ -6965,7 +6973,7 @@ void Renderer::initFeatures(const vk::ExtensionNameList &deviceExtensionNames,
+     const bool canSyncLargeMonolithicCache =
+         mFeatures.supportsGraphicsPipelineLibrary.enabled &&
+         mFeatures.preferMonolithicPipelinesOverLibraries.enabled &&
+-        (!IsAndroid() || mFeatures.enableAsyncPipelineCacheCompression.enabled);
++        ((!IsAndroid() && !IsOhos()) || mFeatures.enableAsyncPipelineCacheCompression.enabled);
+     ANGLE_FEATURE_CONDITION(&mFeatures, syncMonolithicPipelinesToBlobCache,
+                             !mFeatures.skipPipelineCacheSerialization.enabled &&
+                                 (hasNoPipelineWarmUp || canSyncLargeMonolithicCache));
+@@ -7195,6 +7203,12 @@ void Renderer::initFeatures(const vk::ExtensionNameList &deviceExtensionNames,
+     // Disable descriptorSet cache for testing drivers to ensure the code path gets tested.
+     ANGLE_FEATURE_CONDITION(&mFeatures, descriptorSetCache, !isSoftwareRenderer);
+ 
++    // Huawei Maleoon Vulkan drivers dereference null inside vkCmdDraw when set 0
++    // (UniformsAndXfb) declares dynamic uniform buffers in the pipeline layout but no
++    // descriptor set is bound for set 0 on the current command buffer (for example,
++    // programs with zero default uniforms). Bind a placeholder set backed by mEmptyBuffer.
++    ANGLE_FEATURE_CONDITION(&mFeatures, bindEmptyUniformsAndXfbDescriptorSet, isHuawei);
++
+     ANGLE_FEATURE_CONDITION(&mFeatures, supportsImageCompressionControl,
+                             mImageCompressionControlFeatures.imageCompressionControl == VK_TRUE);
+ 

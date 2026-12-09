@@ -1,0 +1,57 @@
+diff --git a/chrome/browser/media/webrtc/permission_bubble_media_access_handler.cc b/chrome/browser/media/webrtc/permission_bubble_media_access_handler.cc
+index 78ffbc5..c1fe9ff 100644
+--- a/chrome/browser/media/webrtc/permission_bubble_media_access_handler.cc
++++ b/chrome/browser/media/webrtc/permission_bubble_media_access_handler.cc
+@@ -38,6 +38,8 @@
+ #include "chrome/browser/content_settings/chrome_content_settings_utils.h"
+ #include "chrome/browser/media/webrtc/system_media_capture_permissions_stats_mac.h"
+ #include "chrome/browser/permissions/system/system_media_capture_permissions_mac.h"
++#elif BUILDFLAG(IS_OHOS)
++#include "chrome/browser/permissions/system/system_permission_settings.h"
+ #endif
+ 
+ using content::BrowserThread;
+@@ -509,6 +511,43 @@ void PermissionBubbleMediaAccessHandler::OnAccessRequestResponse(
+       }
+     }
+   }
++#elif BUILDFLAG(IS_OHOS)
++  // If the web request was approved, ensure the underlying HarmonyOS runtime
++  // permissions are granted before MediaStreamManager opens the native audio or
++  // camera device, awaiting the shell permission dialog on first use.
++  if (result == blink::mojom::MediaStreamRequestResult::OK) {
++    const content::MediaStreamRequest& request = request_it->second.request;
++    auto check_ohos_permission = [&](ContentSettingsType type) -> bool {
++      if (system_permission_settings::IsAllowed(type)) {
++        return true;
++      }
++      if (system_permission_settings::CanPrompt(type) && ui) {
++        system_permission_settings::Request(
++            type,
++            base::BindOnce(&PermissionBubbleMediaAccessHandler::
++                               OnAccessRequestResponseForBinding,
++                           weak_factory_.GetWeakPtr(),
++                           base::UnsafeDangling(web_contents), request_id,
++                           stream_devices_set.Clone(), result,
++                           std::move(ui)));
++        return false;
++      }
++      final_result =
++          blink::mojom::MediaStreamRequestResult::PERMISSION_DENIED_BY_SYSTEM;
++      return true;
++    };
++    if (request.audio_type ==
++            blink::mojom::MediaStreamType::DEVICE_AUDIO_CAPTURE &&
++        !check_ohos_permission(ContentSettingsType::MEDIASTREAM_MIC)) {
++      return;
++    }
++    if (final_result == blink::mojom::MediaStreamRequestResult::OK &&
++        request.video_type ==
++            blink::mojom::MediaStreamType::DEVICE_VIDEO_CAPTURE &&
++        !check_ohos_permission(ContentSettingsType::MEDIASTREAM_CAMERA)) {
++      return;
++    }
++  }
+ #endif  // BUILDFLAG(IS_MAC)
+ 
+   // Add dismissed requests to `recent_dismissals_`.

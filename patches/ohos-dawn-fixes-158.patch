@@ -1,0 +1,1235 @@
+diff --git a/src/dawn/common/GPUInfo.cpp b/src/dawn/common/GPUInfo.cpp
+index d26bf59..878ad23 100644
+--- a/src/dawn/common/GPUInfo.cpp
++++ b/src/dawn/common/GPUInfo.cpp
+@@ -155,7 +155,7 @@ bool IsMaliG68(PCIDeviceID deviceId) {
+ }
+ 
+ bool IsTileBasedRenderer(PCIVendorID vendorId, PCIDeviceID /*deviceId*/) {
+-    return IsARM(vendorId) || IsImgTec(vendorId) || IsQualcommPCI(vendorId) ||
++    return IsARM(vendorId) || IsHuawei(vendorId) || IsImgTec(vendorId) || IsQualcommPCI(vendorId) ||
+            IsQualcommACPI(vendorId) || IsApple(vendorId);
+ }
+ 
+diff --git a/src/dawn/native/PassResourceUsage.h b/src/dawn/native/PassResourceUsage.h
+index aba09fd..69ff442 100644
+--- a/src/dawn/native/PassResourceUsage.h
++++ b/src/dawn/native/PassResourceUsage.h
+@@ -109,7 +109,6 @@ struct RenderPassResourceUsage : public SyncScopeResourceUsage {
+     std::vector<raw_ptr<QuerySetBase>> querySets;
+     std::vector<ityp::vector<QueryIndex, bool>> queryAvailabilities;
+     bool usesFramebufferFetch = false;
+-    bool usesZeroColorWriteATC = false;
+ };
+ 
+ using RenderPassUsages = ityp::vector<PassIndex, RenderPassResourceUsage>;
+diff --git a/src/dawn/native/PassResourceUsageTracker.cpp b/src/dawn/native/PassResourceUsageTracker.cpp
+index 184b53a..4d41eef 100644
+--- a/src/dawn/native/PassResourceUsageTracker.cpp
++++ b/src/dawn/native/PassResourceUsageTracker.cpp
+@@ -369,7 +369,6 @@ RenderPassResourceUsage RenderPassResourceUsageTracker::AcquireResourceUsage() {
+     mPassTrackerID = kInvalidPassTrackerID;
+ 
+     result.usesFramebufferFetch = mFramebufferFetchUsed;
+-    result.usesZeroColorWriteATC = mZeroColorWriteATCUsed;
+ 
+     return result;
+ }
+diff --git a/src/dawn/native/PassResourceUsageTracker.h b/src/dawn/native/PassResourceUsageTracker.h
+index 44637d5..fbcd4e5 100644
+--- a/src/dawn/native/PassResourceUsageTracker.h
++++ b/src/dawn/native/PassResourceUsageTracker.h
+@@ -137,7 +137,6 @@ class RenderPassResourceUsageTracker : public SyncScopeUsageTracker {
+     const QueryAvailabilityMap& GetQueryAvailabilityMap() const;
+ 
+     void MarkFramebufferFetchUsed();
+-    void MarkZeroColorWriteATCUsed() { mZeroColorWriteATCUsed = true; }
+ 
+     RenderPassResourceUsage AcquireResourceUsage();
+ 
+@@ -154,7 +153,6 @@ class RenderPassResourceUsageTracker : public SyncScopeUsageTracker {
+     PassTrackerID mPassTrackerID = kInvalidPassTrackerID;
+ 
+     bool mFramebufferFetchUsed = false;
+-    bool mZeroColorWriteATCUsed = false;
+ };
+ 
+ }  // namespace dawn::native
+diff --git a/src/dawn/native/RenderEncoderBase.cpp b/src/dawn/native/RenderEncoderBase.cpp
+index 991804d..d08527e 100644
+--- a/src/dawn/native/RenderEncoderBase.cpp
++++ b/src/dawn/native/RenderEncoderBase.cpp
+@@ -570,9 +570,6 @@ void RenderEncoderBase::APISetPipeline(RenderPipelineBase* pipeline) {
+ 
+             mCommandBufferState.SetRenderPipeline(pipeline);
+ 
+-            if (pipeline->HasZeroColorWriteAlphaToCoverage()) {
+-                mUsageTracker.MarkZeroColorWriteATCUsed();
+-            }
+             if (pipeline->UsesFramebufferFetch()) {
+                 mUsageTracker.MarkFramebufferFetchUsed();
+             }
+diff --git a/src/dawn/native/RenderPassEncoder.cpp b/src/dawn/native/RenderPassEncoder.cpp
+index 71335de..3907be6 100644
+--- a/src/dawn/native/RenderPassEncoder.cpp
++++ b/src/dawn/native/RenderPassEncoder.cpp
+@@ -419,9 +419,6 @@ void RenderPassEncoder::APIExecuteBundles(Span<RenderBundleBase* const> renderBu
+                 bundles[i] = renderBundles[i];
+ 
+                 mUsageTracker.MergeResourceUsages(bundle->GetResourceUsage());
+-                if (bundle->GetResourceUsage().usesZeroColorWriteATC) {
+-                    mUsageTracker.MarkZeroColorWriteATCUsed();
+-                }
+                 if (bundle->GetResourceUsage().usesFramebufferFetch) {
+                     mUsageTracker.MarkFramebufferFetchUsed();
+                 }
+diff --git a/src/dawn/native/RenderPipeline.h b/src/dawn/native/RenderPipeline.h
+index a69ea8f..705677d 100644
+--- a/src/dawn/native/RenderPipeline.h
++++ b/src/dawn/native/RenderPipeline.h
+@@ -133,17 +133,6 @@ class RenderPipelineBase : public PipelineBase,
+     uint32_t GetSampleCount() const;
+     uint32_t GetSampleMask() const;
+     bool IsAlphaToCoverageEnabled() const;
+-    bool HasZeroColorWriteAlphaToCoverage() const {
+-        if (!IsAlphaToCoverageEnabled() || !GetColorAttachmentsMask().any()) {
+-            return false;
+-        }
+-        for (auto i : GetColorAttachmentsMask()) {
+-            if (GetColorTargetState(i)->writeMask != wgpu::ColorWriteMask::None) {
+-                return false;
+-            }
+-        }
+-        return true;
+-    }
+     bool UseSampleRateShading() const;
+ 
+     // Shader builtin getters
+diff --git a/src/dawn/native/Toggles.cpp b/src/dawn/native/Toggles.cpp
+index 64509ec..46eacaa 100644
+--- a/src/dawn/native/Toggles.cpp
++++ b/src/dawn/native/Toggles.cpp
+@@ -989,23 +989,6 @@ static constexpr ToggleEnumAndInfoList kToggleNameAndInfoList = {{
+       "compiler bug.",
+       "https://crbug.com/587021111", ToggleStage::Device}},
+ 
+-    {Toggle::OhosNativeYuvHardwareProbe,
+-     {"ohos_native_yuv_hardware_probe",
+-      "Diagnostic only: sample OHOS external YUV with hardware BT709 narrow conversion. "
+-      "The external-texture shader still applies its matrix; this is not a color-correct mode.",
+-      "https://github.com/miramira8295/chromium-hmos", ToggleStage::Device}},
+-    {Toggle::OhosNativeYuvLinearChromaProbe,
+-     {"ohos_native_yuv_linear_chroma_probe",
+-      "Diagnostic only: use matching linear luma/chroma filtering for OHOS external YUV. "
+-      "Overrides the application's sampler to isolate native chroma reconstruction.",
+-      "https://github.com/miramira8295/chromium-hmos", ToggleStage::Device}},
+-
+-    {Toggle::OhosAtcNoWriteDisableOptimizationProbe,
+-     {"ohos_atc_no_write_disable_optimization_probe",
+-      "Diagnostic only: disable Vulkan pipeline optimization for OHOS Maleoon "
+-      "alpha-to-coverage pipelines with no color or depth writes.",
+-      "https://github.com/miramira8295/chromium-hmos", ToggleStage::Device}},
+-
+     // Comment to separate the }} so it is clearer what to copy-paste to add a toggle.
+     {Toggle::OhosMaleoonPointSplitRenderPassProbe,
+      {"ohos_maleoon_point_split_render_pass_probe",
+diff --git a/src/dawn/native/Toggles.h b/src/dawn/native/Toggles.h
+index ad37818..654ad42 100644
+--- a/src/dawn/native/Toggles.h
++++ b/src/dawn/native/Toggles.h
+@@ -237,11 +237,6 @@ enum class Toggle {
+     GLLimitTextureImageUnitsTo13,
+     MetalPolyfillExtractBits,
+ 
+-
+-    OhosNativeYuvHardwareProbe,
+-    OhosNativeYuvLinearChromaProbe,
+-    OhosAtcNoWriteDisableOptimizationProbe,
+-
+     OhosMaleoonPointSplitRenderPassProbe,
+ 
+     EnumCount,
+diff --git a/src/dawn/native/vulkan/CommandBufferVk.cpp b/src/dawn/native/vulkan/CommandBufferVk.cpp
+index 2ad6ccb..6cdb45d 100644
+--- a/src/dawn/native/vulkan/CommandBufferVk.cpp
++++ b/src/dawn/native/vulkan/CommandBufferVk.cpp
+@@ -38,6 +38,7 @@
+ 
+ #include "absl/functional/function_ref.h"
+ #include "src/dawn/common/Enumerator.h"
++#include "src/dawn/common/GPUInfo.h"
+ #include "src/dawn/common/Range.h"
+ #include "src/dawn/native/BindGroupTracker.h"
+ #include "src/dawn/native/CommandEncoder.h"
+@@ -642,9 +643,6 @@ struct ProgrammablePassState : public StackAllocated {
+ 
+         descriptorSets.Apply(vk, commands, PipelineBindPoint);
+         immediates.Apply(vk, commands);
+-        if constexpr (std::is_same_v<Pipeline, RenderPipeline>) {
+-            lastPipeline->BindZeroColorWriteATCSink(commands, lastPipeline->GetVkLayout());
+-        }
+ 
+         DoOperation(vk, commands);
+         return {};
+@@ -744,9 +742,6 @@ struct ProgrammablePassState : public StackAllocated {
+         descriptorSets.Apply(vk, commands, PipelineBindPoint, pipelineHandles.layout,
+                              [&](BindGroupIndex i) { return newDescriptorSets[i]->GetHandle(); });
+         immediates.Apply(vk, commands, pipelineHandles.layout, lastPipeline->GetImmediateMask());
+-        if constexpr (std::is_same_v<Pipeline, RenderPipeline>) {
+-            lastPipeline->BindZeroColorWriteATCSink(commands, pipelineHandles.layout);
+-        }
+ 
+         DoOperation(vk, commands);
+ 
+@@ -1136,11 +1131,6 @@ MaybeError CommandBuffer::RecordCommands(CommandRecordingContext* recordingConte
+                                             CommandRecordingContext* recordingContext,
+                                             const RenderPassResourceUsage& usages) -> MaybeError {
+         DAWN_TRY(PrepareResourcesForSyncScope(device, recordingContext, usages));
+-        if (usages.usesZeroColorWriteATC && device->NeedsZeroColorWriteATCWorkaround()) {
+-            // Initialization and storage WAW barriers must precede BeginRenderPass,
+-            // including when the affected draw originates in a render bundle.
+-            device->PrepareZeroColorWriteATCSink(recordingContext);
+-        }
+ 
+         // Reset all query set used on current render pass together before beginning render pass
+         // because the reset command must be called outside render pass
+@@ -1802,8 +1792,7 @@ MaybeError CommandBuffer::RecordRenderPass(CommandRecordingContext* recordingCon
+ #if defined(__OHOS__)
+         const auto& properties = device->GetDeviceInfo().properties;
+         if (!device->IsToggleEnabled(Toggle::OhosMaleoonPointSplitRenderPassProbe) ||
+-            properties.vendorID != 0x19e5 ||
+-            std::string_view(properties.deviceName) != "Maleoon 920" ||
++            !gpu_info::IsHuaweiMaleoon(properties.vendorID, properties.deviceID) ||
+             renderPassCmd->attachmentState->GetSampleCount() != 1 ||
+             renderPassCmd->attachmentState->HasDepthStencilAttachment() ||
+             renderPassCmd->occlusionQuerySet || usage.usesFramebufferFetch ||
+diff --git a/src/dawn/native/vulkan/DeviceVk.cpp b/src/dawn/native/vulkan/DeviceVk.cpp
+index 74cd7b7..a3eb4e2 100644
+--- a/src/dawn/native/vulkan/DeviceVk.cpp
++++ b/src/dawn/native/vulkan/DeviceVk.cpp
+@@ -34,6 +34,7 @@
+ #include "absl/cleanup/cleanup.h"
+ #include "dawn/dawn_version.h"
+ #include "dawn/native/VulkanBackend.h"
++#include "src/dawn/common/GPUInfo.h"
+ #include "src/dawn/common/Math.h"
+ #include "src/dawn/native/BackendConnection.h"
+ #include "src/dawn/native/ChainUtils.h"
+@@ -70,7 +71,6 @@
+ #include "src/dawn/native/vulkan/TextureVk.h"
+ #include "src/dawn/native/vulkan/UtilsVulkan.h"
+ #include "src/dawn/native/vulkan/VulkanError.h"
+-#include "src/dawn/platform/tracing/TraceEvent.h"
+ #include "src/utils/log.h"
+ #include "src/utils/non_copyable.h"
+ #include "src/utils/numeric.h"
+@@ -89,71 +89,6 @@ struct NoopDrawFunction<R(VKAPI_PTR*)(Args...)> {
+ 
+ }  // namespace
+ 
+-// An immutable descriptor set for one private word. The shader writes zero
+-// atomically, so the side effect is unobservable to WebGPU applications and does
+-// not change attachment contents. Initialization failures clean up partial state.
+-class ZeroColorWriteATCSink {
+-  public:
+-    explicit ZeroColorWriteATCSink(Device* device) : device(device) {}
+-    ~ZeroColorWriteATCSink() {
+-        TRACE_EVENT(DAWN_TRACE_CATEGORY(), "OhosZeroColorWriteATCSinkRelease");
+-        if (pool != VK_NULL_HANDLE) {
+-            device->fn.DestroyDescriptorPool(device->GetVkDevice(), pool, nullptr);
+-        }
+-        if (layout != VK_NULL_HANDLE) {
+-            device->fn.DestroyDescriptorSetLayout(device->GetVkDevice(), layout, nullptr);
+-        }
+-        buffer = nullptr;
+-    }
+-    MaybeError Initialize() {
+-        BufferDescriptor descriptor;
+-        descriptor.size = sizeof(uint32_t);
+-        descriptor.usage = wgpu::BufferUsage::Storage | wgpu::BufferUsage::CopyDst;
+-        DAWN_TRY_ASSIGN(buffer, device->CreateBuffer(&descriptor));
+-        VkDescriptorSetLayoutBinding binding{};
+-        binding.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+-        binding.descriptorCount = 1;
+-        binding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+-        VkDescriptorSetLayoutCreateInfo layoutInfo{};
+-        layoutInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+-        layoutInfo.bindingCount = 1;
+-        layoutInfo.pBindings = &binding;
+-        DAWN_TRY(CheckVkSuccess(device->fn.CreateDescriptorSetLayout(
+-            device->GetVkDevice(), &layoutInfo, nullptr, &*layout), "CreateATCSinkLayout"));
+-        VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1};
+-        VkDescriptorPoolCreateInfo poolInfo{};
+-        poolInfo.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+-        poolInfo.maxSets = 1;
+-        poolInfo.poolSizeCount = 1;
+-        poolInfo.pPoolSizes = &size;
+-        DAWN_TRY(CheckVkSuccess(device->fn.CreateDescriptorPool(
+-            device->GetVkDevice(), &poolInfo, nullptr, &*pool), "CreateATCSinkPool"));
+-        VkDescriptorSetAllocateInfo allocation{};
+-        allocation.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+-        allocation.descriptorPool = pool;
+-        allocation.descriptorSetCount = 1;
+-        allocation.pSetLayouts = &*layout;
+-        DAWN_TRY(CheckVkSuccess(device->fn.AllocateDescriptorSets(
+-            device->GetVkDevice(), &allocation, &*set), "AllocateATCSinkSet"));
+-        VkDescriptorBufferInfo bufferInfo{};
+-        bufferInfo.buffer = ToBackend(buffer.Get())->GetHandle();
+-        bufferInfo.range = sizeof(uint32_t);
+-        VkWriteDescriptorSet write{};
+-        write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+-        write.dstSet = set;
+-        write.descriptorCount = 1;
+-        write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+-        write.pBufferInfo = &bufferInfo;
+-        device->fn.UpdateDescriptorSets(device->GetVkDevice(), 1, &write, 0, nullptr);
+-        return {};
+-    }
+-    Device* device;
+-    Ref<BufferBase> buffer;
+-    VkDescriptorSetLayout layout = VK_NULL_HANDLE;
+-    VkDescriptorPool pool = VK_NULL_HANDLE;
+-    VkDescriptorSet set = VK_NULL_HANDLE;
+-};
+-
+ // static
+ ResultOrError<Ref<Device>> Device::Create(AdapterBase* adapter,
+                                           const UnpackedPtr<DeviceDescriptor>& descriptor,
+@@ -249,7 +184,7 @@ MaybeError Device::Initialize(const UnpackedPtr<DeviceDescriptor>& descriptor) {
+ #if DAWN_PLATFORM_IS(FUCHSIA)
+         mExternalSemaphoreService = std::make_unique<external_semaphore::Service>(
+             this, VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_ZIRCON_EVENT_BIT_FUCHSIA);
+-#elif DAWN_PLATFORM_IS(ANDROID) || DAWN_PLATFORM_IS(CHROMEOS)
++#elif DAWN_PLATFORM_IS(ANDROID) || DAWN_PLATFORM_IS(CHROMEOS) || defined(__OHOS__)
+         mExternalSemaphoreService = std::make_unique<external_semaphore::Service>(
+             this, VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT);
+ #else
+@@ -588,44 +523,6 @@ FramebufferFetchHelper* Device::GetFramebufferFetchHelper() {
+     return mFramebufferFetchHelper.get();
+ }
+ 
+-bool Device::NeedsZeroColorWriteATCWorkaround() const {
+-    return NeedsOhosZeroColorWriteATCWorkaround(mDeviceInfo.properties);
+-}
+-MaybeError Device::EnsureZeroColorWriteATCSink() {
+-    return mZeroColorWriteATCSink.Use([this](auto sink) -> MaybeError {
+-        if (!*sink) {
+-            auto candidate = std::make_unique<ZeroColorWriteATCSink>(this);
+-            DAWN_TRY(candidate->Initialize());
+-            TRACE_EVENT(DAWN_TRACE_CATEGORY(), "OhosZeroColorWriteATCSinkCreate");
+-            *sink = std::move(candidate);
+-            InfoLog() << "OHOS Vulkan: private zero-color-write alpha-to-coverage sink enabled";
+-        }
+-        return {};
+-    });
+-}
+-void Device::PrepareZeroColorWriteATCSink(CommandRecordingContext* recordingContext) {
+-    mZeroColorWriteATCSink.Use([recordingContext](auto sink) {
+-        DAWN_ASSERT(*sink);
+-        auto* buffer = ToBackend((*sink)->buffer.Get());
+-        buffer->EnsureDataInitialized(recordingContext);
+-        buffer->TransitionUsageNow(recordingContext, wgpu::BufferUsage::Storage,
+-                                   wgpu::ShaderStage::Fragment);
+-    });
+-}
+-VkDescriptorSetLayout Device::GetZeroColorWriteATCLayout() {
+-    return mZeroColorWriteATCSink.Use([](auto sink) {
+-        DAWN_ASSERT(*sink);
+-        return (*sink)->layout;
+-    });
+-}
+-VkDescriptorSet Device::GetZeroColorWriteATCSet() {
+-    return mZeroColorWriteATCSink.Use([](auto sink) {
+-        DAWN_ASSERT(*sink);
+-        return (*sink)->set;
+-    });
+-}
+-
+-
+ Ref<FencedDeleter>& Device::GetFencedDeleter() {
+     return mDeleter;
+ }
+@@ -834,8 +731,8 @@ ResultOrError<VulkanDeviceKnobs> Device::CreateDevice(VkPhysicalDevice vkPhysica
+     // the private GPU-generated slices in the guarded point workaround.
+     internalPointFirstInstance =
+         IsToggleEnabled(Toggle::OhosMaleoonPointSplitRenderPassProbe) &&
+-        mDeviceInfo.properties.vendorID == 0x19e5 &&
+-        std::string_view(mDeviceInfo.properties.deviceName) == "Maleoon 920" &&
++        gpu_info::IsHuaweiMaleoon(mDeviceInfo.properties.vendorID,
++                                  mDeviceInfo.properties.deviceID) &&
+         mDeviceInfo.features.drawIndirectFirstInstance == VK_TRUE;
+ #endif
+     if (HasFeature(Feature::IndirectFirstInstance) || internalPointFirstInstance) {
+@@ -1344,9 +1241,6 @@ void Device::DestroyImpl(DestroyReason reason) {
+     }
+ 
+     mFramebufferFetchHelper.reset();
+-    // GPU work has finished. Break the private buffer -> device reference cycle
+-    // before draining allocator/deleter queues and before destroying VkDevice.
+-    mZeroColorWriteATCSink.Use([](auto sink) { sink->reset(); });
+ 
+     mDescriptorAllocatorsPendingDeallocation.Use([&](auto pending) {
+         for (Ref<DescriptorSetAllocator>& allocator : pending->IterateUpTo(kMaxExecutionSerial)) {
+@@ -1432,6 +1326,65 @@ MaybeError Device::GetAHardwareBufferPropertiesImpl(void* handle,
+     properties->yCbCrInfo.vkXChromaOffset = bufferFormatProperties.suggestedXChromaOffset;
+     properties->yCbCrInfo.vkYChromaOffset = bufferFormatProperties.suggestedYChromaOffset;
+ 
++    uint32_t formatFeatures = bufferFormatProperties.formatFeatures;
++    properties->yCbCrInfo.vkChromaFilter =
++        (formatFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER_BIT)
++            ? wgpu::FilterMode::Linear
++            : wgpu::FilterMode::Nearest;
++    properties->yCbCrInfo.forceExplicitReconstruction =
++        formatFeatures &
++        VK_FORMAT_FEATURE_SAMPLED_IMAGE_YCBCR_CONVERSION_CHROMA_RECONSTRUCTION_EXPLICIT_BIT;
++
++    return {};
++#elif defined(__OHOS__)
++    DAWN_INVALID_IF(handle == nullptr, "Missing OH_NativeBuffer.");
++    DAWN_INVALID_IF(fn.GetNativeBufferPropertiesOHOS == nullptr,
++                    "VK_OHOS_external_memory is not supported.");
++
++    struct OhosNativeBufferProperties {
++        VkStructureType sType;
++        void* pNext;
++        VkDeviceSize allocationSize;
++        uint32_t memoryTypeBits;
++    };
++    struct OhosNativeBufferFormatProperties {
++        VkStructureType sType;
++        void* pNext;
++        VkFormat format;
++        uint64_t externalFormat;
++        VkFormatFeatureFlags formatFeatures;
++        VkComponentMapping samplerYcbcrConversionComponents;
++        VkSamplerYcbcrModelConversion suggestedYcbcrModel;
++        VkSamplerYcbcrRange suggestedYcbcrRange;
++        VkChromaLocation suggestedXChromaOffset;
++        VkChromaLocation suggestedYChromaOffset;
++    };
++
++    OhosNativeBufferFormatProperties bufferFormatProperties = {};
++    bufferFormatProperties.sType = static_cast<VkStructureType>(1000452002);
++    OhosNativeBufferProperties bufferProperties = {};
++    bufferProperties.sType = static_cast<VkStructureType>(1000452001);
++    bufferProperties.pNext = &bufferFormatProperties;
++
++    DAWN_TRY(CheckVkSuccess(
++        fn.GetNativeBufferPropertiesOHOS(GetVkDevice(), handle, &bufferProperties),
++        "vkGetNativeBufferPropertiesOHOS"));
++
++    properties->yCbCrInfo.externalFormat = bufferFormatProperties.externalFormat;
++    properties->yCbCrInfo.vkFormat = bufferFormatProperties.format;
++    properties->yCbCrInfo.vkYCbCrModel = bufferFormatProperties.suggestedYcbcrModel;
++    properties->yCbCrInfo.vkYCbCrRange = bufferFormatProperties.suggestedYcbcrRange;
++    properties->yCbCrInfo.vkComponentSwizzleRed =
++        bufferFormatProperties.samplerYcbcrConversionComponents.r;
++    properties->yCbCrInfo.vkComponentSwizzleGreen =
++        bufferFormatProperties.samplerYcbcrConversionComponents.g;
++    properties->yCbCrInfo.vkComponentSwizzleBlue =
++        bufferFormatProperties.samplerYcbcrConversionComponents.b;
++    properties->yCbCrInfo.vkComponentSwizzleAlpha =
++        bufferFormatProperties.samplerYcbcrConversionComponents.a;
++    properties->yCbCrInfo.vkXChromaOffset = bufferFormatProperties.suggestedXChromaOffset;
++    properties->yCbCrInfo.vkYChromaOffset = bufferFormatProperties.suggestedYChromaOffset;
++
+     uint32_t formatFeatures = bufferFormatProperties.formatFeatures;
+     properties->yCbCrInfo.vkChromaFilter =
+         (formatFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER_BIT)
+diff --git a/src/dawn/native/vulkan/DeviceVk.h b/src/dawn/native/vulkan/DeviceVk.h
+index 55c0345..ff7941e 100644
+--- a/src/dawn/native/vulkan/DeviceVk.h
++++ b/src/dawn/native/vulkan/DeviceVk.h
+@@ -28,6 +28,7 @@
+ #ifndef SRC_DAWN_NATIVE_VULKAN_DEVICEVK_H_
+ #define SRC_DAWN_NATIVE_VULKAN_DEVICEVK_H_
+ 
++#include <atomic>
+ #include <memory>
+ #include <mutex>
+ #include <string>
+@@ -51,7 +52,6 @@ class BufferUploader;
+ class FencedDeleter;
+ class FramebufferCache;
+ class FramebufferFetchHelper;
+-class ZeroColorWriteATCSink;
+ class RenderPassCache;
+ class ResourceMemoryAllocator;
+ 
+@@ -93,11 +93,21 @@ class Device final : public DeviceBase {
+     uint32_t GetGraphicsQueueFamily() const;
+     const VkDescriptorSetLayout& GetResourceTableLayout() const;
+     FramebufferFetchHelper* GetFramebufferFetchHelper();
+-    bool NeedsZeroColorWriteATCWorkaround() const;
+-    MaybeError EnsureZeroColorWriteATCSink();
+-    void PrepareZeroColorWriteATCSink(CommandRecordingContext* recordingContext);
+-    VkDescriptorSetLayout GetZeroColorWriteATCLayout();
+-    VkDescriptorSet GetZeroColorWriteATCSet();
++
++#if defined(__OHOS__)
++    enum class OhosExternalFormatQueryState : uint8_t {
++        Unknown = 0,
++        Supported = 1,
++        Unsupported = 2,
++    };
++    OhosExternalFormatQueryState GetOhosExternalFormatQueryState() const {
++        return static_cast<OhosExternalFormatQueryState>(
++            mOhosExternalFormatQueryState.load(std::memory_order_relaxed));
++    }
++    void SetOhosExternalFormatQueryState(OhosExternalFormatQueryState state) {
++        mOhosExternalFormatQueryState.store(static_cast<uint8_t>(state), std::memory_order_relaxed);
++    }
++#endif
+ 
+     Ref<FencedDeleter>& GetFencedDeleter();
+     FramebufferCache* GetFramebufferCache() const;
+@@ -249,7 +259,9 @@ class Device final : public DeviceBase {
+ 
+     VkDescriptorSetLayout mResourceTableLayout = VK_NULL_HANDLE;
+     std::unique_ptr<FramebufferFetchHelper> mFramebufferFetchHelper;
+-    MutexProtected<std::unique_ptr<ZeroColorWriteATCSink>> mZeroColorWriteATCSink;
++#if defined(__OHOS__)
++    mutable std::atomic<uint8_t> mOhosExternalFormatQueryState{0};
++#endif
+ 
+     // Entries can be appended without holding the device mutex.
+     MutexProtected<SerialQueue<ExecutionSerial, Ref<DescriptorSetAllocator>>>
+diff --git a/src/dawn/native/vulkan/PhysicalDeviceVk.cpp b/src/dawn/native/vulkan/PhysicalDeviceVk.cpp
+index 3a5fa2f..c6aa00c 100644
+--- a/src/dawn/native/vulkan/PhysicalDeviceVk.cpp
++++ b/src/dawn/native/vulkan/PhysicalDeviceVk.cpp
+@@ -768,19 +768,7 @@ MaybeError PhysicalDevice::InitializeSupportedLimitsInternal(wgpu::FeatureLevel
+     GetDefaultLimits(limits, featureLevel);
+     CombinedLimits baseLimits = *limits;
+ 
+-    VkPhysicalDeviceLimits vkLimits = mDeviceInfo.properties.limits;
+-    if (NeedsOhosZeroColorWriteATCWorkaround(mDeviceInfo.properties)) {
+-        // The private fragment storage binding must fit even at the advertised
+-        // public limits. Keep existing user bind-group indices and core minima.
+-        --vkLimits.maxBoundDescriptorSets;
+-        --vkLimits.maxDescriptorSetStorageBuffers;
+-        --vkLimits.maxPerStageDescriptorStorageBuffers;
+-        --vkLimits.maxPerStageResources;
+-        --vkLimits.maxFragmentCombinedOutputResources;
+-        vkLimits.maxPerStageDescriptorStorageBuffers =
+-            std::min(vkLimits.maxPerStageDescriptorStorageBuffers,
+-                     vkLimits.maxDescriptorSetStorageBuffers / 3);
+-    }
++    const VkPhysicalDeviceLimits& vkLimits = mDeviceInfo.properties.limits;
+ 
+ #define CHECK_V1_LIMIT_IMPL(vulkanName, webgpuName, compareOp, msgSegment)                \
+     do {                                                                                  \
+@@ -1077,11 +1065,10 @@ void PhysicalDevice::SetupBackendAdapterToggles(dawn::platform::Platform* platfo
+ void PhysicalDevice::SetupBackendDeviceToggles(dawn::platform::Platform* platform,
+                                                TogglesState* deviceToggles) const {
+ #if defined(__OHOS__)
+-    // The verified Maleoon 920 path bounds point work per native render pass.
++    // The verified Maleoon path bounds point work per native render pass.
+     // CommandBufferVk excludes queries, depth, MSAA, resolves and PLS. Keep the
+     // existing toggle name/ordinal for compatibility and explicit opt-out.
+-    if (mDeviceInfo.properties.vendorID == 0x19e5 &&
+-        std::string_view(mDeviceInfo.properties.deviceName) == "Maleoon 920" &&
++    if (gpu_info::IsHuaweiMaleoon(GetVendorId(), GetDeviceId()) &&
+         mDeviceInfo.features.drawIndirectFirstInstance == VK_TRUE) {
+         deviceToggles->Default(Toggle::OhosMaleoonPointSplitRenderPassProbe, true);
+     }
+@@ -1180,7 +1167,8 @@ void PhysicalDevice::SetupBackendDeviceToggles(dawn::platform::Platform* platfor
+         }
+     }
+ 
+-    if (IsAndroidSamsung() || IsAndroidQualcomm() || IsAndroidHuawei()) {
++    if (IsAndroidSamsung() || IsAndroidQualcomm() || IsAndroidHuawei() ||
++        gpu_info::IsHuaweiMaleoon(GetVendorId(), GetDeviceId())) {
+         deviceToggles->Default(Toggle::IgnoreImportedAHardwareBufferVulkanImageSize, true);
+     }
+ 
+diff --git a/src/dawn/native/vulkan/PipelineLayoutVk.cpp b/src/dawn/native/vulkan/PipelineLayoutVk.cpp
+index 64cf55a..bc153db 100644
+--- a/src/dawn/native/vulkan/PipelineLayoutVk.cpp
++++ b/src/dawn/native/vulkan/PipelineLayoutVk.cpp
+@@ -53,7 +53,7 @@ ResultOrError<Ref<PipelineLayout>> PipelineLayout::Create(
+ ResultOrError<Ref<RefCountedVkHandle<VkPipelineLayout>>> PipelineLayout::CreateVkPipelineLayout(
+     const Specialization& specialization) {
+     // Compute the array of VkDescriptorSetLayouts that will be chained in the create info.
+-    ityp::array<BindGroupIndex, VkDescriptorSetLayout, size_t{kMaxBindGroupsTyped} + 3> setLayouts;
++    ityp::array<BindGroupIndex, VkDescriptorSetLayout, size_t{kMaxBindGroupsTyped} + 2> setLayouts;
+ 
+     // The first VkDescriptorSetLayouts are the for framebuffer fetch and/or the resource table if
+     // needed.
+@@ -91,11 +91,6 @@ ResultOrError<Ref<RefCountedVkHandle<VkPipelineLayout>>> PipelineLayout::CreateV
+     createInfo.pNext = nullptr;
+     createInfo.flags = 0;
+     createInfo.setLayoutCount = static_cast<uint32_t>(highestBindGroupIndex + startOfBindGroups);
+-    if (specialization.zeroColorWriteATC) {
+-        setLayouts[highestBindGroupIndex + startOfBindGroups] =
+-            ToBackend(GetDevice())->GetZeroColorWriteATCLayout();
+-        ++createInfo.setLayoutCount;
+-    }
+     createInfo.pSetLayouts = AsVkArray(setLayouts.data());
+     createInfo.pushConstantRangeCount = 0;
+     createInfo.pPushConstantRanges = nullptr;
+@@ -118,11 +113,6 @@ ResultOrError<Ref<RefCountedVkHandle<VkPipelineLayout>>> PipelineLayout::CreateV
+     return AcquireRef(new RefCountedVkHandle<VkPipelineLayout>(device, vkPipelineLayout));
+ }
+ 
+-uint32_t PipelineLayout::GetZeroColorWriteATCSetIndex(bool framebufferFetch) const {
+-    return uint32_t{GetHighestBitIndexPlusOne(GetBindGroupLayoutsMask())} +
+-           uint32_t{framebufferFetch} + uint32_t{UsesResourceTable()};
+-}
+-
+ MaybeError PipelineLayout::Initialize() {
+     PerBindGroup<const CachedObject*> cachedObjects;
+     cachedObjects.fill(GetDevice()->GetEmptyBindGroupLayout()->GetInternalBindGroupLayout());
+diff --git a/src/dawn/native/vulkan/PipelineLayoutVk.h b/src/dawn/native/vulkan/PipelineLayoutVk.h
+index c54f884..c50133e 100644
+--- a/src/dawn/native/vulkan/PipelineLayoutVk.h
++++ b/src/dawn/native/vulkan/PipelineLayoutVk.h
+@@ -54,22 +54,19 @@ class PipelineLayout final : public PipelineLayoutBase {
+         PerBindGroup<BindGroupLayout::Specialization> bindGroups = {};
+         uint32_t pushConstantBytes = 0;
+         uint32_t framebufferFetchAttachmentCount = 0;
+-        bool zeroColorWriteATC = false;
+ 
+         template <typename H>
+         friend H AbslHashValue(H h, const Specialization& s) {
+             for (auto& bg : s.bindGroups) {
+                 h = H::combine(std::move(h), bg);
+             }
+-            return H::combine(std::move(h), s.pushConstantBytes, s.framebufferFetchAttachmentCount, s.zeroColorWriteATC);
++            return H::combine(std::move(h), s.pushConstantBytes, s.framebufferFetchAttachmentCount);
+         }
+         bool operator==(const Specialization& other) const = default;
+     };
+     ResultOrError<Ref<RefCountedVkHandle<VkPipelineLayout>>> GetOrCreateVkLayoutObject(
+         const Specialization& specialization);
+ 
+-    uint32_t GetZeroColorWriteATCSetIndex(bool framebufferFetch) const;
+-
+     // Friend definition of StreamIn which can be found by ADL to override stream::StreamIn<T>.
+     friend void StreamIn(stream::Sink* sink, const PipelineLayout& obj) {
+         StreamIn(sink, static_cast<const CachedObject&>(obj));
+diff --git a/src/dawn/native/vulkan/RenderPipelineVk.cpp b/src/dawn/native/vulkan/RenderPipelineVk.cpp
+index 5067e70..0e2e8ad 100644
+--- a/src/dawn/native/vulkan/RenderPipelineVk.cpp
++++ b/src/dawn/native/vulkan/RenderPipelineVk.cpp
+@@ -31,7 +31,6 @@
+ #include <utility>
+ #include <vector>
+ 
+-#include "src/dawn/common/GPUInfo.h"
+ #include "src/dawn/native/CreatePipelineAsyncEvent.h"
+ #include "src/dawn/native/vulkan/DeviceVk.h"
+ #include "src/dawn/native/vulkan/FencedDeleter.h"
+@@ -397,9 +396,6 @@ Ref<RenderPipeline> RenderPipeline::CreateUninitialized(
+ }
+ 
+ MaybeUnknownError RenderPipeline::InitializeImpl() {
+-    if (UsesZeroColorWriteATCWorkaround()) {
+-        DAWN_TRY(ToBackend(GetDevice())->EnsureZeroColorWriteATCSink());
+-    }
+     // Gather list of internal immediates used by this pipeline
+     if ((NeedsPixelCenterPolyfill() || UsesFragDepth()) && !HasUnclippedDepth()) {
+         mImmediateMask |= GetImmediateBlockBits(offsetof(RenderImmediates, clampFragDepth),
+@@ -424,7 +420,6 @@ MaybeUnknownError RenderPipeline::InitializeImpl() {
+             AttachmentCount(GetColorAttachmentsMask());
+     }
+ 
+-    specialization.layout.zeroColorWriteATC = UsesZeroColorWriteATCWorkaround();
+     SpecializationResult r;
+     DAWN_TRY_ASSIGN(r, InitializeSpecialization(specialization, buildCacheKey));
+     mHandles = {.pipeline = r.pipeline->Get(), .layout = r.layout->Get()};
+@@ -437,7 +432,6 @@ MaybeUnknownError RenderPipeline::InitializeImpl() {
+ ResultOrUnknownError<PipelineHandles> RenderPipeline::GetOrCreateSpecializedHandle(
+     Specialization&& specializationIn) {
+     Specialization specialization = specializationIn;
+-    specialization.layout.zeroColorWriteATC = UsesZeroColorWriteATCWorkaround();
+     specialization.layout.pushConstantBytes = ToPushConstantBytes(mImmediateMask);
+     if (UsesFramebufferFetch()) {
+         specialization.layout.framebufferFetchAttachmentCount =
+@@ -569,9 +563,6 @@ ResultOrUnknownError<RenderPipeline::SpecializationResult> RenderPipeline::Initi
+             .polyfillPixelCenter = pixelCenterPolyfillLocation,
+             .pipelineUsesFramebufferFetch = UsesFramebufferFetch(),
+             .needsMultisampledFramebufferFetch = UseSampleRateShading() && UsesFramebufferFetch(),
+-            .zeroColorWriteATCSinkSet = UsesZeroColorWriteATCWorkaround()
+-                ? std::optional<uint32_t>(layout->GetZeroColorWriteATCSetIndex(UsesFramebufferFetch()))
+-                : std::nullopt,
+         }));
+     }
+ 
+@@ -786,24 +777,6 @@ ResultOrUnknownError<RenderPipeline::SpecializationResult> RenderPipeline::Initi
+     createInfo.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+     createInfo.pNext = nullptr;
+     createInfo.flags = 0;
+-#if defined(__OHOS__)
+-    if (device->IsToggleEnabled(Toggle::OhosAtcNoWriteDisableOptimizationProbe) &&
+-        gpu_info::IsHuaweiMaleoon(device->GetDeviceInfo().properties.vendorID,
+-                                 device->GetDeviceInfo().properties.deviceID) &&
+-        IsAlphaToCoverageEnabled() &&
+-        GetDepthStencilState()->depthWriteEnabled != wgpu::OptionalBool::True) {
+-        bool noColorWrites = true;
+-        for (auto i : GetColorAttachmentsMask()) {
+-            noColorWrites &= colorBlendAttachments[i].colorWriteMask == 0;
+-        }
+-        if (noColorWrites) {
+-            // Diagnostic only: isolate driver optimization of an alpha-to-coverage
+-            // fragment stage whose only observable result is sample coverage.
+-            createInfo.flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
+-            device->EmitWarningOnce("OHOS ATC no-write pipeline optimization probe enabled");
+-        }
+-    }
+-#endif
+     createInfo.stageCount = stageCount;
+     createInfo.pStages = shaderStages.data();
+     createInfo.pVertexInputState = &vertexInputCreateInfo;
+@@ -1141,22 +1114,6 @@ VkPipeline RenderPipeline::GetHandle() const {
+     return mHandles.pipeline;
+ }
+ 
+-bool RenderPipeline::UsesZeroColorWriteATCWorkaround() const {
+-    return ToBackend(GetDevice())->NeedsZeroColorWriteATCWorkaround() &&
+-           HasZeroColorWriteAlphaToCoverage();
+-}
+-void RenderPipeline::BindZeroColorWriteATCSink(VkCommandBuffer commands,
+-                                              VkPipelineLayout layout) const {
+-    if (!UsesZeroColorWriteATCWorkaround()) {
+-        return;
+-    }
+-    auto* device = ToBackend(GetDevice());
+-    const auto index = ToBackend(GetLayout())->GetZeroColorWriteATCSetIndex(UsesFramebufferFetch());
+-    VkDescriptorSet set = device->GetZeroColorWriteATCSet();
+-    device->fn.CmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, layout,
+-                                     index, 1, &*set, 0, nullptr);
+-}
+-
+ VkPipelineLayout RenderPipeline::GetVkLayout() const {
+     DAWN_ASSERT(mHandles.layout != nullptr);
+     return mHandles.layout;
+diff --git a/src/dawn/native/vulkan/RenderPipelineVk.h b/src/dawn/native/vulkan/RenderPipelineVk.h
+index 7855c84..f2012c6 100644
+--- a/src/dawn/native/vulkan/RenderPipelineVk.h
++++ b/src/dawn/native/vulkan/RenderPipelineVk.h
+@@ -51,8 +51,6 @@ class RenderPipeline final : public RenderPipelineBase {
+     ResultOrUnknownError<PipelineHandles> GetOrCreateSpecializedHandle(
+         Specialization&& specialization);
+     bool RequiresSpecialization() const;
+-    bool UsesZeroColorWriteATCWorkaround() const;
+-    void BindZeroColorWriteATCSink(VkCommandBuffer commands, VkPipelineLayout layout) const;
+ 
+     VkPipeline GetHandle() const;
+     VkPipelineLayout GetVkLayout() const;
+diff --git a/src/dawn/native/vulkan/SamplerVk.cpp b/src/dawn/native/vulkan/SamplerVk.cpp
+index 8069a05..1614051 100644
+--- a/src/dawn/native/vulkan/SamplerVk.cpp
++++ b/src/dawn/native/vulkan/SamplerVk.cpp
+@@ -28,7 +28,6 @@
+ #include "src/dawn/native/vulkan/SamplerVk.h"
+ 
+ #include <algorithm>
+-#include <string>
+ 
+ #include "src/dawn/native/ChainUtils.h"
+ #include "src/dawn/native/vulkan/DeviceVk.h"
+@@ -83,27 +82,8 @@ ResultOrError<Ref<Sampler>> Sampler::Create(Device* device, const StaticSamplerS
+ 
+     YCbCrVkDescriptor yCbCrDesc;
+     if (s.isYCbCr) {
+-        yCbCrDesc = StaticSamplerSpecialization::GetYCbCrForTextureView(device, s.vkFormat,
++        yCbCrDesc = StaticSamplerSpecialization::GetYCbCrForTextureView(s.vkFormat,
+                                                                         s.androidExternalFormat);
+-#if defined(__OHOS__)
+-        if (s.androidExternalFormat != 0 &&
+-            device->IsToggleEnabled(Toggle::OhosNativeYuvLinearChromaProbe)) {
+-            // This device lacks separate reconstruction filtering. Keep the
+-            // sampler and conversion filters equal for a valid diagnostic.
+-            samplerDesc.minFilter = samplerDesc.magFilter = wgpu::FilterMode::Linear;
+-        }
+-        if (yCbCrDesc.externalFormat != 0 &&
+-            (device->IsToggleEnabled(Toggle::OhosNativeYuvHardwareProbe) ||
+-             device->IsToggleEnabled(Toggle::OhosNativeYuvLinearChromaProbe))) {
+-            // Use the device callback: Chromium forwards this to DevTools,
+-            // whereas Dawn's standalone log sink is not routed on OHOS.
+-            device->EmitWarningOnce(
+-                "OHOS YUV static sampler: external=" + std::to_string(yCbCrDesc.externalFormat) +
+-                " model=" + std::to_string(yCbCrDesc.vkYCbCrModel) +
+-                " range=" + std::to_string(yCbCrDesc.vkYCbCrRange) +
+-                " chromaFilter=" + std::to_string(static_cast<uint32_t>(yCbCrDesc.vkChromaFilter)));
+-        }
+-#endif
+         samplerDesc.nextInChain = &yCbCrDesc;
+     }
+ 
+@@ -252,8 +232,7 @@ StaticSamplerSpecialization StaticSamplerSpecialization::From(const TextureView*
+         // the future.
+         if (spec.androidExternalFormat != 0 || spec.vkFormat == VK_FORMAT_UNDEFINED) {
+             YCbCrVkDescriptor yCbCrDesc =
+-                GetYCbCrForTextureView(ToBackend(view->GetDevice()), spec.vkFormat,
+-                                      spec.androidExternalFormat);
++                GetYCbCrForTextureView(spec.vkFormat, spec.androidExternalFormat);
+             spec.minFilter = yCbCrDesc.vkChromaFilter;
+             spec.magFilter = yCbCrDesc.vkChromaFilter;
+         }
+@@ -264,7 +243,6 @@ StaticSamplerSpecialization StaticSamplerSpecialization::From(const TextureView*
+ 
+ // static
+ YCbCrVkDescriptor StaticSamplerSpecialization::GetYCbCrForTextureView(
+-    [[maybe_unused]] const Device* device,
+     VkFormat vkFormat,
+     uint64_t androidExternalFormat) {
+     YCbCrVkDescriptor yCbCrDesc;
+@@ -280,20 +258,6 @@ YCbCrVkDescriptor StaticSamplerSpecialization::GetYCbCrForTextureView(
+     yCbCrDesc.vkYChromaOffset = VK_CHROMA_LOCATION_MIDPOINT;
+     yCbCrDesc.vkChromaFilter = wgpu::FilterMode::Nearest;
+     yCbCrDesc.forceExplicitReconstruction = false;
+-#if defined(__OHOS__)
+-    // Both toggles are opt-in diagnostics, constant for this device. Sampler
+-    // and texture view must use the exact same conversion. Normal imports
+-    // retain raw YUV; changing the hardware model alone double-converts RGB.
+-    if (androidExternalFormat != 0) {
+-        if (device->IsToggleEnabled(Toggle::OhosNativeYuvHardwareProbe)) {
+-            yCbCrDesc.vkYCbCrModel = VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_709;
+-            yCbCrDesc.vkYCbCrRange = VK_SAMPLER_YCBCR_RANGE_ITU_NARROW;
+-        }
+-        if (device->IsToggleEnabled(Toggle::OhosNativeYuvLinearChromaProbe)) {
+-            yCbCrDesc.vkChromaFilter = wgpu::FilterMode::Linear;
+-        }
+-    }
+-#endif
+     return yCbCrDesc;
+ }
+ 
+diff --git a/src/dawn/native/vulkan/SamplerVk.h b/src/dawn/native/vulkan/SamplerVk.h
+index 00da697..f5dd398 100644
+--- a/src/dawn/native/vulkan/SamplerVk.h
++++ b/src/dawn/native/vulkan/SamplerVk.h
+@@ -75,8 +75,7 @@ struct StaticSamplerSpecialization {
+     // conversion information at the moment. However to take advantage of hardware support we'll
+     // need to use different model/range values, at which point the views will need to be
+     // specialized either at ExternalTexture creation, or when the rest of the state is specialized.
+-    static YCbCrVkDescriptor GetYCbCrForTextureView(const Device* device,
+-                                                    VkFormat vkFormat,
++    static YCbCrVkDescriptor GetYCbCrForTextureView(VkFormat vkFormat,
+                                                     uint64_t androidExternalFormat);
+ 
+     wgpu::FilterMode minFilter;
+diff --git a/src/dawn/native/vulkan/ShaderModuleVk.cpp b/src/dawn/native/vulkan/ShaderModuleVk.cpp
+index 2f8cc4a..2d5e66a 100644
+--- a/src/dawn/native/vulkan/ShaderModuleVk.cpp
++++ b/src/dawn/native/vulkan/ShaderModuleVk.cpp
+@@ -290,9 +290,6 @@ ResultOrUnknownError<ShaderModule::ModuleAndSpirv> ShaderModule::GetHandleAndSpi
+     req.tintOptions.emit_vertex_point_size = in.emitPointSize;
+     req.tintOptions.polyfill_pixel_center = in.polyfillPixelCenter;
+     req.tintOptions.multisampled_framebuffer_fetch = in.needsMultisampledFramebufferFetch;
+-    if (in.zeroColorWriteATCSinkSet) {
+-        req.tintOptions.zero_color_write_atc_sink = tint::BindingPoint(*in.zeroColorWriteATCSinkSet, 0);
+-    }
+ 
+     req.tintOptions.spirv_version = GetDevice()->IsToggleEnabled(Toggle::UseSpirv14)
+                                         ? tint::spirv::writer::SpvVersion::kSpv14
+diff --git a/src/dawn/native/vulkan/ShaderModuleVk.h b/src/dawn/native/vulkan/ShaderModuleVk.h
+index 5c50322..e3be10c 100644
+--- a/src/dawn/native/vulkan/ShaderModuleVk.h
++++ b/src/dawn/native/vulkan/ShaderModuleVk.h
+@@ -123,7 +123,6 @@ class ShaderModule final : public ShaderModuleBase {
+         bool emitPointSize = false;
+         bool pipelineUsesFramebufferFetch = false;
+         bool needsMultisampledFramebufferFetch = false;
+-        std::optional<uint32_t> zeroColorWriteATCSinkSet = std::nullopt;
+     };
+ 
+     ResultOrUnknownError<ModuleAndSpirv> GetHandleAndSpirv(const CompileParameters& in);
+diff --git a/src/dawn/native/vulkan/SharedTextureMemoryVk.cpp b/src/dawn/native/vulkan/SharedTextureMemoryVk.cpp
+index f6662c4..44ef7d2 100644
+--- a/src/dawn/native/vulkan/SharedTextureMemoryVk.cpp
++++ b/src/dawn/native/vulkan/SharedTextureMemoryVk.cpp
+@@ -34,6 +34,7 @@
+ 
+ #include "dawn/native/wgpu_structs_autogen.h"
+ #include "src/dawn/common/Enumerator.h"
++#include "src/dawn/common/GPUInfo.h"
+ #include "src/dawn/common/StackAllocated.h"
+ #include "src/dawn/common/SystemHandle.h"
+ #include "src/dawn/native/ChainUtils.h"
+@@ -130,6 +131,7 @@ constexpr auto kDrmFormatNV12 = DrmFourccCode('N', 'V', '1', '2'); /* 2x2 subsam
+ // Declared here because Chromium's Vulkan headers do not have it.
+ constexpr uint32_t kOhosNativeBufferHandleType = 0x00008000;  // OH_NATIVE_BUFFER_BIT
+ constexpr uint32_t kOhosNativeBufferHandleTypeDeprecated = 0x00002000;  // OHOS_NATIVE_BUFFER_BIT
++constexpr uint64_t kOhosNativeBufferUsageProtected = (1ULL << 14);
+ constexpr VkStructureType kOhosStructureTypeNativeBufferProperties =
+     static_cast<VkStructureType>(1000452001);
+ constexpr VkStructureType kOhosStructureTypeNativeBufferFormatProperties =
+@@ -205,13 +207,12 @@ ResultOrError<VkImage> CreateOhosVkImage(
+     DAWN_TRY(CheckVkSuccess(result, "vkCreateImage(OH_NativeBuffer)"));
+     return image;
+ }
+-template <typename... AdditionalChains>
+ ResultOrError<VkImage> CreateOhosExternalVkImage(
+     Device* device,
+     const SharedTextureMemoryProperties& properties,
+     const VkPhysicalDeviceImageFormatInfo2& imageFormatInfo,
+     VkExternalMemoryHandleTypeFlagBits externalMemoryHandleTypeFlagBits,
+-    AdditionalChains*... additionalChains) {
++    const VkImageFormatListCreateInfo* formatList = nullptr) {
+     VkImageCreateInfo createInfo = {};
+     createInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+     createInfo.flags = imageFormatInfo.flags;
+@@ -235,7 +236,13 @@ ResultOrError<VkImage> CreateOhosExternalVkImage(
+     createInfoChain.Add(&externalMemoryImageCreateInfo,
+                         VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO);
+ 
+-    (createInfoChain.Add(additionalChains), ...);
++    VkImageFormatListCreateInfo formatListCopy = {};
++    if (formatList && formatList->viewFormatCount > 0 &&
++        (createInfo.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT)) {
++        formatListCopy = *formatList;
++        formatListCopy.pNext = nullptr;
++        createInfoChain.Add(&formatListCopy, VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO);
++    }
+ 
+     // Create the VkImage.
+     VkImage vkImage;
+@@ -1181,6 +1188,9 @@ ResultOrUnknownError<Ref<SharedTextureMemory>> SharedTextureMemory::Create(
+ 
+     OH_NativeBuffer_Config config = {};
+     OH_NativeBuffer_GetConfig(nativeBuffer, &config);
++    DAWN_INVALID_IF((static_cast<uint64_t>(static_cast<uint32_t>(config.usage)) &
++                     kOhosNativeBufferUsageProtected) != 0,
++                    "Unsupported OH_NativeBuffer protected usage.");
+ 
+     SharedTextureMemoryProperties properties;
+     properties.size = {static_cast<uint32_t>(config.width),
+@@ -1215,14 +1225,17 @@ ResultOrUnknownError<Ref<SharedTextureMemory>> SharedTextureMemory::Create(
+                         bufferProperties.memoryTypeBits == 0,
+                     "Invalid OH_NativeBuffer memory properties.");
+     VkFormat vkFormat = formatProperties.format;
++    const bool isP010 = config.format == NATIVEBUFFER_PIXEL_FMT_YCBCR_P010 ||
++                        config.format == NATIVEBUFFER_PIXEL_FMT_YCRCB_P010;
+     const bool nativeYuv = config.format == NATIVEBUFFER_PIXEL_FMT_YCBCR_420_SP ||
+-                           config.format == NATIVEBUFFER_PIXEL_FMT_YCBCR_P010;
++                           config.format == NATIVEBUFFER_PIXEL_FMT_YCRCB_420_SP ||
++                           isP010;
+     YCbCrVkDescriptor yCbCrInfo{};
+     uint64_t externalFormat = 0;
+     if (nativeYuv) {
+         DAWN_INVALID_IF(!device->HasFeature(Feature::OpaqueYCbCrAndroidForExternalTexture),
+                         "Native YUV import requires opaque YCbCr external textures.");
+-        const VkFormat expected = config.format == NATIVEBUFFER_PIXEL_FMT_YCBCR_P010
++        const VkFormat expected = isP010
+                                       ? VK_FORMAT_G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16
+                                       : VK_FORMAT_G8_B8R8_2PLANE_420_UNORM;
+         DAWN_INVALID_IF(vkFormat != VK_FORMAT_UNDEFINED && vkFormat != expected,
+@@ -1256,16 +1269,22 @@ ResultOrUnknownError<Ref<SharedTextureMemory>> SharedTextureMemory::Create(
+         DAWN_INVALID_IF(vkFormat == VK_FORMAT_UNDEFINED,
+                         "Unsupported OH_NativeBuffer external non-YUV format.");
+         DAWN_TRY_ASSIGN(properties.format, FormatFromVkFormat(device, vkFormat));
+-        // GPU-writable native RGBA buffers can back canvas storage textures.
+-        // Require the allocation's actual Vulkan format capability, not merely
+-        // the adapter's support for independently allocated storage images.
+-        const bool storageFormat = properties.format == wgpu::TextureFormat::RGBA8Unorm ||
+-            properties.format == wgpu::TextureFormat::RGBA16Float ||
+-            (properties.format == wgpu::TextureFormat::BGRA8Unorm &&
+-             device->HasFeature(Feature::BGRA8UnormStorage));
+-        if (storageFormat && (config.usage & NATIVEBUFFER_USAGE_HW_RENDER) &&
+-            (formatProperties.formatFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) {
+-            properties.usage |= wgpu::TextureUsage::StorageBinding;
++        if (formatProperties.formatFeatures != 0) {
++            if (!(formatProperties.formatFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) {
++                properties.usage &= ~wgpu::TextureUsage::RenderAttachment;
++            }
++            if (!(formatProperties.formatFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) {
++                properties.usage &= ~wgpu::TextureUsage::TextureBinding;
++            }
++            if ((formatProperties.formatFeatures &
++                 (VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT)) != 0) {
++                if (!(formatProperties.formatFeatures & VK_FORMAT_FEATURE_TRANSFER_SRC_BIT)) {
++                    properties.usage &= ~wgpu::TextureUsage::CopySrc;
++                }
++                if (!(formatProperties.formatFeatures & VK_FORMAT_FEATURE_TRANSFER_DST_BIT)) {
++                    properties.usage &= ~wgpu::TextureUsage::CopyDst;
++                }
++            }
+         }
+     }
+ 
+@@ -1280,14 +1299,25 @@ ResultOrUnknownError<Ref<SharedTextureMemory>> SharedTextureMemory::Create(
+     VkImageUsageFlags vkUsageFlags = VulkanImageUsage(device, properties.usage, *internalFormat);
+     VkImageCreateFlags vkCreateFlags =
+         VulkanImageCreateFlags(device, properties.usage, *internalFormat, /*sampleCount=*/1);
++    std::array<VkFormat, 2> viewFormats = {};
++    VkImageFormatListCreateInfo imageFormatListInfo = {
++        .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
++    };
++    const auto& compatibleViewFormats = device->GetCompatibleViewFormats(*internalFormat);
+     if (properties.format == wgpu::TextureFormat::BGRA8Unorm &&
+         (properties.usage & wgpu::TextureUsage::StorageBinding)) {
+         vkCreateFlags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+     }
+-    if (!device->GetCompatibleViewFormats(*internalFormat).empty()) {
+-        // View reinterpretation (an -srgb view): no format list, as for a
+-        // storage-capable AHardwareBuffer import.
++    if (!compatibleViewFormats.empty()) {
+         vkCreateFlags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
++        if (!nativeYuv && (properties.usage & wgpu::TextureUsage::StorageBinding) == 0 &&
++            device->GetDeviceInfo().HasExt(DeviceExt::ImageFormatList)) {
++            DAWN_ASSERT(compatibleViewFormats.size() == 1u);
++            viewFormats[0] = vkFormat;
++            viewFormats[1] = VulkanImageFormat(device, compatibleViewFormats[0]->format);
++            imageFormatListInfo.viewFormatCount = 2;
++            imageFormatListInfo.pViewFormats = viewFormats.data();
++        }
+     }
+ 
+     if (nativeYuv) {
+@@ -1316,27 +1346,40 @@ ResultOrUnknownError<Ref<SharedTextureMemory>> SharedTextureMemory::Create(
+         imageFormatInfo.usage = vkUsageFlags;
+         VkExternalMemoryHandleTypeFlagBits handleType = {};
+         bool importable = false;
+-        for (uint32_t candidateType :
+-             {kOhosNativeBufferHandleType, kOhosNativeBufferHandleTypeDeprecated}) {
+-            for (VkImageCreateFlags candidateFlags :
+-                 {vkCreateFlags, vkCreateFlags & ~VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT}) {
+-                imageFormatInfo.pNext = nullptr;
+-                imageFormatInfo.flags = candidateFlags;
+-                handleType = static_cast<VkExternalMemoryHandleTypeFlagBits>(candidateType);
+-                MaybeUnknownError supported =
+-                    CheckOhosExternalImageFormatSupport(device, properties, &imageFormatInfo, handleType);
+-                imageFormatInfo.pNext = nullptr;
+-                if (!supported.IsError()) {
+-                    importable = true;
++        const bool skipFormatQuery =
++            gpu_info::IsHuaweiMaleoon(device->GetDeviceInfo().properties.vendorID,
++                                      device->GetDeviceInfo().properties.deviceID) ||
++            device->GetOhosExternalFormatQueryState() ==
++                Device::OhosExternalFormatQueryState::Unsupported;
++        if (!skipFormatQuery) {
++            for (uint32_t candidateType :
++                 {kOhosNativeBufferHandleType, kOhosNativeBufferHandleTypeDeprecated}) {
++                for (VkImageCreateFlags candidateFlags :
++                     {vkCreateFlags, vkCreateFlags & ~VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT}) {
++                    imageFormatInfo.pNext = nullptr;
++                    imageFormatInfo.flags = candidateFlags;
++                    handleType = static_cast<VkExternalMemoryHandleTypeFlagBits>(candidateType);
++                    MaybeUnknownError supported =
++                        CheckOhosExternalImageFormatSupport(device, properties, &imageFormatInfo, handleType);
++                    imageFormatInfo.pNext = nullptr;
++                    if (!supported.IsError()) {
++                        importable = true;
++                        device->SetOhosExternalFormatQueryState(
++                            Device::OhosExternalFormatQueryState::Supported);
++                        break;
++                    }
++                    std::ignore = supported.AcquireError();
++                }
++                if (importable) {
+                     break;
+                 }
+-                std::ignore = supported.AcquireError();
+             }
+-            if (importable) {
+-                break;
++            if (!importable) {
++                device->SetOhosExternalFormatQueryState(
++                    Device::OhosExternalFormatQueryState::Unsupported);
+             }
+         }
+-        if (!importable) {
++        if (skipFormatQuery || !importable) {
+             // The Maleoon driver answers VK_ERROR_FORMAT_NOT_SUPPORTED to this
+             // query for either handle type, whatever the flags, while importing
+             // OH_NativeBuffers is what HarmonyOS's own graphics stack does. The
+@@ -1348,16 +1391,29 @@ ResultOrUnknownError<Ref<SharedTextureMemory>> SharedTextureMemory::Create(
+             imageFormatInfo.flags = vkCreateFlags;
+         }
+ 
++        const VkImageFormatListCreateInfo* formatListPtr =
++            imageFormatListInfo.viewFormatCount > 0 ? &imageFormatListInfo : nullptr;
+         {
+-            ResultOrError<VkImage> created =
+-                CreateOhosExternalVkImage(device, properties, imageFormatInfo, handleType);
++            ResultOrError<VkImage> created = CreateOhosExternalVkImage(
++                device, properties, imageFormatInfo, handleType, formatListPtr);
++            if (created.IsError() && !importable &&
++                handleType ==
++                    static_cast<VkExternalMemoryHandleTypeFlagBits>(kOhosNativeBufferHandleType)) {
++                std::ignore = created.AcquireError();
++                created = CreateOhosExternalVkImage(
++                    device, properties, imageFormatInfo,
++                    static_cast<VkExternalMemoryHandleTypeFlagBits>(
++                        kOhosNativeBufferHandleTypeDeprecated),
++                    formatListPtr);
++            }
+             if (created.IsError() && !internalFormat->IsMultiPlanar() &&
+                 (imageFormatInfo.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT)) {
+                 // Last resort for a single-plane image: no view reinterpretation
+                 // (-srgb views), but the texture itself still works.
+                 std::ignore = created.AcquireError();
+                 imageFormatInfo.flags &= ~VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+-                created = CreateOhosExternalVkImage(device, properties, imageFormatInfo, handleType);
++                created = CreateOhosExternalVkImage(
++                    device, properties, imageFormatInfo, handleType, nullptr);
+             }
+             VkImage vkImage;
+             DAWN_TRY_ASSIGN(vkImage, std::move(created));
+@@ -1403,6 +1459,20 @@ ResultOrUnknownError<Ref<SharedTextureMemory>> SharedTextureMemory::Create(
+             device->fn.BindImageMemory(vkDevice, sharedTextureMemory->mVkImage->Get(),
+                                        sharedTextureMemory->mVkDeviceMemory->Get(), 0),
+             "vkBindImageMemory"));
++
++        VkMemoryRequirements boundRequirements = {};
++        device->fn.GetImageMemoryRequirements(vkDevice, sharedTextureMemory->mVkImage->Get(),
++                                              &boundRequirements);
++        DAWN_INVALID_IF((boundRequirements.memoryTypeBits & bufferProperties.memoryTypeBits) == 0,
++                        "Required memory type bits (%u) do not overlap with OH_NativeBuffer memory "
++                        "type bits (%u).",
++                        boundRequirements.memoryTypeBits, bufferProperties.memoryTypeBits);
++        if (!device->IsToggleEnabled(Toggle::IgnoreImportedAHardwareBufferVulkanImageSize)) {
++            DAWN_INVALID_IF(boundRequirements.size > bufferProperties.allocationSize,
++                            "Required texture memory size (%u) is larger than the OH_NativeBuffer "
++                            "allocation size (%u).",
++                            boundRequirements.size, bufferProperties.allocationSize);
++        }
+     }
+     return sharedTextureMemory;
+ #else
+diff --git a/src/dawn/native/vulkan/TextureVk.cpp b/src/dawn/native/vulkan/TextureVk.cpp
+index 481dedd..1d4b8c5 100644
+--- a/src/dawn/native/vulkan/TextureVk.cpp
++++ b/src/dawn/native/vulkan/TextureVk.cpp
+@@ -28,7 +28,6 @@
+ #include "src/dawn/native/vulkan/TextureVk.h"
+ 
+ #include <iostream>
+-#include <string>
+ #include <utility>
+ 
+ #include "dawn/native/VulkanBackend.h"
+@@ -2154,23 +2153,10 @@ MaybeError TextureView::Initialize(const UnpackedPtr<TextureViewDescriptor>& des
+             DAWN_ASSERT(device->HasFeature(Feature::OpaqueYCbCrAndroidForExternalTexture));
+ 
+             yCbCr = StaticSamplerSpecialization::GetYCbCrForTextureView(
+-                device, static_cast<VkFormat>(stmContents->GetYCbCrVkDesc().vkFormat),
++                static_cast<VkFormat>(stmContents->GetYCbCrVkDesc().vkFormat),
+                 stmContents->GetYCbCrVkDesc().externalFormat);
+         }
+ 
+-#if defined(__OHOS__)
+-        if (yCbCr.externalFormat != 0 &&
+-            (device->IsToggleEnabled(Toggle::OhosNativeYuvHardwareProbe) ||
+-             device->IsToggleEnabled(Toggle::OhosNativeYuvLinearChromaProbe))) {
+-            // Use the device callback: Chromium forwards this to DevTools,
+-            // whereas Dawn's standalone log sink is not routed on OHOS.
+-            device->EmitWarningOnce(
+-                "OHOS YUV image view: external=" + std::to_string(yCbCr.externalFormat) +
+-                " model=" + std::to_string(yCbCr.vkYCbCrModel) +
+-                " range=" + std::to_string(yCbCr.vkYCbCrRange) +
+-                " chromaFilter=" + std::to_string(static_cast<uint32_t>(yCbCr.vkChromaFilter)));
+-        }
+-#endif
+         // Create the VkSamplerYCbCrConversion and link it in the createInfo.
+         DAWN_TRY_ASSIGN(mSamplerYCbCrConversion, CreateSamplerYCbCrConversion(device, yCbCr));
+ 
+diff --git a/src/dawn/native/vulkan/VulkanInfo.h b/src/dawn/native/vulkan/VulkanInfo.h
+index f2bba53..fdb28c8 100644
+--- a/src/dawn/native/vulkan/VulkanInfo.h
++++ b/src/dawn/native/vulkan/VulkanInfo.h
+@@ -28,7 +28,6 @@
+ #ifndef SRC_DAWN_NATIVE_VULKAN_VULKANINFO_H_
+ #define SRC_DAWN_NATIVE_VULKAN_VULKANINFO_H_
+ 
+-#include <string_view>
+ #include <vector>
+ 
+ #include "src/dawn/common/ityp_array.h"
+@@ -38,24 +37,6 @@
+ 
+ namespace dawn::native::vulkan {
+ 
+-// This driver can elide the fragment stage when every color write mask is zero,
+-// losing alpha-to-coverage even though the shader's alpha still determines coverage.
+-inline bool NeedsOhosZeroColorWriteATCWorkaround(const VkPhysicalDeviceProperties& properties) {
+-#if defined(__OHOS__)
+-    const auto& limits = properties.limits;
+-    return properties.vendorID == 0x19e5 &&
+-           std::string_view(properties.deviceName) == "Maleoon 920" &&
+-           limits.maxBoundDescriptorSets >= 7 &&
+-           limits.maxPerStageDescriptorStorageBuffers > 8 &&
+-           limits.maxDescriptorSetStorageBuffers > 24 &&
+-           limits.maxPerStageResources > 32 &&
+-           limits.maxFragmentCombinedOutputResources > 32;
+-#else
+-    (void)properties;
+-    return false;
+-#endif
+-}
+-
+ class PhysicalDevice;
+ class Backend;
+ struct VulkanFunctions;
+diff --git a/src/tint/lang/spirv/writer/common/options.h b/src/tint/lang/spirv/writer/common/options.h
+index 32ff008..e7c2244 100644
+--- a/src/tint/lang/spirv/writer/common/options.h
++++ b/src/tint/lang/spirv/writer/common/options.h
+@@ -303,9 +303,6 @@ struct Options {
+     /// user-defined. Used to size the decomposed immediate array.
+     uint32_t minimum_immediate_size = 0;
+ 
+-    /// Optional backend-private storage binding to keep fragment execution for zero-mask ATC.
+-    std::optional<BindingPoint> zero_color_write_atc_sink = std::nullopt;
+-
+     /// Reflect the fields of this class so that it can be used by tint::ForeachField()
+     TINT_REFLECT(Options,
+                  entry_point_name,
+@@ -327,8 +324,7 @@ struct Options {
+                  spirv_version,
+                  resource_table,
+                  substitute_overrides_config,
+-                 minimum_immediate_size,
+-                 zero_color_write_atc_sink);
++                 minimum_immediate_size);
+ };
+ 
+ }  // namespace tint::spirv::writer
+diff --git a/src/tint/lang/spirv/writer/raise/raise.cc b/src/tint/lang/spirv/writer/raise/raise.cc
+index 989dee1..aa53536 100644
+--- a/src/tint/lang/spirv/writer/raise/raise.cc
++++ b/src/tint/lang/spirv/writer/raise/raise.cc
+@@ -62,7 +62,6 @@
+ #include "src/tint/lang/spirv/ir/builtin_call.h"
+ #include "src/tint/lang/spirv/type/sampled_image.h"
+ #include "src/tint/lang/core/ir/var.h"
+-#include "src/tint/lang/core/type/atomic.h"
+ #include "src/tint/lang/spirv/writer/common/option_helpers.h"
+ #include "src/tint/lang/spirv/writer/raise/builtin_polyfill.h"
+ #include "src/tint/lang/spirv/writer/raise/case_switch_to_if_else.h"
+@@ -198,32 +197,6 @@ Result<SuccessType> Raise(core::ir::Module& module, const Options& options) {
+ 
+     TINT_CHECK_RESULT(core::ir::transform::BindingRemapper(module, remapper_data));
+ 
+-    if (options.zero_color_write_atc_sink) {
+-        core::ir::Builder b(module);
+-        core::ir::Var* sink = nullptr;
+-        for (auto* function : module.functions) {
+-            if (function->Stage() != core::ir::Function::PipelineStage::kFragment) {
+-                continue;
+-            }
+-            if (!sink) {
+-                b.Append(module.root_block, [&] {
+-                    sink = b.Var("tint_private_atc_sink", core::AddressSpace::kStorage,
+-                                 module.Types().Get<core::type::Atomic>(module.Types().u32()),
+-                                 core::Access::kReadWrite);
+-                    sink->SetBindingPoint(options.zero_color_write_atc_sink->group,
+-                                          options.zero_color_write_atc_sink->binding);
+-                });
+-            }
+-            // Before the user body, so unconditional discard/early returns are
+-            // covered too. Later block-layout and helper-invocation transforms
+-            // process this ordinary storage atomic alongside user operations.
+-            b.InsertBefore(function->Block()->Front(), [&] {
+-                b.Call(module.Types().void_(), core::BuiltinFn::kAtomicStore,
+-                       sink, b.Constant(core::u32(0)));
+-            });
+-        }
+-    }
+-
+     if (!options.disable_robustness) {
+         core::ir::transform::RobustnessConfig config;
+         if (options.extensions.disable_image_robustness) {
