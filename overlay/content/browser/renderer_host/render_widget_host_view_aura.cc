@@ -2503,7 +2503,6 @@ void RenderWidgetHostViewAura::OnBoundsChanged(const gfx::Rect& old_bounds,
   // before `delete this`, `this` cannot be deleted while `OnBoundsChanged()` is
   // on the stack.
   window_->AssertDeleteBlocked();
-  const bool was_setting_bounds = is_setting_bounds_;
   base::AutoReset<bool> is_setting_bounds(&is_setting_bounds_, true);
   // We care about this whenever RenderWidgetHostViewAura is not owned by a
   // WebContentsViewAura since changes to the Window's bounds need to be
