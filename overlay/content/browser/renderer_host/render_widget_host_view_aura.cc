@@ -364,7 +364,6 @@ RenderWidgetHostViewAura::RenderWidgetHostViewAura(
     : RenderWidgetHostViewBase(widget_host),
       window_(nullptr),
       in_shutdown_(false),
-      in_bounds_changed_(false),
       popup_parent_host_view_(nullptr),
       popup_child_host_view_(nullptr),
       is_loading_(false),
@@ -2498,13 +2497,14 @@ void RenderWidgetHostViewAura::OnBoundsChanged(const gfx::Rect& old_bounds,
   if (destroy_pending()) {
     return;
   }
-  // OnCaretBoundsChanged() below may call out to a third-party TSF IME on
-  // Windows, which can re-entrantly destroy `this`. Use WeakAutoReset so the
-  // unwind write does not land in freed memory (AutoReset::scoped_variable_ is
-  // RAW_PTR_EXCLUSION and not BRP-protected).
-  base::WeakAutoReset in_bounds_changed(
-      weak_ptr_factory_.GetWeakPtr(),
-      &RenderWidgetHostViewAura::in_bounds_changed_, true);
+  // `OnBoundsChanged()` is only called from
+  // `aura::Window::NotifyBoundsChanged()`, which holds an active
+  // `ScopedDeleteBlocker` on `window_`. Since `DestroyImpl()` deletes `window_`
+  // before `delete this`, `this` cannot be deleted while `OnBoundsChanged()` is
+  // on the stack.
+  window_->AssertDeleteBlocked();
+  const bool was_setting_bounds = is_setting_bounds_;
+  base::AutoReset<bool> is_setting_bounds(&is_setting_bounds_, true);
   // We care about this whenever RenderWidgetHostViewAura is not owned by a
   // WebContentsViewAura since changes to the Window's bounds need to be
   // messaged to the renderer.  WebContentsViewAura invokes SetSize() or
@@ -3484,7 +3484,7 @@ void RenderWidgetHostViewAura::SetSelectionControllerClientForTest(
 void RenderWidgetHostViewAura::InternalSetBounds(const gfx::Rect& rect) {
   // Don't recursively call SetBounds if this bounds update is the result of
   // a Window::SetBoundsInternal call.
-  if (!in_bounds_changed_)
+  if (!is_setting_bounds_)
     window_->SetBounds(rect);
 
   if (!display_feature_bounds_.IsEmpty()) {
@@ -3990,17 +3990,10 @@ void RenderWidgetHostViewAura::DidNavigate() {
 }
 
 void RenderWidgetHostViewAura::CreateUnboundedSurface(
-    mojo::PendingAssociatedReceiver<blink::mojom::UnboundedSurfaceHost> host,
-    mojo::PendingAssociatedRemote<blink::mojom::UnboundedSurfaceClient> client,
-    const gfx::Rect& bounds_in_dips,
+    const gfx::Rect& bounds_in_screen,
     base::WeakPtr<RenderWidgetHostViewBase> subframe_view) {
-  // `bounds_in_screen` must be computed before std::moving `subframe_view`
-  // below, as it requires accessing `subframe_view`'s raw pointer.
-  gfx::Rect bounds_in_screen =
-      ConvertSubframeBoundsToScreen(bounds_in_dips, subframe_view.get());
   unbounded_surface_window_ = UnboundedSurfaceWindowAura::Create(
-      this, std::move(host), std::move(client), bounds_in_screen,
-      std::move(subframe_view));
+      this, bounds_in_screen, std::move(subframe_view));
 }
 
 MouseWheelPhaseHandler* RenderWidgetHostViewAura::GetMouseWheelPhaseHandler() {
