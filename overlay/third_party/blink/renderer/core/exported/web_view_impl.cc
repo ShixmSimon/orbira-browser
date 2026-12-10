@@ -1118,10 +1118,15 @@ WebPagePopupImpl* WebViewImpl::OpenPagePopup(PagePopupClient* client) {
   // The returned WebPagePopup is self-referencing, so the pointer here is not
   // an owning pointer. It is de-referenced by the PopupWidgetHost disconnecting
   // and calling Close().
+  // Chromium 158 added an owner-client-rect argument to WebPagePopupImpl::Create
+  // so the popup can be positioned against the owning element. Keep our 157
+  // customizations here; only adopt the new argument from upstream.
+  gfx::RectF owner_client_rect =
+      client->OwnerElement().GetBoundingClientRectNoLifecycleUpdate();
   page_popup_ = WebPagePopupImpl::Create(
       std::move(popup_widget_host), std::move(widget_host),
       std::move(widget_receiver), this, agent_group_scheduler,
-      opener_widget->GetOriginalScreenInfos(), client);
+      opener_widget->GetOriginalScreenInfos(), client, owner_client_rect);
   EnablePopupMouseWheelEventListener(web_opener_frame->LocalRoot());
   return page_popup_.get();
 }

@@ -163,6 +163,10 @@
 #include "services/network/resolve_host_request.h"
 #include "services/network/resource_scheduler/resource_scheduler_client.h"
 #include "services/network/restricted_cookie_manager.h"
+// Restored with the 158 mojom interface: these backing types are needed by the
+// GetRestrictedDeviceBoundSessionManager / GetProxySettings implementations.
+#include "base/values.h"
+#include "services/network/restricted_device_bound_session_manager_impl.h"
 #include "services/network/session_cleanup_cookie_store.h"
 #include "services/network/shared_dictionary/shared_dictionary_constants.h"
 #include "services/network/shared_dictionary/shared_dictionary_manager.h"
@@ -2525,12 +2529,14 @@ void NetworkContext::DeleteDynamicDataForHost(
       transport_security_state->DeleteDynamicDataForHost(host));
 }
 
-void NetworkContext::EnableStaticKeyPinningForTesting(
-    EnableStaticKeyPinningForTestingCallback callback) {
+void NetworkContext::ReinitializeKeyPinningForTesting(
+    ReinitializeKeyPinningForTestingCallback callback) {
   net::TransportSecurityState* state =
       url_request_context_->transport_security_state();
-  state->EnableStaticPinsForTesting();
-  state->SetPinningListAlwaysTimelyForTesting(true);
+  // Chromium 158 renamed the transport-security-state hooks; the old
+  // EnableStaticPinsForTesting/SetPinningListAlwaysTimelyForTesting pair no
+  // longer exists. Adopt the upstream single-call spelling.
+  state->ReinitializePinningForTesting();
   std::move(callback).Run();
 }
 
@@ -4341,6 +4347,57 @@ void NetworkContext::OnLogicalFilterAdded(
 void NetworkContext::OnLogicalFilterRemoved(
     const net::HttpCache::InvalidationFilter& filter) {
   UpdatePersistenceQueueOrSave(filter, &pending_removals_);
+}
+
+// The following three methods were removed from our 157-based copy but are
+// still declared `override` in the 158 NetworkContext header. Restore the
+// upstream implementations so the vtable is complete after re-aligning the
+// mojom interface with upstream 158.
+
+void NetworkContext::GetRestrictedDeviceBoundSessionManager(
+    mojo::PendingReceiver<mojom::RestrictedDeviceBoundSessionManager> receiver,
+    const url::Origin& origin,
+    const net::IsolationInfo& isolation_info) {
+#if BUILDFLAG(ENABLE_DEVICE_BOUND_SESSIONS)
+  net::device_bound_sessions::SessionService* session_service =
+      url_request_context_->device_bound_session_service();
+  if (!session_service) {
+    return;
+  }
+  restricted_device_bound_session_managers_.Add(
+      std::make_unique<RestrictedDeviceBoundSessionManagerImpl>(
+          *session_service, cookie_manager_->cookie_settings(), origin,
+          isolation_info),
+      std::move(receiver));
+#endif
+}
+
+void NetworkContext::GetProxySettings(GetProxySettingsCallback callback) {
+  base::DictValue net_log_values =
+      url_request_context()->proxy_resolution_service()->GetProxyNetLogValues();
+  base::DictValue result;
+  if (base::DictValue* proxy_settings =
+          net_log_values.FindDict(net::kNetInfoProxySettings)) {
+    result = std::move(*proxy_settings);
+  }
+  if (base::ListValue* bad_proxies =
+          net_log_values.FindList(net::kNetInfoBadProxies)) {
+    result.Set(net::kNetInfoBadProxies, std::move(*bad_proxies));
+  }
+  base::TimeDelta time_since_epoch =
+      base::Time::Now() - base::Time::UnixEpoch();
+  base::TimeDelta reference_time_ticks =
+      base::TimeTicks::Now() - base::TimeTicks();
+  result.Set("timeTickOffset",
+             base::NumberToString(
+                 (time_since_epoch - reference_time_ticks).InMilliseconds()));
+  std::move(callback).Run(std::move(result));
+}
+
+void NetworkContext::Clone(
+    mojo::PendingReceiver<mojom::NetworkContext> receiver) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  cloned_receivers_.Add(this, std::move(receiver));
 }
 
 }  // namespace network

@@ -599,7 +599,7 @@ content::WebContents* BrowserWebContentsDelegate::OpenURLFromTab(
   // creating a new tab. Return |source| so that WebContentsImpl::OpenURL()
   // sees new_contents == this and skips the DidOpenRequestedURL notification,
   // which is only meant for newly created WebContents.
-  if (params.disposition == WindowOpenDisposition::NEW_SPLIT_VIEW && source) {
+  if (params.disposition == WindowOpenDisposition::kNewSplitView && source) {
     tabs::TabInterface* const source_tab =
         tabs::TabInterface::MaybeGetFromContents(source);
     if (source_tab && source_tab->IsSplit()) {
@@ -649,8 +649,8 @@ content::WebContents* BrowserWebContentsDelegate::OpenURLFromTab(
   // navigation that happens to want a new tab is not asking to be grouped.
   const bool opened_from_context_menu =
       params.started_from_context_menu &&
-      (params.disposition == WindowOpenDisposition::NEW_FOREGROUND_TAB ||
-       params.disposition == WindowOpenDisposition::NEW_BACKGROUND_TAB);
+      (params.disposition == WindowOpenDisposition::kNewForegroundTab ||
+       params.disposition == WindowOpenDisposition::kNewBackgroundTab);
   if (opened_from_context_menu && !popup_delegate->nav_params()->group) {
     popup_delegate->nav_params()->group =
         chrome::ohos::GroupForPageOpenedFrom(browser_->GetTabStripModel(),
@@ -762,10 +762,10 @@ content::WebContents* BrowserWebContentsDelegate::AddNewContents(
       screen->GetDisplayNearestView(source->GetContentNativeView()) !=
           screen->GetDisplayMatching(window_features.bounds);
   if (!app_browser_controller_ &&
-      disposition == WindowOpenDisposition::NEW_POPUP &&
+      disposition == WindowOpenDisposition::kNewPopup &&
       fullscreen_controller->IsFullscreenForBrowser() &&
       !targeting_different_display) {
-    disposition = WindowOpenDisposition::NEW_FOREGROUND_TAB;
+    disposition = WindowOpenDisposition::kNewForegroundTab;
   }
 #endif
 
@@ -783,7 +783,7 @@ content::WebContents* BrowserWebContentsDelegate::AddNewContents(
   // Allow fullscreen-within-tab openers to open popups normally.
   NavigateParams::WindowAction window_action =
       NavigateParams::WindowAction::kShowWindow;
-  if (disposition == WindowOpenDisposition::NEW_POPUP &&
+  if (disposition == WindowOpenDisposition::kNewPopup &&
       fullscreen_controller->GetFullscreenState(source).target_mode ==
           content::FullscreenMode::kContent) {
     window_action = NavigateParams::WindowAction::kShowWindowInactive;
@@ -804,10 +804,10 @@ content::WebContents* BrowserWebContentsDelegate::AddNewContents(
   // If a backgrounded actor task triggered a new tab/popup, don't interrupt the
   // user.
   if (source && actor::IsRunningBackgroundActorTask(*source)) {
-    if (disposition == WindowOpenDisposition::NEW_POPUP) {
+    if (disposition == WindowOpenDisposition::kNewPopup) {
       window_action = NavigateParams::WindowAction::kShowWindowInactive;
-    } else if (disposition == WindowOpenDisposition::NEW_FOREGROUND_TAB) {
-      disposition = WindowOpenDisposition::NEW_BACKGROUND_TAB;
+    } else if (disposition == WindowOpenDisposition::kNewForegroundTab) {
+      disposition = WindowOpenDisposition::kNewBackgroundTab;
     }
   }
 
@@ -1223,7 +1223,7 @@ bool BrowserWebContentsDelegate::GetCanResize() {
   return window_->GetCanResize();
 }
 
-bool BrowserWebContentsDelegate::GetIsAlwaysOnTop() {
+bool BrowserWebContentsDelegate::GetIsAlwaysOnTopPopup() {
   // TODO(https://crbug.com/546631275): Return true when this browser
   // represents an always-on-top popup.
   return false;
@@ -1309,7 +1309,7 @@ blink::mojom::DisplayMode BrowserWebContentsDelegate::GetDisplayMode(
   }
 
   const BrowserWindowInterface::Type type = browser_->GetType();
-  if ((type == BrowserWindowInterface::Type::TYPE_PICTURE_IN_PICTURE)) {
+  if ((type == BrowserWindowInterface::Type::TYPE_FLOATING)) {
     return blink::mojom::DisplayMode::kPictureInPicture;
   }
 
