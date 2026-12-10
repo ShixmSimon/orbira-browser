@@ -18,6 +18,8 @@
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
+#include "third_party/blink/public/common/frame/user_activation_update_scope.h"
+
 #include <cstddef>
 #include <memory>
 #include <string>
@@ -686,7 +688,7 @@ class MockWebLocalFrame : public blink::WebLocalFrame {
     return false;
   }
   bool ConsumeTransientUserActivation(
-      blink::UserActivationUpdateSource update_source) override {
+      blink::UserActivationUpdateScope update_scope) override {
     return false;
   }
   bool LastActivationWasRestricted() const override {
