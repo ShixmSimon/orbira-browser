@@ -12,6 +12,7 @@
 #include "chrome/browser/ui/ohos/shell_context_menu_image_ohos.h"
 #include "chrome/browser/ui/ohos/shell_drag_drop_ohos.h"
 #include "chrome/browser/ui/ohos/shell_extensions_ohos.h"
+#include "chrome/browser/ui/ohos/shell_extension_updates_ohos.h"
 #include "chrome/browser/ui/ohos/shell_page_position_ohos.h"
 #include "chrome/browser/ui/ohos/shell_store_user_agent_ohos.h"
 #include "chrome/browser/ui/ohos/shell_tab_groups_ohos.h"
@@ -7031,6 +7032,7 @@ bool AreAuraShellBrowserControlsHidden(content::WebContents* contents) {
 namespace {
 
 gfx::Insets ModalDialogInsetsForWidget(gfx::AcceleratedWidget widget) {
+  const bool web_app = IsWebAppBrowser(FindBrowserForWidget(widget));
   RuntimeBridgeState& state = GetState();
   base::AutoLock lock(state.lock);
   int bottom = 0;
