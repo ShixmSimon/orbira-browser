@@ -3995,6 +3995,49 @@ void RenderWidgetHostViewAura::CreateUnboundedSurface(
       this, bounds_in_screen, std::move(subframe_view));
 }
 
+// Declared in the 158 header but absent from our 157-based copy; restore both
+// so the link step finds them.
+aura::Window* RenderWidgetHostViewAura::GetUnboundedSurfaceNativeWindow()
+    const {
+  UnboundedSurfaceWindow* surface = GetUnboundedSurfaceWindow();
+  return surface ? surface->GetNativeWindow() : nullptr;
+}
+
+bool RenderWidgetHostViewAura::IsPointerOverSelfOrUnboundedSurface() const {
+  display::Screen* screen = display::Screen::Get();
+  CHECK(screen);
+  const gfx::Point cursor_screen_point = screen->GetCursorScreenPoint();
+
+  // Returns the window that would receive a mouse event at the cursor's
+  // position in `root_window`.
+  auto event_handler_at_cursor = [&](aura::Window* root_window) {
+    gfx::Point point = cursor_screen_point;
+    if (aura::client::ScreenPositionClient* screen_position_client =
+            aura::client::GetScreenPositionClient(root_window)) {
+      screen_position_client->ConvertPointFromScreen(root_window, &point);
+    }
+    return root_window->GetEventHandlerForPoint(point);
+  };
+
+  aura::Window* root_window = window_->GetRootWindow();
+  aura::Window* handler_in_root =
+      root_window ? event_handler_at_cursor(root_window) : nullptr;
+  if (handler_in_root == window_) {
+    return true;
+  }
+
+  aura::Window* surface_window = GetUnboundedSurfaceNativeWindow();
+  aura::Window* surface_root =
+      surface_window ? surface_window->GetRootWindow() : nullptr;
+  if (!surface_root) {
+    return false;
+  }
+  aura::Window* handler = surface_root == root_window
+                              ? handler_in_root
+                              : event_handler_at_cursor(surface_root);
+  return handler && surface_window->Contains(handler);
+}
+
 MouseWheelPhaseHandler* RenderWidgetHostViewAura::GetMouseWheelPhaseHandler() {
   return &event_handler_->mouse_wheel_phase_handler();
 }

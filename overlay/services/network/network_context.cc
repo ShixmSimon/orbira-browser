@@ -4398,6 +4398,19 @@ void NetworkContext::GetProxySettings(GetProxySettingsCallback callback) {
   std::move(callback).Run(std::move(result));
 }
 
+// Restored for the 158 header: declared there but dropped from our 157-based
+// copy, so the link would fail with an undefined symbol.
+uint32_t NetworkContext::GetLoaderCount(
+    const OriginatingProcessId& process_id) const {
+  auto it = loader_count_per_process_.find(process_id);
+  return it == loader_count_per_process_.end() ? 0 : it->second;
+}
+
+uint32_t NetworkContext::GetLoaderCountForTesting(
+    const OriginatingProcessId& process_id) const {
+  return GetLoaderCount(process_id);
+}
+
 void NetworkContext::Clone(
     mojo::PendingReceiver<mojom::NetworkContext> receiver) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
