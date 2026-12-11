@@ -12,6 +12,7 @@
 #include "base/check_deref.h"
 #include "base/metrics/histogram_macros.h"
 #include "base/notimplemented.h"
+#include "base/strings/string_number_conversions.h"
 #include "base/trace_event/trace_event.h"
 #include "chrome/app/chrome_command_ids.h"
 #include "chrome/browser/actor/actor_util.h"
@@ -1554,7 +1555,16 @@ void BrowserWebContentsDelegate::GetAIPageContent(
       base::BindOnce([](optimization_guide::AIPageContentResultOrError result)
                          -> base::expected<std::string, std::string> {
         if (!result.has_value()) {
-          return base::unexpected(result.error());
+          // AIPageContentError is a struct (status + message), not a string, so
+          // surface its message to the shell's expected<string, string> result.
+          // Fall back to the status code when the message is empty.
+          const optimization_guide::AIPageContentError& error = result.error();
+          if (!error.message.empty()) {
+            return base::unexpected(error.message);
+          }
+          return base::unexpected(
+              "AIPageContent error, status=" +
+              base::NumberToString(static_cast<int>(error.status)));
         }
         return base::ok(result->proto.SerializeAsString());
       }).Then(std::move(callback)));
