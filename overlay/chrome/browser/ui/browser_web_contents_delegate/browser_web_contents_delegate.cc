@@ -393,7 +393,13 @@ int BrowserWebContentsDelegate::GetTopControlsHeight() {
   if (app_browser_controller_) {
     return 0;
   }
-  if (const int height = chrome::ohos::GetAuraShellTopControlsHeight();
+  // Pass the real window: the 158 bridge keeps top-controls heights in a
+  // per-widget map. A null window only falls back when the map has exactly one
+  // entry; a video page creates a second surface and the lookup returns 0,
+  // which makes the renderer re-layout without the bar and pushes the
+  // position:fixed player controls out of the viewport.
+  if (const int height = chrome::ohos::GetAuraShellTopControlsHeight(
+          window_->GetNativeWindow());
       height > 0) {
     return height;
   }
@@ -406,7 +412,8 @@ int BrowserWebContentsDelegate::GetTopControlsMinHeight() {
   if (app_browser_controller_) {
     return 0;
   }
-  return chrome::ohos::GetAuraShellTopControlsMinHeight();
+  return chrome::ohos::GetAuraShellTopControlsMinHeight(
+      window_->GetNativeWindow());
 #else
   return content::WebContentsDelegate::GetTopControlsMinHeight();
 #endif
@@ -424,7 +431,8 @@ bool BrowserWebContentsDelegate::DoBrowserControlsShrinkRendererSize(
   // 条）会跟着上下跳、页面底部也会被裁。155 v1.1.10 实测正常，原因就在这里
   // —— 154 的适配层把它改成恒定 false：只要顶栏存在就永不收缩，与显隐无关。
   // 注意：if 条件必须保留，否则后面那句 return 变成不可达代码，-Werror 报错。
-  if (chrome::ohos::GetAuraShellTopControlsHeight() > 0) {
+  if (chrome::ohos::GetAuraShellTopControlsHeight(
+          window_->GetNativeWindow()) > 0) {
     return false;
   }
 #endif
