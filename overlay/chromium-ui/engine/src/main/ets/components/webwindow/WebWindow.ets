@@ -954,6 +954,12 @@ export struct WebWindow {
       Number(options.rect.height)));
   }
 
+  // Native window events arrive even when the shell's reactive appVisible
+  // update is deferred. Both gates must allow presentation.
+  private isHostVisible(): boolean {
+    return this.appVisible && this.hostWindowVisible;
+  }
+
   private handleWindowEvent(event: window.WindowEventType): void {
     if (!this.nativeContext) {
       return;
