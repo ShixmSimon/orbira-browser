@@ -98,6 +98,25 @@ constexpr char16_t kReadPositionScript[] =
   const root = document.scrollingElement || document.documentElement;
   const position = {
     scrollX: Math.round(scrollX), scrollY: Math.round(scrollY),
+    scrollable: (function() {
+      try {
+        if (document.readyState !== 'complete') { return 1; }
+        var de = document.documentElement;
+        var b = document.body;
+        var root = de || b;
+        if (!root) { return 1; }
+        var cs = window.getComputedStyle(root);
+        var bs = b ? window.getComputedStyle(b) : null;
+        if (cs.overflowY === 'hidden' || cs.overflow === 'hidden' ||
+            (bs && (bs.overflowY === 'hidden' || bs.overflow === 'hidden'))) {
+          return 0;
+        }
+        var h = Math.max(de ? de.scrollHeight : 0, b ? b.scrollHeight : 0);
+        var v = window.innerHeight || (de ? de.clientHeight : 0);
+        return (h - v > 24) ? 1 : 0;
+      } catch (err) {}
+      return 1;
+    })(),
     pageWidth: Math.max(root?.scrollWidth || 0, document.body?.scrollWidth || 0),
     pageHeight: Math.max(root?.scrollHeight || 0, document.body?.scrollHeight || 0)
   };
@@ -276,7 +295,7 @@ constexpr char16_t kRestorePositionScript[] =
 // the reply. A same-URL reload can reuse its RenderFrameHost.
 void ReportPosition(content::WebContents* contents,
                     std::optional<int> request_id) {
-  if (!contents || contents->GetBrowserContext()->IsOffTheRecord() ||
+  if (!contents ||
       contents->GetVisibility() != content::Visibility::VISIBLE) {
     return;
   }
@@ -577,7 +596,7 @@ WEB_CONTENTS_USER_DATA_KEY_IMPL(PagePositionWatcher);
 }  // namespace
 
 void WatchPageScroll(content::WebContents* contents) {
-  if (contents && !contents->GetBrowserContext()->IsOffTheRecord()) {
+  if (contents) {
     PagePositionWatcher::CreateForWebContents(contents);
   }
 }
@@ -590,8 +609,8 @@ void RestorePagePosition(content::WebContents* contents,
                          const GURL& url,
                          const base::DictValue& command) {
   const auto ratio = command.FindDouble("scrollRatio");
-  if (!contents || contents->GetBrowserContext()->IsOffTheRecord() ||
-      !url.SchemeIsHTTPOrHTTPS() || url.has_username() || url.has_password() ||
+  if (!contents || !url.SchemeIsHTTPOrHTTPS() ||
+      url.has_username() || url.has_password() ||
       !ratio || !std::isfinite(*ratio)) {
     return;
   }

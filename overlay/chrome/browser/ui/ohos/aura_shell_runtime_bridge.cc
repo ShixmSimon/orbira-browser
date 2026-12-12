@@ -383,7 +383,6 @@ struct RuntimeBridgeState {
   // over with the renderer's default constraints.
   std::map<gfx::AcceleratedWidget, uintptr_t> controls_shown_for
       GUARDED_BY(lock);
-  float last_shown_ratio GUARDED_BY(lock) = -1.0f;
   // Until this time, a ratio that drops is the fresh renderer settling, not
   // the reader scrolling: following it pulled the shell's top bar up for a
   // moment on every load and refresh (the "bar jumps" report, 2026-10-21).
@@ -7127,10 +7126,11 @@ void OnAuraShellTopControlsShownRatio(content::WebContents* contents,
   {
     RuntimeBridgeState& state = GetState();
     base::AutoLock lock(state.lock);
-    if (ratio < state.last_shown_ratio &&
+    const float last = state.GetControlsLocked(widget).last_shown_ratio;
+    if (ratio < last &&
         base::TimeTicks::Now() < state.controls_ratio_hold_until) {
       LOG(WARNING) << "OHOS browser controls: dropped settling ratio " << ratio
-                   << " (last " << state.last_shown_ratio << ")";
+                   << " (last " << last << ")";
       return;
     }
   }
