@@ -1,0 +1,13 @@
+diff --git a/content/browser/renderer_host/render_widget_host_view_aura.cc b/content/browser/renderer_host/render_widget_host_view_aura.cc
+index 9176a88..4fbfbd4 100644
+--- a/content/browser/renderer_host/render_widget_host_view_aura.cc
++++ b/content/browser/renderer_host/render_widget_host_view_aura.cc
+@@ -1105,7 +1105,7 @@
+   // (DoBrowserControlsShrinkRendererSize turns false, as on Android), so a
+   // fixed element sized to the viewport reaches the bottom of the screen
+   // and not where the controls' edge was. What stays covered stays off.
+-  return {view->DoBrowserControlsShrinkRendererSize() ? controls : 0, true};
++  return {0, true};  // [155 port] keep renderer full height, no bottom reserved strip
+ }
+ 
+ }  // namespace

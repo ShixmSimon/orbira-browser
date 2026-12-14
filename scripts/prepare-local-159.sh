@@ -309,6 +309,12 @@ apply_inc "$P/ohos-perf-wave3-dawn-159.patch" "$src/third_party/dawn"
 apply_inc "$P/ohos-perf-wave3-angle-159.patch" "$src/third_party/angle"
 apply_inc "$P/ohos-perf-wave4-159.patch"
 apply_inc "$P/ohos-perf-wave4-dawn-159.patch" "$src/third_party/dawn"
+# Local-only patch (not shipped upstream, so not in the archive above): our
+# bottom-crop fix returns {0,true} from GetOhosReservedHeight instead of the
+# upstream shrink-dependent value. render_widget_host_view_aura.cc is a clobber
+# file, so the overlay copy is skipped and this is the only way the fix lands.
+# Fails loudly: a tree silently missing this would ship a bottom strip again.
+apply_inc "$repo_root/patches/ohos-bottom-crop-159.patch"
 echo "[7/9] incremental patches done"
 
 if [[ -f "$stage/scripts/setup-adblock-rust.sh" ]]; then
@@ -340,4 +346,6 @@ if [[ -s "$stage/clobber-skipped.txt" ]]; then
 fi
 echo "Next:"
 echo "  1. Re-anchor the clobber files above (3-way merge against this tree)."
+echo "     Exception: the bottom-crop fix already landed via"
+echo "     patches/ohos-bottom-crop-159.patch (stage 7); no action needed for it."
 echo "  2. Configure + build: see scripts/build-159-now.sh (not created yet)."
