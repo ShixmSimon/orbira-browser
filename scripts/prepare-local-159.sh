@@ -88,8 +88,10 @@ else
 fi
 
 # Build the rsync exclude list from config/clobber-159.txt (drop comments).
+# tr -d '\r' matters: git may check this file out with CRLF, and a trailing \r
+# would make every rsync exclude pattern miss.
 grep -v '^[[:space:]]*#' "$repo_root/config/clobber-159.txt" | grep -v '^[[:space:]]*$' \
-  > "$stage/clobber-list.txt"
+  | tr -d '\r' > "$stage/clobber-list.txt"
 sed 's|^|/|' "$stage/clobber-list.txt" > "$stage/clobber-exclude.txt"
 
 # ---------------------------------------------------------------- stage 2
