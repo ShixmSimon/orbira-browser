@@ -38,20 +38,24 @@ bool ReportOhosPhoneOutputColorReady(uint64_t widget,
                                   uint64_t color_generation);
 // The browser owns the display-service connection. Never initialize or reuse
 // that service's Binder client in the forked GPU process.
-bool QueryOhosPhoneHdrDisplay(uint64_t* display_id);
+bool QueryOhosPhoneHdrDisplay(uint64_t* display_id, bool hlg = false);
 bool ProbeOhosPhoneOutputColor(uint64_t widget,
                                const OhosOutputColor& color,
                                phone_gpu::SharedMessage* response);
 bool AcquireOhosPhoneGpuBuffer(phone_gpu::Frame frame,
                                phone_gpu::SharedMessage* response,
                                const OhosOutputColor& color = {},
-                               uint64_t color_generation = 0);
+                               uint64_t color_generation = 0,
+                               const uint32_t* cached_keys = nullptr,
+                               size_t cached_key_count = 0);
 // Takes ownership of completion_fd; -1 is an already-complete frame.
-phone_gpu::Result PresentOhosPhoneGpuBuffer(uint64_t widget,
-                                            uint64_t lease,
-                                            int completion_fd,
-                                            const OhosOutputColor& color = {},
-                                            uint64_t color_generation = 0);
+phone_gpu::Result PresentOhosPhoneGpuBuffer(
+    uint64_t widget,
+    uint64_t lease,
+    int completion_fd,
+    const OhosOutputColor& color = {},
+    uint64_t color_generation = 0,
+    const phone_gpu::DamageRect* damage = nullptr);
 void DiscardOhosPhoneGpuBuffer(uint64_t widget, uint64_t lease);
 bool CancelOhosPhoneGpuBuffer(uint64_t widget, uint64_t lease);
 bool GetOhosPhoneGpuTiming(uint64_t widget,
