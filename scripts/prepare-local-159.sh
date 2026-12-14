@@ -49,6 +49,19 @@ if [[ -z "${http_proxy:-}" && -z "${https_proxy:-}" ]]; then
   fi
 fi
 
+# gclient's own stall detector only prints warnings and never exits. A dead
+# proxy is therefore indistinguishable from a slow sync and can hang attempt 1
+# forever. Probe GitHub once so the log records which case it is.
+probe_github() {
+  local code=""
+  if command -v curl >/dev/null 2>&1; then
+    code=$(curl -sS --max-time 25 -o /dev/null -w '%{http_code}' \
+      'https://github.com/chromium/chromium.git/info/refs?service=git-upload-pack' \
+      2>/dev/null || true)
+  fi
+  echo "${code:-000}"
+}
+
 # ---------------------------------------------------------------- stage 0
 [[ -d "$seed_src/.git" && -f "$seed_root/.gclient" ]] || die \
   "158 seed tree not found: $seed_src (need .git there and .gclient in its parent)"
@@ -148,19 +161,59 @@ PY
   sed -i 's#https://chromium.googlesource.com/chromium/src.git#https://github.com/chromium/chromium.git#' "$root/.gclient"
 
   echo "[3/9] gclient sync to 159 pin ($revision)"
+  gh_code=$(probe_github)
+  echo "     github probe: HTTP $gh_code"
+  [[ "$gh_code" == "200" ]] || echo "WARNING: github probe returned HTTP $gh_code; sync will likely stall" >&2
+
   sync_ok=0
+  readonly sync_limit="${SYNC_TIMEOUT_SECONDS:-2700}"
+  readonly logfile="$repo_root/build-status/preparation-159-local.log"
   for try in 1 2 3; do
     clean_stale_locks
-    echo "     attempt $try/3 ..."
-    if (cd "$root" && gclient sync --nohooks --noprehooks --no-history --shallow \
-          --jobs=8 --reset --force -D --revision "src@$revision"); then
+    extra=""
+    [[ "$try" -ge 2 ]] && extra="--verbose"
+    stalls_before=$(grep -ac 'STALL DETECTED' "$logfile" 2>/dev/null || echo 0)
+    stalls_before=${stalls_before:-0}
+    echo "     attempt $try/3 (timeout ${sync_limit}s, verbose=${extra:+yes}) ..."
+
+    # timeout runs gclient in its own process group, so TERM reaches all workers.
+    timeout --signal=TERM --kill-after=60s "$sync_limit" \
+      bash -c 'cd "$1"; shift; exec gclient sync "$@"' _ "$root" \
+      --nohooks --noprehooks --no-history --shallow --jobs=8 --reset --force -D \
+      --revision "src@$revision" $extra &
+    tpid=$!
+
+    # gclient prints STALL DETECTED every 5 silent minutes but never exits.
+    # Three consecutive stalls means 15 min with no progress: kill this attempt
+    # so the retry loop actually advances instead of hanging forever.
+    (
+      while kill -0 "$tpid" 2>/dev/null; do
+        sleep 20
+        stalls_now=$(grep -ac 'STALL DETECTED' "$logfile" 2>/dev/null || echo 0)
+        stalls_now=${stalls_now:-0}
+        if (( stalls_now - stalls_before >= 3 )); then
+          echo "     WATCHDOG: 3 stalls in this attempt, killing sync (pid $tpid)" >&2
+          kill -TERM "$tpid" 2>/dev/null || true
+          break
+        fi
+      done
+    ) &
+    wpid=$!
+
+    rc=0
+    wait "$tpid" || rc=$?
+    kill "$wpid" 2>/dev/null || true
+    wait "$wpid" 2>/dev/null || true
+    if [[ "$rc" -eq 0 ]]; then
       sync_ok=1
       break
     fi
-    sleep 2
+    echo "     attempt $try/3 exited with rc=$rc"
+    sleep 3
   done
-  [[ "$sync_ok" -eq 1 ]] || die "gclient sync failed 3x; run manually:
-     cd $root && gclient sync --nohooks --noprehooks --no-history --shallow --jobs=8 --reset --force -D --revision src@$revision"
+  [[ "$sync_ok" -eq 1 ]] || die "gclient sync failed 3x (last stall/timeout). Diagnose manually:
+     cd $root && gclient sync --nohooks --noprehooks --no-history --shallow --jobs=8 --reset --force -D --revision src@$revision --verbose
+     Override per-attempt limit with SYNC_TIMEOUT_SECONDS=<seconds> (default 2700)."
   touch "$root/.deps-$revision"
   echo "[3/9] DEPS synced @ $revision"
 else
