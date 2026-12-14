@@ -1,0 +1,15 @@
+diff --git a/third_party/blink/renderer/core/frame/local_frame.cc b/third_party/blink/renderer/core/frame/local_frame.cc
+index 0984d5b6..8fd72f7f 100644
+--- a/third_party/blink/renderer/core/frame/local_frame.cc
++++ b/third_party/blink/renderer/core/frame/local_frame.cc
+@@ -510,6 +510,10 @@ void LocalFrame::CreateView(const gfx::Size& viewport_size,
+     frame_view->SetParentVisible(true);
+   }
+ 
++  // FIXME: Not clear what the right thing for OOPI is here.
++  // Chromium 158 factored this block out into AttachViewToOwner() so the mojo
++  // handler can re-attach the view after a swap-in; call it instead of keeping
++  // a second copy here.
+   AttachViewToOwner();
+ 
+   if (Owner()) {

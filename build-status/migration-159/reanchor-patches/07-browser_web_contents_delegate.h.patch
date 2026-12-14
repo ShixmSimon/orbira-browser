@@ -1,0 +1,28 @@
+diff --git a/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.h b/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.h
+index 684d1af4..b666ad64 100644
+--- a/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.h
++++ b/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.h
+@@ -5,8 +5,10 @@
+ #ifndef CHROME_BROWSER_UI_BROWSER_WEB_CONTENTS_DELEGATE_BROWSER_WEB_CONTENTS_DELEGATE_H_
+ #define CHROME_BROWSER_UI_BROWSER_WEB_CONTENTS_DELEGATE_BROWSER_WEB_CONTENTS_DELEGATE_H_
+ 
++#include "base/functional/callback.h"
+ #include "base/memory/raw_ref.h"
+ #include "base/timer/elapsed_timer.h"
++#include "base/types/expected.h"
+ #include "content/public/browser/file_select_listener.h"
+ #include "content/public/browser/web_contents_delegate.h"
+ #include "ui/base/mojom/window_open_disposition.mojom-forward.h"
+@@ -203,6 +205,12 @@ class BrowserWebContentsDelegate : public content::WebContentsDelegate {
+                           const base::FilePath& path) override;
+   bool GetCanResize() override;
+   bool GetIsAlwaysOnTopPopup() override;
++  // OHOS-only: fetch the current page content for the shell's AI features.
++  void GetAIPageContent(
++      content::WebContents* web_contents,
++      bool include_actionable_elements,
++      base::OnceCallback<void(base::expected<std::string, std::string>)>
++          callback);
+   bool CanUseWindowingControls(
+       content::RenderFrameHost* requesting_frame) override;
+   void MinimizeFromWebAPI() override;

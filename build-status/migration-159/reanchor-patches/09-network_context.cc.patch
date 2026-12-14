@@ -1,0 +1,214 @@
+diff --git a/services/network/network_context.cc b/services/network/network_context.cc
+index a264e7f7..6fec4a4c 100644
+--- a/services/network/network_context.cc
++++ b/services/network/network_context.cc
+@@ -72,6 +72,8 @@
+ #include "net/base/isolation_info.h"
+ #include "net/base/load_flags.h"
+ #include "net/base/net_errors.h"
++// Needed by the restored GetProxySettings implementation (kNetInfoProxySettings
++// / kNetInfoBadProxies); our 157-based copy had dropped this method entirely.
+ #include "net/base/net_info_source_list.h"
+ #include "net/base/network_anonymization_key.h"
+ #include "net/base/network_delegate.h"
+@@ -174,6 +176,10 @@
+ #include "services/network/resolve_host_request.h"
+ #include "services/network/resource_scheduler/resource_scheduler_client.h"
+ #include "services/network/restricted_cookie_manager.h"
++// Restored with the 158 mojom interface: these backing types are needed by the
++// GetRestrictedDeviceBoundSessionManager / GetProxySettings implementations.
++#include "base/values.h"
++#include "services/network/restricted_device_bound_session_manager_impl.h"
+ #include "services/network/session_cleanup_cookie_store.h"
+ #include "services/network/shared_dictionary/shared_dictionary_constants.h"
+ #include "services/network/shared_dictionary/shared_dictionary_manager.h"
+@@ -200,7 +206,6 @@
+ 
+ #if BUILDFLAG(ENABLE_DEVICE_BOUND_SESSIONS)
+ #include "services/network/device_bound_session_service_delegate.h"
+-#include "services/network/restricted_device_bound_session_manager_impl.h"
+ #include "services/network/ssl_private_key_proxy.h"
+ #endif
+ 
+@@ -1316,26 +1321,6 @@ void NetworkContext::GetRestrictedCookieManager(
+   restricted_cookie_managers_.insert(std::move(ptr));
+ }
+ 
+-void NetworkContext::GetRestrictedDeviceBoundSessionManager(
+-    mojo::PendingReceiver<mojom::RestrictedDeviceBoundSessionManager> receiver,
+-    const url::Origin& origin,
+-    const net::IsolationInfo& isolation_info) {
+-#if BUILDFLAG(ENABLE_DEVICE_BOUND_SESSIONS)
+-  // Without a SessionService no session can exist, so the receiver is dropped,
+-  // which closes the pipe.
+-  net::device_bound_sessions::SessionService* session_service =
+-      url_request_context_->device_bound_session_service();
+-  if (!session_service) {
+-    return;
+-  }
+-  restricted_device_bound_session_managers_.Add(
+-      std::make_unique<RestrictedDeviceBoundSessionManagerImpl>(
+-          *session_service, cookie_manager_->cookie_settings(), origin,
+-          isolation_info),
+-      std::move(receiver));
+-#endif
+-}
+-
+ void NetworkContext::GetTrustTokenQueryAnswerer(
+     mojo::PendingReceiver<mojom::TrustTokenQueryAnswerer> receiver,
+     const url::Origin& top_frame_origin) {
+@@ -1498,19 +1483,10 @@ void NetworkContext::LoaderDestroyed(const OriginatingProcessId& process_id) {
+   }
+ }
+ 
+-uint32_t NetworkContext::GetLoaderCount(
+-    const OriginatingProcessId& process_id) const {
+-  auto it = loader_count_per_process_.find(process_id);
+-  return it == loader_count_per_process_.end() ? 0 : it->second;
+-}
+-
+ bool NetworkContext::CanCreateLoader(const OriginatingProcessId& process_id) {
+-  return GetLoaderCount(process_id) < max_loaders_per_process_;
+-}
+-
+-uint32_t NetworkContext::GetLoaderCountForTesting(
+-    const OriginatingProcessId& process_id) const {
+-  return GetLoaderCount(process_id);
++  auto it = loader_count_per_process_.find(process_id);
++  uint32_t count = (it == loader_count_per_process_.end() ? 0 : it->second);
++  return count < max_loaders_per_process_;
+ }
+ 
+ size_t NetworkContext::GetNumOutstandingResolveHostRequestsForTesting() const {
+@@ -2581,28 +2557,6 @@ void NetworkContext::ClearBadProxiesCache(
+   std::move(callback).Run();
+ }
+ 
+-void NetworkContext::GetProxySettings(GetProxySettingsCallback callback) {
+-  base::DictValue net_log_values =
+-      url_request_context()->proxy_resolution_service()->GetProxyNetLogValues();
+-  base::DictValue result;
+-  if (base::DictValue* proxy_settings =
+-          net_log_values.FindDict(net::kNetInfoProxySettings)) {
+-    result = std::move(*proxy_settings);
+-  }
+-  if (base::ListValue* bad_proxies =
+-          net_log_values.FindList(net::kNetInfoBadProxies)) {
+-    result.Set(net::kNetInfoBadProxies, std::move(*bad_proxies));
+-  }
+-  base::TimeDelta time_since_epoch =
+-      base::Time::Now() - base::Time::UnixEpoch();
+-  base::TimeDelta reference_time_ticks =
+-      base::TimeTicks::Now() - base::TimeTicks();
+-  result.Set("timeTickOffset",
+-             base::NumberToString(
+-                 (time_since_epoch - reference_time_ticks).InMilliseconds()));
+-  std::move(callback).Run(std::move(result));
+-}
+-
+ void NetworkContext::CreateWebSocket(
+     const GURL& url,
+     const std::vector<std::string>& requested_protocols,
+@@ -2990,6 +2944,9 @@ void NetworkContext::ReinitializeKeyPinningForTesting(
+     ReinitializeKeyPinningForTestingCallback callback) {
+   net::TransportSecurityState* state =
+       url_request_context_->transport_security_state();
++  // Chromium 158 renamed the transport-security-state hooks; the old
++  // EnableStaticPinsForTesting/SetPinningListAlwaysTimelyForTesting pair no
++  // longer exists. Adopt the upstream single-call spelling.
+   state->ReinitializePinningForTesting();
+   std::move(callback).Run();
+ }
+@@ -4016,10 +3973,6 @@ GURL NetworkContext::GetHSTSRedirectForPreconnect(const GURL& original_url) {
+ void NetworkContext::DestroySocketManager(P2PSocketManager* socket_manager) {
+   auto iter = socket_managers_.find(socket_manager);
+   CHECK(iter != socket_managers_.end());
+-  // Move out of `socket_managers_` before erasing so `~P2PSocketManager()`
+-  // never runs while `flat_map::erase()` is mutating the container.
+-  std::unique_ptr<P2PSocketManager> owned_socket_manager =
+-      std::move(iter->second);
+   socket_managers_.erase(iter);
+ }
+ #endif  // BUILDFLAG(IS_P2P_ENABLED)
+@@ -4490,12 +4443,6 @@ void NetworkContext::AddQuicHints(
+   }
+ }
+ 
+-void NetworkContext::Clone(
+-    mojo::PendingReceiver<mojom::NetworkContext> receiver) {
+-  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+-  cloned_receivers_.Add(this, std::move(receiver));
+-}
+-
+ void NetworkContext::AddWildcardQuicHints(
+     std::vector<mojom::WildcardQuicHintPtr> hints) {
+   if (!url_request_context_ ||
+@@ -4886,4 +4833,68 @@ void NetworkContext::OnLogicalFilterRemoved(
+   UpdatePersistenceQueueOrSave(filter, &pending_removals_);
+ }
+ 
++// The following three methods were removed from our 157-based copy but are
++// still declared `override` in the 158 NetworkContext header. Restore the
++// upstream implementations so the vtable is complete after re-aligning the
++// mojom interface with upstream 158.
++
++void NetworkContext::GetRestrictedDeviceBoundSessionManager(
++    mojo::PendingReceiver<mojom::RestrictedDeviceBoundSessionManager> receiver,
++    const url::Origin& origin,
++    const net::IsolationInfo& isolation_info) {
++#if BUILDFLAG(ENABLE_DEVICE_BOUND_SESSIONS)
++  net::device_bound_sessions::SessionService* session_service =
++      url_request_context_->device_bound_session_service();
++  if (!session_service) {
++    return;
++  }
++  restricted_device_bound_session_managers_.Add(
++      std::make_unique<RestrictedDeviceBoundSessionManagerImpl>(
++          *session_service, cookie_manager_->cookie_settings(), origin,
++          isolation_info),
++      std::move(receiver));
++#endif
++}
++
++void NetworkContext::GetProxySettings(GetProxySettingsCallback callback) {
++  base::DictValue net_log_values =
++      url_request_context()->proxy_resolution_service()->GetProxyNetLogValues();
++  base::DictValue result;
++  if (base::DictValue* proxy_settings =
++          net_log_values.FindDict(net::kNetInfoProxySettings)) {
++    result = std::move(*proxy_settings);
++  }
++  if (base::ListValue* bad_proxies =
++          net_log_values.FindList(net::kNetInfoBadProxies)) {
++    result.Set(net::kNetInfoBadProxies, std::move(*bad_proxies));
++  }
++  base::TimeDelta time_since_epoch =
++      base::Time::Now() - base::Time::UnixEpoch();
++  base::TimeDelta reference_time_ticks =
++      base::TimeTicks::Now() - base::TimeTicks();
++  result.Set("timeTickOffset",
++             base::NumberToString(
++                 (time_since_epoch - reference_time_ticks).InMilliseconds()));
++  std::move(callback).Run(std::move(result));
++}
++
++// Restored for the 158 header: declared there but dropped from our 157-based
++// copy, so the link would fail with an undefined symbol.
++uint32_t NetworkContext::GetLoaderCount(
++    const OriginatingProcessId& process_id) const {
++  auto it = loader_count_per_process_.find(process_id);
++  return it == loader_count_per_process_.end() ? 0 : it->second;
++}
++
++uint32_t NetworkContext::GetLoaderCountForTesting(
++    const OriginatingProcessId& process_id) const {
++  return GetLoaderCount(process_id);
++}
++
++void NetworkContext::Clone(
++    mojo::PendingReceiver<mojom::NetworkContext> receiver) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  cloned_receivers_.Add(this, std::move(receiver));
++}
++
+ }  // namespace network

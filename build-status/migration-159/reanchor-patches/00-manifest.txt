@@ -1,0 +1,14 @@
+01 [B] conf=0 local_add_del=21/39 merge_rc=0 patch_lines=151  chrome/browser/file_select_helper.cc
+02 [B] conf=0 local_add_del=3/1 merge_rc=0 patch_lines=22  chrome/browser/net/profile_network_context_service.cc
+03 [B] conf=0 local_add_del=3/9 merge_rc=0 patch_lines=29  chrome/browser/net/proxy_config_monitor.cc
+04 [C] conf=4 local_add_del=30/118 merge_rc=0 patch_lines=312  chrome/browser/prefs/browser_prefs.cc
+05 [B] conf=0 local_add_del=17/12 merge_rc=0 patch_lines=53  chrome/browser/renderer_preferences_util.cc
+06 [C] conf=4 local_add_del=58/70 merge_rc=0 patch_lines=131  chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc
+07 [B] conf=0 local_add_del=8/0 merge_rc=0 patch_lines=28  chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.h
+08 [B] conf=0 local_add_del=98/139 merge_rc=0 patch_lines=400  content/browser/renderer_host/render_widget_host_view_aura.cc
+09 [B] conf=0 local_add_del=76/65 merge_rc=0 patch_lines=214  services/network/network_context.cc
+10 [B] conf=0 local_add_del=3/2 merge_rc=0 patch_lines=23  services/network/public/mojom/network_context.mojom
+11 [B] conf=0 local_add_del=2/2 merge_rc=0 patch_lines=25  third_party/blink/public/common/web_preferences/web_preferences.h
+12 [B] conf=0 local_add_del=9/8 merge_rc=0 patch_lines=58  third_party/blink/public/common/web_preferences/web_preferences_mojom_traits.h
+13 [C] conf=2 local_add_del=34/97 merge_rc=0 patch_lines=183  third_party/blink/renderer/core/exported/web_view_impl.cc
+14 [B] conf=0 local_add_del=4/0 merge_rc=0 patch_lines=15  third_party/blink/renderer/core/frame/local_frame.cc

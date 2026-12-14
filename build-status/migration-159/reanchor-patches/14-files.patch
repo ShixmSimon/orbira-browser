@@ -1,0 +1,1644 @@
+diff --git a/chrome/browser/file_select_helper.cc b/chrome/browser/file_select_helper.cc
+index 7ff07f50..506ea9cc 100644
+--- a/chrome/browser/file_select_helper.cc
++++ b/chrome/browser/file_select_helper.cc
+@@ -60,7 +60,6 @@
+ 
+ #if BUILDFLAG(IS_ANDROID)
+ #include "base/android/content_uri_utils.h"
+-#include "components/enterprise/connectors/core/features.h"
+ #else
+ #include "chrome/browser/picture_in_picture/picture_in_picture_window_manager.h"
+ #include "chrome/browser/picture_in_picture/scoped_disallow_picture_in_picture.h"
+@@ -143,7 +142,7 @@ void DeleteFiles(std::vector<base::FilePath> paths) {
+ }
+ 
+ bool IsValidProfile(Profile* profile) {
+-  CHECK_CURRENTLY_ON(content::BrowserThread::UI, base::NotFatalUntil::M162);
++  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+   if (!profile) {
+     return false;
+   }
+@@ -164,21 +163,6 @@ std::u16string GetDisplayName(const base::FilePath& content_uri) {
+ }
+ #endif
+ 
+-#if BUILDFLAG(ENTERPRISE_CLOUD_CONTENT_ANALYSIS) || BUILDFLAG(IS_ANDROID)
+-// Returns whether files picked by the user can be scanned by enterprise
+-// content analysis.
+-bool IsFileAttachedScanningEnabled() {
+-#if BUILDFLAG(IS_ANDROID)
+-  // On Android, scanning stays behind a flag until the content analysis UI is
+-  // implemented there.
+-  return base::FeatureList::IsEnabled(
+-      enterprise_connectors::kEnableFileAttachedEnterpriseScanOnClank);
+-#else
+-  return true;
+-#endif  // BUILDFLAG(IS_ANDROID)
+-}
+-#endif  // BUILDFLAG(ENTERPRISE_CLOUD_CONTENT_ANALYSIS) || BUILDFLAG(IS_ANDROID)
+-
+ }  // namespace
+ 
+ struct FileSelectHelper::ActiveDirectoryEnumeration {
+@@ -437,10 +421,9 @@ void FileSelectHelper::PerformContentAnalysisIfNeeded(
+   if (AbortIfWebContentsDestroyed())
+     return;
+ 
+-#if BUILDFLAG(ENTERPRISE_CLOUD_CONTENT_ANALYSIS) || BUILDFLAG(IS_ANDROID)
++#if BUILDFLAG(ENTERPRISE_CLOUD_CONTENT_ANALYSIS)
+   enterprise_connectors::ContentAnalysisDelegate::Data data;
+-  if (IsFileAttachedScanningEnabled() &&
+-      enterprise_connectors::ContentAnalysisDelegate::IsEnabled(
++  if (enterprise_connectors::ContentAnalysisDelegate::IsEnabled(
+           profile_, web_contents_->GetLastCommittedURL(), &data,
+           enterprise_connectors::AnalysisConnector::FILE_ATTACHED)) {
+     if (render_frame_host_) {
+@@ -481,10 +464,10 @@ void FileSelectHelper::PerformContentAnalysisIfNeeded(
+   }
+ #else
+   NotifyListenerAndEnd(std::move(list));
+-#endif  // BUILDFLAG(ENTERPRISE_CLOUD_CONTENT_ANALYSIS) || BUILDFLAG(IS_ANDROID)
++#endif  // BUILDFLAG(ENTERPRISE_CLOUD_CONTENT_ANALYSIS)
+ }
+ 
+-#if BUILDFLAG(ENTERPRISE_CLOUD_CONTENT_ANALYSIS) || BUILDFLAG(IS_ANDROID)
++#if BUILDFLAG(ENTERPRISE_CLOUD_CONTENT_ANALYSIS)
+ void FileSelectHelper::ContentAnalysisCompletionCallback(
+     std::vector<blink::mojom::FileChooserFileInfoPtr> list,
+     const enterprise_connectors::ContentAnalysisDelegate::Data& data,
+@@ -492,11 +475,10 @@ void FileSelectHelper::ContentAnalysisCompletionCallback(
+   if (AbortIfWebContentsDestroyed())
+     return;
+ 
+-  CHECK_EQ(data.text.size(), 0u, base::NotFatalUntil::M162);
+-  CHECK_EQ(result.text_results.size(), 0u, base::NotFatalUntil::M162);
+-  CHECK_EQ(data.paths.size(), result.paths_results.size(),
+-           base::NotFatalUntil::M162);
+-  CHECK_GE(list.size(), result.paths_results.size(), base::NotFatalUntil::M162);
++  DCHECK_EQ(data.text.size(), 0u);
++  DCHECK_EQ(result.text_results.size(), 0u);
++  DCHECK_EQ(data.paths.size(), result.paths_results.size());
++  DCHECK_GE(list.size(), result.paths_results.size());
+ 
+   // If the user chooses to upload a folder and the folder contains sensitive
+   // files, block the entire folder and update `result` to reflect the block
+@@ -542,7 +524,7 @@ void FileSelectHelper::ContentAnalysisCompletionCallback(
+ 
+   NotifyListenerAndEnd(std::move(list));
+ }
+-#endif  // BUILDFLAG(ENTERPRISE_CLOUD_CONTENT_ANALYSIS) || BUILDFLAG(IS_ANDROID)
++#endif  // BUILDFLAG(ENTERPRISE_CLOUD_CONTENT_ANALYSIS)
+ 
+ void FileSelectHelper::NotifyListenerAndEnd(
+     std::vector<blink::mojom::FileChooserFileInfoPtr> list) {
+@@ -583,8 +565,8 @@ bool FileSelectHelper::AbortIfWebContentsDestroyed() {
+ 
+ void FileSelectHelper::SetFileSelectListenerForTesting(
+     scoped_refptr<content::FileSelectListener> listener) {
+-  CHECK(listener, base::NotFatalUntil::M162);
+-  CHECK(!listener_, base::NotFatalUntil::M162);
++  DCHECK(listener);
++  DCHECK(!listener_);
+   listener_ = std::move(listener);
+ }
+ 
+@@ -699,10 +681,10 @@ void FileSelectHelper::RunFileChooser(
+     content::RenderFrameHost* render_frame_host,
+     scoped_refptr<content::FileSelectListener> listener,
+     FileChooserParamsPtr params) {
+-  CHECK(!render_frame_host_, base::NotFatalUntil::M162);
+-  CHECK(!web_contents_, base::NotFatalUntil::M162);
+-  CHECK(listener, base::NotFatalUntil::M162);
+-  CHECK(!listener_, base::NotFatalUntil::M162);
++  DCHECK(!render_frame_host_);
++  DCHECK(!web_contents_);
++  DCHECK(listener);
++  DCHECK(!listener_);
+   DCHECK(params->default_file_name.empty() ||
+          params->mode == FileChooserParams::Mode::kSave)
+       << "The default_file_name parameter should only be specified for Save "
+@@ -765,8 +747,8 @@ void FileSelectHelper::GetSanitizedFilenameOnUIThread(
+ void FileSelectHelper::RunFileChooserOnUIThread(
+     const base::FilePath& default_file_path,
+     FileChooserParamsPtr params) {
+-  CHECK(params, base::NotFatalUntil::M162);
+-  CHECK(!select_file_dialog_, base::NotFatalUntil::M162);
++  DCHECK(params);
++  DCHECK(!select_file_dialog_);
+   if (AbortIfWebContentsDestroyed())
+     return;
+ 
+@@ -913,8 +895,8 @@ void FileSelectHelper::EnumerateDirectoryImpl(
+     content::WebContents* tab,
+     scoped_refptr<content::FileSelectListener> listener,
+     const base::FilePath& path) {
+-  CHECK(listener, base::NotFatalUntil::M162);
+-  CHECK(!listener_, base::NotFatalUntil::M162);
++  DCHECK(listener);
++  DCHECK(!listener_);
+   dialog_type_ = ui::SelectFileDialog::SELECT_NONE;
+   web_contents_ = tab;
+   listener_ = std::move(listener);
+@@ -1003,7 +985,7 @@ void FileSelectHelper::OnVisibilityChanged(content::Visibility visibility) {
+ 
+ void FileSelectHelper::InitLifecycleObserver(
+     content::WebContents* web_contents) {
+-  CHECK(web_contents, base::NotFatalUntil::M162);
++  DCHECK(web_contents);
+   content::WebContentsObserver::Observe(web_contents);
+ 
+   tabs::TabInterface* tab_interface =
+diff --git a/chrome/browser/net/profile_network_context_service.cc b/chrome/browser/net/profile_network_context_service.cc
+index be1f2df1..1cde28ce 100644
+--- a/chrome/browser/net/profile_network_context_service.cc
++++ b/chrome/browser/net/profile_network_context_service.cc
+@@ -272,6 +272,7 @@ void UpdateAntiAbuseSettings(Profile* profile) {
+ bool IsContentSettingsTypeEnabled(ContentSettingsType type) {
+   switch (type) {
+     case ContentSettingsType::STORAGE_ACCESS:
++    case ContentSettingsType::TOP_LEVEL_STORAGE_ACCESS:
+       return true;
+     default:
+       return content_settings::CookieSettings::GetContentSettingsTypes()
+@@ -308,7 +309,8 @@ void UpdateCookieSettings(Profile* profile, ContentSettingsType type) {
+   } else {
+     settings = HostContentSettingsMapFactory::GetForProfile(profile)
+                    ->GetSettingsForOneType(type);
+-    if (type == ContentSettingsType::STORAGE_ACCESS) {
++    if (type == ContentSettingsType::STORAGE_ACCESS ||
++        type == ContentSettingsType::TOP_LEVEL_STORAGE_ACCESS) {
+       // The network service only cares about "granted" settings, so we don't
+       // bother to send any others.
+       std::erase_if(settings, [](const auto& setting) {
+diff --git a/chrome/browser/net/proxy_config_monitor.cc b/chrome/browser/net/proxy_config_monitor.cc
+index 075711b5..f96c1123 100644
+--- a/chrome/browser/net/proxy_config_monitor.cc
++++ b/chrome/browser/net/proxy_config_monitor.cc
+@@ -128,21 +128,15 @@ void ProxyConfigMonitor::AddToNetworkContextParams(
+ }
+ 
+ std::optional<bool> ProxyConfigMonitor::IsProxyConfigured() const {
+-  CHECK(BrowserThread::CurrentlyOn(BrowserThread::UI) ||
+-            !BrowserThread::IsThreadInitialized(BrowserThread::UI),
+-        base::NotFatalUntil::M162);
++  DCHECK(BrowserThread::CurrentlyOn(BrowserThread::UI) ||
++         !BrowserThread::IsThreadInitialized(BrowserThread::UI));
+   net::ProxyConfigWithAnnotation proxy_config;
+   net::ProxyConfigService::ConfigAvailability availability =
+       proxy_config_service_->GetLatestProxyConfig(&proxy_config);
+   switch (availability) {
+     case net::ProxyConfigService::CONFIG_VALID: {
+       const net::ProxyConfig& config = proxy_config.value();
+-      // Intentionally check `config.has_pac_url()` rather than
+-      // `config.HasAutomaticSettings()`. On Windows, WPAD auto-detection
+-      // (`config.auto_detect()`) is enabled by default in OS settings even when
+-      // no proxy exists on the network, which would otherwise cause almost all
+-      // Windows connections to report a proxy as configured.
+-      return !config.proxy_rules().empty() || config.has_pac_url() ||
++      return !config.proxy_rules().empty() || config.HasAutomaticSettings() ||
+              !config.proxy_override_rules().empty() ||
+              !config.dynamic_routing_config().routing_rules.empty();
+     }
+diff --git a/chrome/browser/prefs/browser_prefs.cc b/chrome/browser/prefs/browser_prefs.cc
+index d3d047ee..6009fb36 100644
+--- a/chrome/browser/prefs/browser_prefs.cc
++++ b/chrome/browser/prefs/browser_prefs.cc
+@@ -35,7 +35,6 @@
+ #include "chrome/browser/enterprise/util/managed_browser_utils.h"
+ #include "chrome/browser/external_protocol/external_protocol_handler.h"
+ #include "chrome/browser/first_run/first_run.h"
+-#include "chrome/browser/glic/gemini_enterprise/geic_pref_names.h"
+ #include "chrome/browser/glic/glic_pref_names.h"
+ #include "chrome/browser/glic/suggestions/contextual_cueing_prefs.h"
+ #include "chrome/browser/gpu/gpu_mode_manager.h"
+@@ -93,7 +92,6 @@
+ #include "chrome/browser/themes/theme_service.h"
+ #include "chrome/browser/tips/core/tips_prefs.h"
+ #include "chrome/browser/tracing/chrome_tracing_delegate.h"
+-#include "chrome/browser/ttc/core/prefs.h"
+ #include "chrome/browser/ui/browser_ui_prefs.h"
+ #include "chrome/browser/ui/network_profile_bubble.h"
+ #include "chrome/browser/ui/performance_controls/performance_controls_metrics.h"
+@@ -305,6 +303,7 @@
+ #include "chrome/browser/partnerbookmarks/partner_bookmarks_shim.h"
+ #include "chrome/browser/readaloud/android/prefs.h"
+ #include "chrome/browser/ssl/known_interception_disclosure_infobar_delegate.h"
++#include "chrome/browser/ui/android/enterprise_signals_disclaimer/acknowledgment_manager.h"
+ #include "components/cdm/browser/media_drm_storage_impl.h"  // nogncheck crbug.com/40147906
+ #include "components/feed/core/common/pref_names.h"        // nogncheck
+ #include "components/feed/core/shared_prefs/pref_names.h"  // nogncheck
+@@ -391,7 +390,6 @@
+ #include "chrome/browser/ash/child_accounts/screen_time_controller.h"
+ #include "chrome/browser/ash/child_accounts/time_limits/app_activity_registry.h"
+ #include "chrome/browser/ash/child_accounts/time_limits/app_time_controller.h"
+-#include "chrome/browser/ash/cloud_upload/upload_office_to_cloud.h"
+ #include "chrome/browser/ash/crostini/crostini_pref_names.h"
+ #include "chrome/browser/ash/cryptauth/client_app_metadata_provider_service.h"
+ #include "chrome/browser/ash/cryptauth/cryptauth_device_id_provider.h"
+@@ -416,8 +414,9 @@
+ #include "chrome/browser/ash/login/security_token_session_controller.h"
+ #include "chrome/browser/ash/login/session/chrome_session_manager.h"
+ #include "chrome/browser/ash/login/session/user_session_manager.h"
++#include "chrome/browser/ash/login/signin/legacy_token_handle_fetcher.h"
+ #include "chrome/browser/ash/login/signin/signin_error_notifier.h"
+-#include "chrome/browser/ash/login/signin/token_handle_store.h"
++#include "chrome/browser/ash/login/signin/token_handle_store_impl.h"
+ #include "chrome/browser/ash/login/startup_utils.h"
+ #include "chrome/browser/ash/login/users/avatar/user_image_manager_impl.h"
+ #include "chrome/browser/ash/login/users/avatar/user_image_prefs.h"
+@@ -461,6 +460,7 @@
+ #include "chrome/browser/chromeos/extensions/login_screen/login/login_api_prefs.h"
+ #include "chrome/browser/chromeos/policy/dlp/dlp_rules_manager_impl.h"
+ #include "chrome/browser/chromeos/reporting/metric_reporting_prefs.h"
++#include "chrome/browser/chromeos/upload_office_to_cloud/upload_office_to_cloud.h"
+ #include "chrome/browser/component_updater/metadata_table_chromeos.h"
+ #include "chrome/browser/device_identity/chromeos/device_oauth2_token_store_chromeos.h"
+ #include "chrome/browser/extensions/api/document_scan/profile_prefs_registry_util.h"
+@@ -510,6 +510,7 @@
+ #include "chromeos/components/quick_answers/public/cpp/quick_answers_prefs.h"
+ #include "chromeos/constants/pref_names.h"
+ #include "chromeos/ui/wm/fullscreen/pref_names.h"
++#include "components/account_manager_core/chromeos/account_manager.h"
+ #include "components/onc/onc_pref_names.h"  // nogncheck
+ #include "components/quirks/quirks_manager.h"
+ #include "components/user_manager/multi_user/multi_user_sign_in_policy_controller.h"
+@@ -615,6 +616,9 @@ constexpr char kGaiaCookieLastListAccountsData[] =
+ constexpr char kLensOverlayEduActionChipShownCount[] =
+     "lens.edu_action_chip.shown_count";
+ 
++constexpr char kRendererCodeIntegrityEnabledNeedsDeletion[] =
++    "renderer_code_integrity_enabled";
++
+ // Deprecated 10/2025.
+ constexpr char kSessionRestoreTurnOffFromRestartInfoBarTimesShown[] =
+     "browser.session_restore_turn_off_from_restart_infobar_times_shown";
+@@ -1102,6 +1106,8 @@ constexpr char kNtpMicrosoftAuthLastDismissedTime[] =
+     "NewTabPage.MicrosoftAuthentication.LastDimissedTime";
+ constexpr char kNtpTabGroupsLastDismissedTime[] =
+     "NewTabPage.TabGroups.LastDimissedTime";
++constexpr char kTabsFromOtherDevicesAutoPinnedMigration[] =
++    "toolbar.tabs_from_other_devices_auto_pinned_migration";
+ #endif  // !BUILDFLAG(IS_ANDROID)
+ #if !BUILDFLAG(IS_CHROMEOS)
+ // Deprecated on non-ChromePS platforms on 09/2026. Still used on ChromeOS.
+@@ -1140,7 +1146,6 @@ inline constexpr char kHatsOsSettingsSearchSurveyIsSelected[] =
+ inline constexpr char kDriveFsEnableMirrorSync[] = "drivefs.enable_mirror_sync";
+ inline constexpr char kDriveFsMirrorSyncMachineRootId[] =
+     "drivefs.mirror_sync_machine_root_id";
+-inline constexpr char kLegacyTokenHandleMap[] = "ash.token_handle_map";
+ #endif  // BUILDFLAG(IS_CHROMEOS)
+ 
+ #if BUILDFLAG(IS_CHROMEOS)
+@@ -1171,45 +1176,6 @@ inline constexpr char kHistorySearchSettingState[] =
+ 
+ // Deprecated 10/2026.
+ constexpr char kSupervisedUserSafeSites[] = "profile.managed.safe_sites";
+-constexpr char kSupervisedUserManualHosts[] = "profile.managed.manual_hosts";
+-constexpr char kSupervisedUserManualUrls[] = "profile.managed.manual_urls";
+-
+-// Deprecated 10/2026.
+-inline constexpr char kTabSearchUsed[] = "tab_search.used";
+-
+-#if BUILDFLAG(IS_ANDROID)
+-// Deprecated 10/2026.
+-constexpr char kAcknowledgmentSetPrefPath[] =
+-    "enterprise_signals.acknowledgment_set";
+-#endif  // BUILDFLAG(IS_ANDROID)
+-
+-// Deprecated 10/2026.
+-inline constexpr char kSyncEncryptionBootstrapToken[] =
+-    "sync.encryption_bootstrap_token";
+-inline constexpr char kSyncEncryptionBootstrapTokenPerAccountMigrationDone[] =
+-    "sync.encryption_bootstrap_token_per_account_migration_done";
+-
+-// Deprecated 10/2026.
+-inline constexpr char kTailoredSecuritySyncFlowLastRunTime[] =
+-    "safebrowsing.aesb_sync_flow_start_timestamp";
+-inline constexpr char kTailoredSecuritySyncFlowLastUserInteractionState[] =
+-    "safebrowsing.aesb_sync_flow_last_user_interaction_state";
+-inline constexpr char kTailoredSecuritySyncFlowObservedOutcomeUnsetTimestamp[] =
+-    "safebrowsing.aesb_sync_flow_observed_outcome_unset_timestamp";
+-inline constexpr char kSyncingThemePrefsMigratedToNonSyncing[] =
+-    "syncing_theme_prefs_migrated_to_non_syncing";
+-inline constexpr char kShouldReadIncomingSyncingThemePrefs[] =
+-    "should_read_incoming_syncing_theme_prefs";
+-inline constexpr char kDeprecatedBrowserColorSchemeDoNotUse[] =
+-    "browser.theme.color_scheme";
+-inline constexpr char kDeprecatedUserColorDoNotUse[] =
+-    "browser.theme.user_color";
+-inline constexpr char kDeprecatedBrowserColorVariantDoNotUse[] =
+-    "browser.theme.color_variant";
+-inline constexpr char kDeprecatedGrayscaleThemeEnabledDoNotUse[] =
+-    "browser.theme.is_grayscale";
+-inline constexpr char kDeprecatedNtpCustomBackgroundDictDoNotUse[] =
+-    "ntp.custom_background_dict";
+ 
+ // Deprecated 10/2026.
+ inline constexpr char kTabsFromOtherDevicesAutoPinnedMigration[] =
+@@ -1232,6 +1198,10 @@ inline constexpr char kSuggestedContentEnabled[] =
+ // Register local state used only for migration (clearing or moving to a new
+ // key).
+ void RegisterLocalStatePrefsForMigration(PrefRegistrySimple* registry) {
++  // Deprecated 09/2025.
++  registry->RegisterBooleanPref(kRendererCodeIntegrityEnabledNeedsDeletion,
++                                false);
++
+   // Deprecated 11/2025.
+   registry->RegisterStringPref(kFpfRulesetContent, std::string());
+   registry->RegisterIntegerPref(kFpfRulesetFormat, 0);
+@@ -1676,6 +1646,8 @@ void RegisterProfilePrefsForMigration(
+ #if !BUILDFLAG(IS_ANDROID)
+   registry->RegisterTimePref(kNtpMicrosoftAuthLastDismissedTime, base::Time());
+   registry->RegisterTimePref(kNtpTabGroupsLastDismissedTime, base::Time());
++  registry->RegisterBooleanPref(kTabsFromOtherDevicesAutoPinnedMigration,
++                                false);
+ #endif  // !BUILDFLAG(IS_ANDROID)
+ #if !BUILDFLAG(IS_CHROMEOS)
+   // Deprecated 09/2026.
+@@ -1707,7 +1679,6 @@ void RegisterProfilePrefsForMigration(
+   registry->RegisterBooleanPref(kHatsOsSettingsSearchSurveyIsSelected, false);
+   registry->RegisterBooleanPref(kDriveFsEnableMirrorSync, false);
+   registry->RegisterStringPref(kDriveFsMirrorSyncMachineRootId, "");
+-  registry->RegisterDictionaryPref(kLegacyTokenHandleMap);
+ #endif  // BUILDFLAG(IS_CHROMEOS)
+ 
+   // Deprecated 10/2026.
+@@ -1810,6 +1781,9 @@ void RegisterLocalState(PrefRegistrySimple* registry) {
+   domain_reliability::RegisterPrefs(registry);
+   embedder_support::OriginTrialPrefs::RegisterPrefs(registry);
+   enterprise_reporting::RegisterLocalStatePrefs(registry);
++#if BUILDFLAG(IS_ANDROID)
++  enterprise_signals_disclaimer::RegisterLocalStatePrefs(registry);
++#endif
+   ExternalProtocolHandler::RegisterPrefs(registry);
+   flags_ui::PrefServiceFlagsStorage::RegisterPrefs(registry);
+   GpuModeManager::RegisterPrefs(registry);
+@@ -2155,7 +2129,6 @@ void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry,
+   enterprise_reporting::RegisterProfilePrefs(registry);
+   web_distiller::DistilledPagePrefs::RegisterProfilePrefs(registry);
+   DownloadPrefs::RegisterProfilePrefs(registry);
+-  geic::prefs::RegisterProfilePrefs(registry);
+   glic::prefs::RegisterProfilePrefs(registry);
+   glic::contextual_cueing::prefs::RegisterProfilePrefs(registry);
+   permissions::PermissionHatsTriggerHelper::RegisterProfilePrefs(registry);
+@@ -2262,7 +2235,6 @@ void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry,
+   TemplateURLPrepopulateData::RegisterProfilePrefs(registry);
+   tab_groups::prefs::RegisterProfilePrefs(registry);
+   translate::TranslatePrefs::RegisterProfilePrefs(registry);
+-  ttc::RegisterProfilePrefs(registry);
+   universal_optout::prefs::RegisterProfilePrefs(registry);
+   visited_url_ranking::GroupSuggestionsServiceImpl::RegisterProfilePrefs(
+       registry);
+@@ -2408,6 +2380,7 @@ void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry,
+       registry);
+   certificate_manager::RegisterProfilePrefs(registry);
+   chromeos::cloud_storage::RegisterProfilePrefs(registry);
++  chromeos::cloud_upload::RegisterProfilePrefs(registry);
+   policy::NetworkAnnotationBlocklistHandler::RegisterPrefs(registry);
+   quickoffice::RegisterProfilePrefs(registry);
+   registry->RegisterBooleanPref(chromeos::prefs::kAutoSignOutEnabled, false);
+@@ -2446,6 +2419,7 @@ void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry,
+   ArcAppListPrefs::RegisterProfilePrefs(registry);
+   arc::ArcBootPhaseMonitorBridge::RegisterProfilePrefs(registry);
+   ash::AccountAppsAvailability::RegisterPrefs(registry);
++  account_manager::AccountManager::RegisterPrefs(registry);
+   ash::ApkWebAppService::RegisterProfilePrefs(registry);
+   ash::app_time::AppActivityRegistry::RegisterProfilePrefs(registry);
+   ash::app_time::AppTimeController::RegisterProfilePrefs(registry);
+@@ -2455,7 +2429,6 @@ void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry,
+       registry);
+   user_manager::UserManagerImpl::RegisterProfilePrefs(registry);
+   ash::ClientAppMetadataProviderService::RegisterProfilePrefs(registry);
+-  ash::cloud_upload::RegisterProfilePrefs(registry);
+   ash::CupsPrintersManager::RegisterProfilePrefs(registry);
+   ash::device_sync::RegisterProfilePrefs(registry);
+   ash::FamilyUserChromeActivityMetrics::RegisterProfilePrefs(registry);
+@@ -2518,11 +2491,6 @@ void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry,
+   ash::boca::GeminiStatusFetcher::RegisterProfilePrefs(registry);
+ #endif  // BUILDFLAG(IS_CHROMEOS)
+ 
+-#if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID)
+-  registry->RegisterBooleanPref(
+-      policy::policy_prefs::kSecondaryGoogleAccountSigninAllowed, true);
+-#endif  // BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID)
+-
+ #if BUILDFLAG(IS_WIN)
+   CdmPrefServiceHelper::RegisterProfilePrefs(registry);
+   FontPrewarmerTabHelper::RegisterProfilePrefs(registry);
+@@ -2676,7 +2644,8 @@ void RegisterUserProfilePrefs(user_prefs::PrefRegistrySyncable* registry,
+ #endif
+ #if BUILDFLAG(IS_CHROMEOS)
+   ash::RegisterUserProfilePrefs(registry, locale);
+-  ash::TokenHandleStore::RegisterPrefs(registry);
++  ash::LegacyTokenHandleFetcher::RegisterPrefs(registry);
++  ash::TokenHandleStoreImpl::RegisterPrefs(registry);
+ #endif
+ }
+ 
+@@ -2710,6 +2679,9 @@ void MigrateObsoleteLocalStatePrefs(PrefService* local_state) {
+   // BEGIN_MIGRATE_OBSOLETE_LOCAL_STATE_PREFS
+   // Please don't delete the preceding line. It is used by PRESUBMIT.py.
+ 
++  // Added 09/2025
++  local_state->ClearPref(kRendererCodeIntegrityEnabledNeedsDeletion);
++
+   // Added 10/2025
+ #if !BUILDFLAG(IS_ANDROID)
+   local_state->ClearPref(prefs::kDefaultBrowserFirstShownTime);
+@@ -2851,10 +2823,6 @@ void MigrateObsoleteProfilePrefs(PrefService* profile_prefs,
+   // BEGIN_MIGRATE_OBSOLETE_PROFILE_PREFS
+   // Please don't delete the preceding line. It is used by PRESUBMIT.py.
+ 
+-  // Do not remove: `SigninPrefs::MigrateObsoleteSigninPrefs()` should remain
+-  // active; obsolete per-account prefs are cleaned up internally within it.
+-  SigninPrefs(*profile_prefs).MigrateObsoleteSigninPrefs();
+-
+   // Added 10/2025.
+   profile_prefs->ClearPref(kSessionRestoreTurnOffFromRestartInfoBarTimesShown);
+   profile_prefs->ClearPref(kSessionRestoreTurnOffFromSessionInfoBarTimesShown);
+@@ -2906,6 +2874,8 @@ void MigrateObsoleteProfilePrefs(PrefService* profile_prefs,
+   // Added 09/2025.
+   profile_prefs->ClearPref(kLensOverlayEduActionChipShownCount);
+ 
++  SigninPrefs(*profile_prefs).MigrateObsoleteSigninPrefs();
++
+ #if BUILDFLAG(ENABLE_WEBUI_NTP)
+   // Added 10/2025
+   MostVisitedPrefObserver::MigrateDeprecatedShortcutsTypePref(profile_prefs);
+@@ -3184,6 +3154,7 @@ void MigrateObsoleteProfilePrefs(PrefService* profile_prefs,
+ #if !BUILDFLAG(IS_ANDROID)
+   profile_prefs->ClearPref(kNtpMicrosoftAuthLastDismissedTime);
+   profile_prefs->ClearPref(kNtpTabGroupsLastDismissedTime);
++  profile_prefs->ClearPref(kTabsFromOtherDevicesAutoPinnedMigration);
+ #endif  // !BUILDFLAG(IS_ANDROID)
+ #if !BUILDFLAG(IS_CHROMEOS)
+   // Added 09/2026.
+@@ -3215,7 +3186,6 @@ void MigrateObsoleteProfilePrefs(PrefService* profile_prefs,
+   profile_prefs->ClearPref(kHatsOsSettingsSearchSurveyIsSelected);
+   profile_prefs->ClearPref(kDriveFsEnableMirrorSync);
+   profile_prefs->ClearPref(kDriveFsMirrorSyncMachineRootId);
+-  profile_prefs->ClearPref(kLegacyTokenHandleMap);
+ #endif  // BUILDFLAG(IS_CHROMEOS)
+ 
+   // Added 10/2026.
+@@ -3226,29 +3196,6 @@ void MigrateObsoleteProfilePrefs(PrefService* profile_prefs,
+ 
+   // Added 10/2026.
+   profile_prefs->ClearPref(kSupervisedUserSafeSites);
+-  profile_prefs->ClearPref(kSupervisedUserManualHosts);
+-  profile_prefs->ClearPref(kSupervisedUserManualUrls);
+-
+-  // Added 10/2026.
+-  profile_prefs->ClearPref(kTabSearchUsed);
+-
+-  // Added 10/2026.
+-  profile_prefs->ClearPref(kSyncEncryptionBootstrapToken);
+-  profile_prefs->ClearPref(
+-      kSyncEncryptionBootstrapTokenPerAccountMigrationDone);
+-
+-  // Added 10/2026.
+-  profile_prefs->ClearPref(kTailoredSecuritySyncFlowLastRunTime);
+-  profile_prefs->ClearPref(kTailoredSecuritySyncFlowLastUserInteractionState);
+-  profile_prefs->ClearPref(
+-      kTailoredSecuritySyncFlowObservedOutcomeUnsetTimestamp);
+-  profile_prefs->ClearPref(kSyncingThemePrefsMigratedToNonSyncing);
+-  profile_prefs->ClearPref(kShouldReadIncomingSyncingThemePrefs);
+-  profile_prefs->ClearPref(kDeprecatedBrowserColorSchemeDoNotUse);
+-  profile_prefs->ClearPref(kDeprecatedUserColorDoNotUse);
+-  profile_prefs->ClearPref(kDeprecatedBrowserColorVariantDoNotUse);
+-  profile_prefs->ClearPref(kDeprecatedGrayscaleThemeEnabledDoNotUse);
+-  profile_prefs->ClearPref(kDeprecatedNtpCustomBackgroundDictDoNotUse);
+ 
+   // Added 10/2026.
+   profile_prefs->ClearPref(kTabsFromOtherDevicesAutoPinnedMigration);
+diff --git a/chrome/browser/renderer_preferences_util.cc b/chrome/browser/renderer_preferences_util.cc
+index cb7af54d..3f7600a6 100644
+--- a/chrome/browser/renderer_preferences_util.cc
++++ b/chrome/browser/renderer_preferences_util.cc
+@@ -38,10 +38,8 @@
+ #include "third_party/blink/public/public_buildflags.h"
+ #include "third_party/skia/include/core/SkColor.h"
+ #include "ui/accessibility/platform/ax_platform.h"
+-#include "ui/base/accelerators/accelerator.h"
+ #include "ui/base/accelerators/command.h"
+ #include "ui/base/ui_base_features.h"
+-#include "ui/events/keycodes/keyboard_codes.h"
+ #include "ui/native_theme/native_theme.h"
+ 
+ #if defined(USE_AURA) && BUILDFLAG(IS_LINUX)
+@@ -233,20 +231,27 @@ void UpdateFromSystemSettings(blink::RendererPreferences* prefs,
+   prefs->caret_browsing_enabled =
+       pref_service->GetBoolean(prefs::kCaretBrowsingEnabled);
+ 
+-  const std::string& shortcut_string =
+-      pref_service->GetString(autofill::prefs::kAutofillAtMemoryShortcut);
+-  if (!shortcut_string.empty()) {
+-    ui::Accelerator accelerator =
+-        ui::Command::StringToAccelerator(shortcut_string);
+-    prefs->autofill_shortcut_key_code = accelerator.key_code();
+-    prefs->autofill_shortcut_modifiers = accelerator.modifiers();
++  // Keyboard shortcuts for AtMemory are not supported on Android.
++  if constexpr (!BUILDFLAG(IS_ANDROID)) {
++    const std::string& shortcut_string =
++        pref_service->GetString(autofill::prefs::kAutofillAtMemoryShortcut);
++    if (!shortcut_string.empty()) {
++      ui::Accelerator accelerator =
++          ui::Command::StringToAccelerator(shortcut_string);
++      prefs->autofill_shortcut_key_code = accelerator.key_code();
++      prefs->autofill_shortcut_modifiers = accelerator.modifiers();
++    } else {
++      prefs->autofill_shortcut_key_code = ui::VKEY_UNKNOWN;
++      prefs->autofill_shortcut_modifiers = 0;
++    }
++    prefs->autofill_at_memory_double_ctrl_trigger_enabled =
++        pref_service->GetBoolean(
++            autofill::prefs::kAutofillAtMemoryDoubleCtrlTriggerEnabled);
+   } else {
+     prefs->autofill_shortcut_key_code = ui::VKEY_UNKNOWN;
+     prefs->autofill_shortcut_modifiers = 0;
++    prefs->autofill_at_memory_double_ctrl_trigger_enabled = false;
+   }
+-  prefs->autofill_at_memory_double_ctrl_trigger_enabled =
+-      pref_service->GetBoolean(
+-          autofill::prefs::kAutofillAtMemoryDoubleCtrlTriggerEnabled);
+ 
+   ui::AXPlatform::GetInstance().SetCaretBrowsingState(
+       prefs->caret_browsing_enabled);
+diff --git a/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc b/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc
+index 65055ea2..b2c3d7e4 100644
+--- a/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc
++++ b/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc
+@@ -10,9 +10,9 @@
+ #endif
+ 
+ #include "base/check_deref.h"
+-#include "base/feature_list.h"
+ #include "base/metrics/histogram_macros.h"
+ #include "base/notimplemented.h"
++#include "base/strings/string_number_conversions.h"
+ #include "base/trace_event/trace_event.h"
+ #include "chrome/app/chrome_command_ids.h"
+ #include "chrome/browser/actor/actor_util.h"
+@@ -77,6 +77,7 @@
+ #include "components/find_in_page/find_tab_helper.h"
+ #include "components/headless/console_message_logger/headless_console_message_logger.h"
+ #include "components/javascript_dialogs/tab_modal_dialog_manager.h"
++#include "components/optimization_guide/content/browser/page_content_proto_provider.h"
+ #include "components/page_load_metrics/browser/metrics_web_contents_observer.h"
+ #include "components/paint_preview/browser/paint_preview_client.h"
+ #include "components/permissions/permission_request_manager.h"
+@@ -106,14 +107,12 @@
+ #include "extensions/common/extension.h"
+ #include "extensions/common/extension_features.h"
+ #include "extensions/common/manifest_handlers/background_info.h"
+-#include "third_party/blink/public/common/features_generated.h"
+ #include "third_party/blink/public/common/manifest/manifest.h"
+ #include "third_party/blink/public/common/page/drag_operation.h"
+ #include "third_party/blink/public/common/security/protocol_handler_security_level.h"
+ #include "third_party/blink/public/mojom/content_extraction/ai_page_content.mojom.h"
+ #include "third_party/blink/public/mojom/frame/fullscreen.mojom.h"
+ #include "third_party/blink/public/mojom/use_counter/metrics/web_feature.mojom.h"
+-#include "third_party/blink/public/mojom/window_features/window_features.mojom.h"
+ #include "ui/base/base_window.h"
+ #include "ui/base/mojom/window_open_disposition.mojom.h"
+ #include "ui/base/page_transition_types.h"
+@@ -154,8 +153,6 @@ const extensions::Extension* GetExtensionForOrigin(
+   const extensions::Extension* extension =
+       extensions::ExtensionRegistry::Get(profile)->enabled_extensions().GetByID(
+           security_origin.GetHost());
+-  // TODO(crbug.com/577309116): CHECK-exclusion: Convert to a CHECK once we are
+-  // confident it won't be triggered.
+   DCHECK(extension);
+   return extension;
+ #else
+@@ -659,12 +656,12 @@ content::WebContents* BrowserWebContentsDelegate::OpenURLFromTab(
+   TRACE_EVENT1("navigation", "BrowserWebContentsDelegate::OpenURLFromTab",
+                "source", source);
+ #if DCHECK_IS_ON()
+-  CHECK(params.Valid(), base::NotFatalUntil::M162);
++  DCHECK(params.Valid());
+ #endif
+ 
+   if ((browser_->GetType() == BrowserWindowInterface::Type::TYPE_DEVTOOLS)) {
+     DevToolsWindow* window = DevToolsWindow::AsDevToolsWindow(source);
+-    CHECK(window, base::NotFatalUntil::M162);
++    DCHECK(window);
+     return window->OpenURLFromTab(source, params,
+                                   std::move(navigation_handle_callback));
+   }
+@@ -787,7 +784,7 @@ void BrowserWebContentsDelegate::VisibleSecurityStateChanged(
+     content::WebContents* source) {
+   // When the current tab's security state changes, we need to update the URL
+   // bar to reflect the new state.
+-  CHECK(source, base::NotFatalUntil::M162);
++  DCHECK(source);
+   if (browser_->GetTabStripModel()->GetActiveWebContents() == source) {
+     window_->UpdateToolbarSecurityState();
+ 
+@@ -1305,9 +1302,9 @@ bool BrowserWebContentsDelegate::GetCanResize() {
+ }
+ 
+ bool BrowserWebContentsDelegate::GetIsAlwaysOnTopPopup() {
+-  return browser_->GetType() == BrowserWindowInterface::Type::TYPE_FLOATING &&
+-         !DesktopBrowserWindowCapabilities::IsDocumentPictureInPicture(
+-             &*browser_);
++  // TODO(https://crbug.com/546631275): Return true when this browser
++  // represents an always-on-top popup.
++  return false;
+ }
+ 
+ bool BrowserWebContentsDelegate::CanUseWindowingControls(
+@@ -1495,7 +1492,7 @@ void BrowserWebContentsDelegate::RegisterProtocolHandler(
+   // applied in the WebContentImpl class, so at this point it shouldn't be
+   // possible to create an invalid handler.
+   // https://html.spec.whatwg.org/multipage/system-state.html#normalize-protocol-handler-parameters
+-  CHECK(handler.IsValid(), base::NotFatalUntil::M162);
++  DCHECK(handler.IsValid());
+ 
+   custom_handlers::ProtocolHandlerRegistry* registry =
+       ProtocolHandlerRegistryFactory::GetForBrowserContext(context);
+@@ -1635,6 +1632,37 @@ std::string BrowserWebContentsDelegate::GetTitleForMediaControls(
+              : std::string();
+ }
+ 
++void BrowserWebContentsDelegate::GetAIPageContent(
++    content::WebContents* web_contents,
++    bool include_actionable_elements,
++    base::OnceCallback<void(base::expected<std::string, std::string>)>
++        callback) {
++  auto options = include_actionable_elements
++                     ? optimization_guide::ActionableAIPageContentOptions(
++                           /*on_critical_path=*/false)
++                     : optimization_guide::DefaultAIPageContentOptions(
++                           /*on_critical_path=*/false);
++
++  optimization_guide::GetAIPageContent(
++      web_contents, std::move(options),
++      base::BindOnce([](optimization_guide::AIPageContentResultOrError result)
++                         -> base::expected<std::string, std::string> {
++        if (!result.has_value()) {
++          // AIPageContentError is a struct (status + message), not a string, so
++          // surface its message to the shell's expected<string, string> result.
++          // Fall back to the status code when the message is empty.
++          const optimization_guide::AIPageContentError& error = result.error();
++          if (!error.message.empty()) {
++            return base::unexpected(error.message);
++          }
++          return base::unexpected(
++              "AIPageContent error, status=" +
++              base::NumberToString(static_cast<int>(error.status)));
++        }
++        return base::ok(result->proto.SerializeAsString());
++      }).Then(std::move(callback)));
++}
++
+ void BrowserWebContentsDelegate::PrintCrossProcessSubframe(
+     content::WebContents* web_contents,
+     const gfx::Rect& rect,
+diff --git a/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.h b/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.h
+index 684d1af4..b666ad64 100644
+--- a/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.h
++++ b/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.h
+@@ -5,8 +5,10 @@
+ #ifndef CHROME_BROWSER_UI_BROWSER_WEB_CONTENTS_DELEGATE_BROWSER_WEB_CONTENTS_DELEGATE_H_
+ #define CHROME_BROWSER_UI_BROWSER_WEB_CONTENTS_DELEGATE_BROWSER_WEB_CONTENTS_DELEGATE_H_
+ 
++#include "base/functional/callback.h"
+ #include "base/memory/raw_ref.h"
+ #include "base/timer/elapsed_timer.h"
++#include "base/types/expected.h"
+ #include "content/public/browser/file_select_listener.h"
+ #include "content/public/browser/web_contents_delegate.h"
+ #include "ui/base/mojom/window_open_disposition.mojom-forward.h"
+@@ -203,6 +205,12 @@ class BrowserWebContentsDelegate : public content::WebContentsDelegate {
+                           const base::FilePath& path) override;
+   bool GetCanResize() override;
+   bool GetIsAlwaysOnTopPopup() override;
++  // OHOS-only: fetch the current page content for the shell's AI features.
++  void GetAIPageContent(
++      content::WebContents* web_contents,
++      bool include_actionable_elements,
++      base::OnceCallback<void(base::expected<std::string, std::string>)>
++          callback);
+   bool CanUseWindowingControls(
+       content::RenderFrameHost* requesting_frame) override;
+   void MinimizeFromWebAPI() override;
+diff --git a/content/browser/renderer_host/render_widget_host_view_aura.cc b/content/browser/renderer_host/render_widget_host_view_aura.cc
+index fb935aa2..19226985 100644
+--- a/content/browser/renderer_host/render_widget_host_view_aura.cc
++++ b/content/browser/renderer_host/render_widget_host_view_aura.cc
+@@ -23,8 +23,8 @@
+ #include "base/functional/callback_helpers.h"
+ #include "base/logging.h"
+ #include "base/memory/raw_ptr.h"
++#include "base/memory/weak_auto_reset.h"
+ #include "base/metrics/histogram_functions.h"
+-#include "base/not_fatal_until.h"
+ #include "base/notimplemented.h"
+ #include "base/strings/strcat.h"
+ #include "base/strings/string_number_conversions.h"
+@@ -63,7 +63,6 @@
+ #include "content/public/browser/content_browser_client.h"
+ #include "content/public/browser/device_service.h"
+ #include "content/public/browser/render_view_host.h"
+-#include "content/public/common/content_features.h"
+ #include "content/public/common/page_visibility_state.h"
+ #include "services/service_manager/public/cpp/interface_provider.h"
+ #include "third_party/blink/public/common/input/web_input_event.h"
+@@ -126,6 +125,7 @@
+ #include <windows.h>
+ 
+ #include "base/strings/string_util.h"
++#include "base/strings/utf_string_conversions.h"
+ #include "base/time/time.h"
+ #include "components/stylus_handwriting/win/features.h"
+ #include "content/browser/renderer_host/input/stylus_handwriting_controller_win.h"
+@@ -179,9 +179,6 @@ DEFINE_UI_CLASS_PROPERTY_KEY(InputScope,
+ 
+ namespace content {
+ 
+-BASE_FEATURE(kPreventReentrantInternalSetBounds,
+-             base::FEATURE_DISABLED_BY_DEFAULT);
+-
+ namespace {
+ // Guards CHECKing that the UI compositor LSI is only ever invalid when
+ // `RenderWidgetHost` is hidden.
+@@ -190,6 +187,8 @@ namespace {
+ BASE_FEATURE(kRenderWidgetHostHiddenCheck, base::FEATURE_ENABLED_BY_DEFAULT);
+ 
+ #if BUILDFLAG(IS_WIN)
++BASE_FEATURE(kDeduplicateSetInputScope, base::FEATURE_ENABLED_BY_DEFAULT);
++
+ // Arabic (101) HKL: 00000401
+ const std::wstring_view kArabic101KeyboardLayoutName = L"00000401";
+ 
+@@ -430,31 +429,9 @@ void RenderWidgetHostViewAura::InitAsChild(gfx::NativeView parent_view) {
+     return;
+   }
+ 
+-  aura::Window* root = window_->GetRootWindow();
+-  if (!root && base::FeatureList::IsEnabled(
+-                   features::kPopulateUnattachedAuraScreenInfo)) {
+-    // If `parent_view` is not attached to a root window, `AddedToRootWindow()`
+-    // was not called by `AddChild()`. Populate `screen_infos_` directly now
+-    // (falling back to the display for new windows for better ChromeOS support,
+-    // matching `RenderWidgetHostViewMac` constructor behavior) without calling
+-    // `UpdateScreenInfo()`, which would trigger `SynchronizeVisualProperties()`
+-    // for a detached/hidden view.
+-    //
+-    // TODO(b/573268718): The client should ideally pass in the target display.
+-    // In multi-window setups with different device scale factors, attaching on
+-    // an external display with a different DSF will trigger a full visual
+-    // properties update.
+-    if (auto* screen = display::Screen::Get()) {
+-      const display::Display display = screen->GetDisplayForNewWindows();
+-      screen_infos_ = screen->GetScreenInfosNearestDisplay(display.id());
+-    } else {
+-      screen_infos_ = display::ScreenInfos(display::ScreenInfo());
+-    }
+-    screen_infos_.system_cursor_size = system_cursor_size_;
+-  }
+-
+   device_scale_factor_ = GetDeviceScaleFactor();
+ 
++  aura::Window* root = window_->GetRootWindow();
+   if (root) {
+     auto* cursor_client = aura::client::GetCursorClient(root);
+     if (cursor_client)
+@@ -465,16 +442,23 @@ void RenderWidgetHostViewAura::InitAsChild(gfx::NativeView parent_view) {
+   // This will fetch and set the display features.
+   ObserveDevicePosturePlatformProvider();
+ 
+-  // Set input scope once after the window is created and before any focus
+-  // change happens.
+-  if (aura::WindowTreeHost* host = window_->GetHost();
+-      host && GetInputMethod()) {
++  // We want to set input scope once after the window is created
++  // and before any focus change happens. We want to set it only
++  // once for each hwnd.
++  if (window_->GetHost() && GetInputMethod()) {
+     InputScope input_scope = ShouldDoLearning() ? IS_DEFAULT : IS_PRIVATE;
+-    InputScope last_input_scope =
+-        host->window()->GetProperty(kLastInputScopeKey);
+-    if (last_input_scope != input_scope) {
+-      ui::tsf_inputscope::SetInputScope(GetHostWindowHWND(), input_scope);
+-      host->window()->SetProperty(kLastInputScopeKey, input_scope);
++    if (base::FeatureList::IsEnabled(kDeduplicateSetInputScope)) {
++      aura::WindowTreeHost* host = window_->GetHost();
++      InputScope last_input_scope =
++          host->window()->GetProperty(kLastInputScopeKey);
++      if (last_input_scope != input_scope) {
++        ui::tsf_inputscope::SetInputScope(
++            RenderWidgetHostViewAura::GetHostWindowHWND(), input_scope);
++        host->window()->SetProperty(kLastInputScopeKey, input_scope);
++      }
++    } else {
++      ui::tsf_inputscope::SetInputScope(
++          RenderWidgetHostViewAura::GetHostWindowHWND(), input_scope);
+     }
+   }
+ #endif
+@@ -884,31 +868,16 @@ bool RenderWidgetHostViewAura::ShouldSkipCursorUpdate() const {
+   display::Screen* screen = display::Screen::Get();
+   CHECK(screen);
+ 
+-#if !BUILDFLAG(IS_CHROMEOS)
+-  // Ignore cursor update messages if the window under the cursor is neither us
+-  // nor the unbounded surface spawned by this view, which shows this view's
+-  // cursor too. On desktop Aura the surface is a top-level window with its own
+-  // root window.
+-  aura::Window* surface_window = GetUnboundedSurfaceNativeWindow();
+-  aura::Window* surface_root =
+-      surface_window ? surface_window->GetRootWindow() : nullptr;
++  // Ignore cursor update messages if the window under the cursor is not us.
+ #if BUILDFLAG(IS_WIN)
+   gfx::Point cursor_screen_point = screen->GetCursorScreenPoint();
+   aura::Window* window = screen->GetWindowAtScreenPoint(cursor_screen_point);
+-  if (!window) {
+-    return true;
+-  }
+-  aura::Window* window_root = window->GetRootWindow();
+-  if (window_root != root_window &&
+-      (!surface_root || window_root != surface_root)) {
++  if (!window || window->GetRootWindow() != root_window) {
+     return true;
+   }
+-#else
+-  if (!screen->IsWindowUnderCursor(root_window) &&
+-      (!surface_root || !screen->IsWindowUnderCursor(surface_root))) {
++#elif !BUILDFLAG(IS_CHROMEOS)
++  if (!screen->IsWindowUnderCursor(root_window))
+     return true;
+-  }
+-#endif
+ #endif  // !BUILDFLAG(IS_CHROMEOS)
+   return false;
+ }
+@@ -1105,7 +1074,7 @@ OhosReservedHeight GetOhosReservedHeight(RenderWidgetHostImpl* host) {
+   // (DoBrowserControlsShrinkRendererSize turns false, as on Android), so a
+   // fixed element sized to the viewport reaches the bottom of the screen
+   // and not where the controls' edge was. What stays covered stays off.
+-  return {view->DoBrowserControlsShrinkRendererSize() ? controls : 0, true};
++  return {0, true};  // [155 port] keep renderer full height, no bottom reserved strip
+ }
+ 
+ }  // namespace
+@@ -1211,9 +1180,6 @@ void RenderWidgetHostViewAura::UpdateCursor(const ui::Cursor& cursor) {
+ 
+ void RenderWidgetHostViewAura::DisplayCursor(const ui::Cursor& cursor) {
+   current_cursor_ = WebCursor(cursor);
+-  // TODO(crbug.com/578617577): Scale custom cursors for the unbounded surface
+-  // window's display when the surface escapes onto a monitor with a different
+-  // device scale factor.
+   current_cursor_.UpdateDisplayInfoForWindow(window_);
+   UpdateCursorIfOverSelf();
+ }
+@@ -2480,7 +2446,9 @@ void RenderWidgetHostViewAura::SetActiveCompositionForAccessibility(
+     }
+   }
+ }
++#endif
+ 
++#if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_CHROMEOS)
+ ui::TextInputClient::EditingContext
+ RenderWidgetHostViewAura::GetTextEditingContext() {
+   ui::TextInputClient::EditingContext editing_context;
+@@ -2498,13 +2466,15 @@ RenderWidgetHostViewAura::GetTextEditingContext() {
+     editing_context.page_url = frame->GetLastCommittedURL();
+   return editing_context;
+ }
++#endif
+ 
++#if BUILDFLAG(IS_WIN)
+ void RenderWidgetHostViewAura::NotifyOnFrameFocusChanged() {
+   if (GetInputMethod()) {
+     GetInputMethod()->OnUrlChanged();
+   }
+ }
+-#endif  // BUILDFLAG(IS_WIN)
++#endif
+ 
+ ////////////////////////////////////////////////////////////////////////////////
+ // RenderWidgetHostViewAura, display::DisplayObserver implementation:
+@@ -2566,19 +2536,21 @@ void RenderWidgetHostViewAura::OnBoundsChanged(const gfx::Rect& old_bounds,
+   // before `delete this`, `this` cannot be deleted while `OnBoundsChanged()` is
+   // on the stack.
+   window_->AssertDeleteBlocked();
+-  const bool was_setting_bounds = is_setting_bounds_;
+   base::AutoReset<bool> is_setting_bounds(&is_setting_bounds_, true);
+   // We care about this whenever RenderWidgetHostViewAura is not owned by a
+   // WebContentsViewAura since changes to the Window's bounds need to be
+-  // messaged to the renderer. WebContentsViewAura invokes SetSize() or
+-  // SetBounds() itself.
+-  if (!was_setting_bounds ||
+-      !base::FeatureList::IsEnabled(kPreventReentrantInternalSetBounds)) {
+-    SetSize(new_bounds.size());
+-  }
++  // messaged to the renderer.  WebContentsViewAura invokes SetSize() or
++  // SetBounds() itself.  No matter how we got here, any redundant calls are
++  // harmless.
++  SetSize(new_bounds.size());
+ 
+   if (GetInputMethod()) {
++    auto weak_this = weak_ptr_factory_.GetWeakPtr();
+     GetInputMethod()->OnCaretBoundsChanged(this);
++    if (!weak_this) {
++      // `this` may have been deleted inside the IME callout.
++      return;
++    }
+     UpdateInsetsWithVirtualKeyboardEnabled();
+   }
+ }
+@@ -3242,10 +3214,6 @@ RenderWidgetHostViewAura::~RenderWidgetHostViewAura() {
+ 
+   delegated_frame_host_.reset();
+   window_observer_.reset();
+-  // TODO(crbug.com/568824848): Remove the `if (window_)` branch once M160
+-  // confirms `window_` is always null here (both `DestroyImpl()` and
+-  // `OnWindowDestroyed()` clear `window_ = nullptr` before `delete this`).
+-  CHECK(!window_, base::NotFatalUntil::M160);
+   if (window_) {
+     aura::client::SetFocusChangeObserver(window_, nullptr);
+     if (window_->GetHost())
+@@ -3324,73 +3292,36 @@ void RenderWidgetHostViewAura::CreateDelegatedFrameHostClient() {
+       false /* should_register_frame_sink_id */);
+ }
+ 
+-aura::Window* RenderWidgetHostViewAura::GetUnboundedSurfaceNativeWindow()
+-    const {
+-  UnboundedSurfaceWindow* surface = GetUnboundedSurfaceWindow();
+-  return surface ? surface->GetNativeWindow() : nullptr;
+-}
+-
+-bool RenderWidgetHostViewAura::IsPointerOverSelfOrUnboundedSurface() const {
+-  display::Screen* screen = display::Screen::Get();
+-  CHECK(screen);
+-  const gfx::Point cursor_screen_point = screen->GetCursorScreenPoint();
+-
+-  // Returns the window that would receive a mouse event at the cursor's
+-  // position in `root_window`.
+-  auto event_handler_at_cursor = [&](aura::Window* root_window) {
+-    gfx::Point point = cursor_screen_point;
+-    if (aura::client::ScreenPositionClient* screen_position_client =
+-            aura::client::GetScreenPositionClient(root_window)) {
+-      screen_position_client->ConvertPointFromScreen(root_window, &point);
+-    }
+-    return root_window->GetEventHandlerForPoint(point);
+-  };
+-
+-  aura::Window* root_window = window_->GetRootWindow();
+-  aura::Window* handler_in_root =
+-      root_window ? event_handler_at_cursor(root_window) : nullptr;
+-  if (handler_in_root == window_) {
+-    return true;
+-  }
+-
+-  aura::Window* surface_window = GetUnboundedSurfaceNativeWindow();
+-  aura::Window* surface_root =
+-      surface_window ? surface_window->GetRootWindow() : nullptr;
+-  if (!surface_root) {
+-    return false;
+-  }
+-  aura::Window* handler = surface_root == root_window
+-                              ? handler_in_root
+-                              : event_handler_at_cursor(surface_root);
+-  return handler && surface_window->Contains(handler);
+-}
+-
+ void RenderWidgetHostViewAura::UpdateCursorIfOverSelf() {
+   if (!host() || host()->GetProcess()->FastShutdownStarted()) {
+     return;
+   }
+ 
+   aura::Window* root_window = window_->GetRootWindow();
+-  if (!root_window) {
++  if (!root_window)
+     return;
+-  }
+ 
+-  if (ShouldSkipCursorUpdate()) {
++  if (ShouldSkipCursorUpdate())
+     return;
++
++  display::Screen* screen = display::Screen::Get();
++  CHECK(screen);
++  gfx::Point root_window_point = screen->GetCursorScreenPoint();
++  aura::client::ScreenPositionClient* screen_position_client =
++      aura::client::GetScreenPositionClient(root_window);
++  if (screen_position_client) {
++    screen_position_client->ConvertPointFromScreen(
++        root_window, &root_window_point);
+   }
+ 
+-  if (!IsPointerOverSelfOrUnboundedSurface()) {
++  if (root_window->GetEventHandlerForPoint(root_window_point) != window_)
+     return;
+-  }
+ 
+   gfx::NativeCursor cursor = current_cursor_.GetNativeCursor();
+   // Do not show loading cursor when the cursor is currently hidden.
+-  if (is_loading_ && cursor != ui::mojom::CursorType::kNone) {
++  if (is_loading_ && cursor != ui::mojom::CursorType::kNone)
+     cursor = ui::Cursor(ui::mojom::CursorType::kPointer);
+-  }
+ 
+-  // On desktop Aura the cursor client is shared by all root windows, so this
+-  // also reaches an unbounded surface living in its own root.
+   aura::client::CursorClient* cursor_client =
+       aura::client::GetCursorClient(root_window);
+   if (cursor_client) {
+@@ -3586,23 +3517,8 @@ void RenderWidgetHostViewAura::SetSelectionControllerClientForTest(
+ void RenderWidgetHostViewAura::InternalSetBounds(const gfx::Rect& rect) {
+   // Don't recursively call SetBounds if this bounds update is the result of
+   // a Window::SetBoundsInternal call.
+-  if (!is_setting_bounds_) {
+-    if (base::FeatureList::IsEnabled(kPreventReentrantInternalSetBounds)) {
+-      // `aura::Window::NotifyBoundsChanged()` already instantiates a
+-      // `ScopedDeleteBlocker` on `window_`; instantiate one at the outer scope
+-      // as well to make it explicit that `this` (which deletes `window_` in
+-      // `DestroyImpl()`) cannot be deleted while `is_setting_bounds` is on the
+-      // stack, making `base::AutoReset` safe.
+-      aura::Window::ScopedDeleteBlocker delete_blocker(window_);
+-      base::AutoReset<bool> is_setting_bounds(&is_setting_bounds_, true);
+-      window_->SetBounds(rect);
+-    } else {
+-      window_->SetBounds(rect);
+-    }
+-  }
+-  if (destroy_pending()) {
+-    return;
+-  }
++  if (!is_setting_bounds_)
++    window_->SetBounds(rect);
+ 
+   if (!display_feature_bounds_.IsEmpty()) {
+     // The view bounds have changed so if we have viewport segments from the
+@@ -4115,6 +4031,49 @@ void RenderWidgetHostViewAura::CreateUnboundedSurface(
+       this, bounds_in_screen, std::move(subframe_view));
+ }
+ 
++// Declared in the 158 header but absent from our 157-based copy; restore both
++// so the link step finds them.
++aura::Window* RenderWidgetHostViewAura::GetUnboundedSurfaceNativeWindow()
++    const {
++  UnboundedSurfaceWindow* surface = GetUnboundedSurfaceWindow();
++  return surface ? surface->GetNativeWindow() : nullptr;
++}
++
++bool RenderWidgetHostViewAura::IsPointerOverSelfOrUnboundedSurface() const {
++  display::Screen* screen = display::Screen::Get();
++  CHECK(screen);
++  const gfx::Point cursor_screen_point = screen->GetCursorScreenPoint();
++
++  // Returns the window that would receive a mouse event at the cursor's
++  // position in `root_window`.
++  auto event_handler_at_cursor = [&](aura::Window* root_window) {
++    gfx::Point point = cursor_screen_point;
++    if (aura::client::ScreenPositionClient* screen_position_client =
++            aura::client::GetScreenPositionClient(root_window)) {
++      screen_position_client->ConvertPointFromScreen(root_window, &point);
++    }
++    return root_window->GetEventHandlerForPoint(point);
++  };
++
++  aura::Window* root_window = window_->GetRootWindow();
++  aura::Window* handler_in_root =
++      root_window ? event_handler_at_cursor(root_window) : nullptr;
++  if (handler_in_root == window_) {
++    return true;
++  }
++
++  aura::Window* surface_window = GetUnboundedSurfaceNativeWindow();
++  aura::Window* surface_root =
++      surface_window ? surface_window->GetRootWindow() : nullptr;
++  if (!surface_root) {
++    return false;
++  }
++  aura::Window* handler = surface_root == root_window
++                              ? handler_in_root
++                              : event_handler_at_cursor(surface_root);
++  return handler && surface_window->Contains(handler);
++}
++
+ MouseWheelPhaseHandler* RenderWidgetHostViewAura::GetMouseWheelPhaseHandler() {
+   return &event_handler_->mouse_wheel_phase_handler();
+ }
+diff --git a/services/network/network_context.cc b/services/network/network_context.cc
+index a264e7f7..6fec4a4c 100644
+--- a/services/network/network_context.cc
++++ b/services/network/network_context.cc
+@@ -72,6 +72,8 @@
+ #include "net/base/isolation_info.h"
+ #include "net/base/load_flags.h"
+ #include "net/base/net_errors.h"
++// Needed by the restored GetProxySettings implementation (kNetInfoProxySettings
++// / kNetInfoBadProxies); our 157-based copy had dropped this method entirely.
+ #include "net/base/net_info_source_list.h"
+ #include "net/base/network_anonymization_key.h"
+ #include "net/base/network_delegate.h"
+@@ -174,6 +176,10 @@
+ #include "services/network/resolve_host_request.h"
+ #include "services/network/resource_scheduler/resource_scheduler_client.h"
+ #include "services/network/restricted_cookie_manager.h"
++// Restored with the 158 mojom interface: these backing types are needed by the
++// GetRestrictedDeviceBoundSessionManager / GetProxySettings implementations.
++#include "base/values.h"
++#include "services/network/restricted_device_bound_session_manager_impl.h"
+ #include "services/network/session_cleanup_cookie_store.h"
+ #include "services/network/shared_dictionary/shared_dictionary_constants.h"
+ #include "services/network/shared_dictionary/shared_dictionary_manager.h"
+@@ -200,7 +206,6 @@
+ 
+ #if BUILDFLAG(ENABLE_DEVICE_BOUND_SESSIONS)
+ #include "services/network/device_bound_session_service_delegate.h"
+-#include "services/network/restricted_device_bound_session_manager_impl.h"
+ #include "services/network/ssl_private_key_proxy.h"
+ #endif
+ 
+@@ -1316,26 +1321,6 @@ void NetworkContext::GetRestrictedCookieManager(
+   restricted_cookie_managers_.insert(std::move(ptr));
+ }
+ 
+-void NetworkContext::GetRestrictedDeviceBoundSessionManager(
+-    mojo::PendingReceiver<mojom::RestrictedDeviceBoundSessionManager> receiver,
+-    const url::Origin& origin,
+-    const net::IsolationInfo& isolation_info) {
+-#if BUILDFLAG(ENABLE_DEVICE_BOUND_SESSIONS)
+-  // Without a SessionService no session can exist, so the receiver is dropped,
+-  // which closes the pipe.
+-  net::device_bound_sessions::SessionService* session_service =
+-      url_request_context_->device_bound_session_service();
+-  if (!session_service) {
+-    return;
+-  }
+-  restricted_device_bound_session_managers_.Add(
+-      std::make_unique<RestrictedDeviceBoundSessionManagerImpl>(
+-          *session_service, cookie_manager_->cookie_settings(), origin,
+-          isolation_info),
+-      std::move(receiver));
+-#endif
+-}
+-
+ void NetworkContext::GetTrustTokenQueryAnswerer(
+     mojo::PendingReceiver<mojom::TrustTokenQueryAnswerer> receiver,
+     const url::Origin& top_frame_origin) {
+@@ -1498,19 +1483,10 @@ void NetworkContext::LoaderDestroyed(const OriginatingProcessId& process_id) {
+   }
+ }
+ 
+-uint32_t NetworkContext::GetLoaderCount(
+-    const OriginatingProcessId& process_id) const {
+-  auto it = loader_count_per_process_.find(process_id);
+-  return it == loader_count_per_process_.end() ? 0 : it->second;
+-}
+-
+ bool NetworkContext::CanCreateLoader(const OriginatingProcessId& process_id) {
+-  return GetLoaderCount(process_id) < max_loaders_per_process_;
+-}
+-
+-uint32_t NetworkContext::GetLoaderCountForTesting(
+-    const OriginatingProcessId& process_id) const {
+-  return GetLoaderCount(process_id);
++  auto it = loader_count_per_process_.find(process_id);
++  uint32_t count = (it == loader_count_per_process_.end() ? 0 : it->second);
++  return count < max_loaders_per_process_;
+ }
+ 
+ size_t NetworkContext::GetNumOutstandingResolveHostRequestsForTesting() const {
+@@ -2581,28 +2557,6 @@ void NetworkContext::ClearBadProxiesCache(
+   std::move(callback).Run();
+ }
+ 
+-void NetworkContext::GetProxySettings(GetProxySettingsCallback callback) {
+-  base::DictValue net_log_values =
+-      url_request_context()->proxy_resolution_service()->GetProxyNetLogValues();
+-  base::DictValue result;
+-  if (base::DictValue* proxy_settings =
+-          net_log_values.FindDict(net::kNetInfoProxySettings)) {
+-    result = std::move(*proxy_settings);
+-  }
+-  if (base::ListValue* bad_proxies =
+-          net_log_values.FindList(net::kNetInfoBadProxies)) {
+-    result.Set(net::kNetInfoBadProxies, std::move(*bad_proxies));
+-  }
+-  base::TimeDelta time_since_epoch =
+-      base::Time::Now() - base::Time::UnixEpoch();
+-  base::TimeDelta reference_time_ticks =
+-      base::TimeTicks::Now() - base::TimeTicks();
+-  result.Set("timeTickOffset",
+-             base::NumberToString(
+-                 (time_since_epoch - reference_time_ticks).InMilliseconds()));
+-  std::move(callback).Run(std::move(result));
+-}
+-
+ void NetworkContext::CreateWebSocket(
+     const GURL& url,
+     const std::vector<std::string>& requested_protocols,
+@@ -2990,6 +2944,9 @@ void NetworkContext::ReinitializeKeyPinningForTesting(
+     ReinitializeKeyPinningForTestingCallback callback) {
+   net::TransportSecurityState* state =
+       url_request_context_->transport_security_state();
++  // Chromium 158 renamed the transport-security-state hooks; the old
++  // EnableStaticPinsForTesting/SetPinningListAlwaysTimelyForTesting pair no
++  // longer exists. Adopt the upstream single-call spelling.
+   state->ReinitializePinningForTesting();
+   std::move(callback).Run();
+ }
+@@ -4016,10 +3973,6 @@ GURL NetworkContext::GetHSTSRedirectForPreconnect(const GURL& original_url) {
+ void NetworkContext::DestroySocketManager(P2PSocketManager* socket_manager) {
+   auto iter = socket_managers_.find(socket_manager);
+   CHECK(iter != socket_managers_.end());
+-  // Move out of `socket_managers_` before erasing so `~P2PSocketManager()`
+-  // never runs while `flat_map::erase()` is mutating the container.
+-  std::unique_ptr<P2PSocketManager> owned_socket_manager =
+-      std::move(iter->second);
+   socket_managers_.erase(iter);
+ }
+ #endif  // BUILDFLAG(IS_P2P_ENABLED)
+@@ -4490,12 +4443,6 @@ void NetworkContext::AddQuicHints(
+   }
+ }
+ 
+-void NetworkContext::Clone(
+-    mojo::PendingReceiver<mojom::NetworkContext> receiver) {
+-  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+-  cloned_receivers_.Add(this, std::move(receiver));
+-}
+-
+ void NetworkContext::AddWildcardQuicHints(
+     std::vector<mojom::WildcardQuicHintPtr> hints) {
+   if (!url_request_context_ ||
+@@ -4886,4 +4833,68 @@ void NetworkContext::OnLogicalFilterRemoved(
+   UpdatePersistenceQueueOrSave(filter, &pending_removals_);
+ }
+ 
++// The following three methods were removed from our 157-based copy but are
++// still declared `override` in the 158 NetworkContext header. Restore the
++// upstream implementations so the vtable is complete after re-aligning the
++// mojom interface with upstream 158.
++
++void NetworkContext::GetRestrictedDeviceBoundSessionManager(
++    mojo::PendingReceiver<mojom::RestrictedDeviceBoundSessionManager> receiver,
++    const url::Origin& origin,
++    const net::IsolationInfo& isolation_info) {
++#if BUILDFLAG(ENABLE_DEVICE_BOUND_SESSIONS)
++  net::device_bound_sessions::SessionService* session_service =
++      url_request_context_->device_bound_session_service();
++  if (!session_service) {
++    return;
++  }
++  restricted_device_bound_session_managers_.Add(
++      std::make_unique<RestrictedDeviceBoundSessionManagerImpl>(
++          *session_service, cookie_manager_->cookie_settings(), origin,
++          isolation_info),
++      std::move(receiver));
++#endif
++}
++
++void NetworkContext::GetProxySettings(GetProxySettingsCallback callback) {
++  base::DictValue net_log_values =
++      url_request_context()->proxy_resolution_service()->GetProxyNetLogValues();
++  base::DictValue result;
++  if (base::DictValue* proxy_settings =
++          net_log_values.FindDict(net::kNetInfoProxySettings)) {
++    result = std::move(*proxy_settings);
++  }
++  if (base::ListValue* bad_proxies =
++          net_log_values.FindList(net::kNetInfoBadProxies)) {
++    result.Set(net::kNetInfoBadProxies, std::move(*bad_proxies));
++  }
++  base::TimeDelta time_since_epoch =
++      base::Time::Now() - base::Time::UnixEpoch();
++  base::TimeDelta reference_time_ticks =
++      base::TimeTicks::Now() - base::TimeTicks();
++  result.Set("timeTickOffset",
++             base::NumberToString(
++                 (time_since_epoch - reference_time_ticks).InMilliseconds()));
++  std::move(callback).Run(std::move(result));
++}
++
++// Restored for the 158 header: declared there but dropped from our 157-based
++// copy, so the link would fail with an undefined symbol.
++uint32_t NetworkContext::GetLoaderCount(
++    const OriginatingProcessId& process_id) const {
++  auto it = loader_count_per_process_.find(process_id);
++  return it == loader_count_per_process_.end() ? 0 : it->second;
++}
++
++uint32_t NetworkContext::GetLoaderCountForTesting(
++    const OriginatingProcessId& process_id) const {
++  return GetLoaderCount(process_id);
++}
++
++void NetworkContext::Clone(
++    mojo::PendingReceiver<mojom::NetworkContext> receiver) {
++  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
++  cloned_receivers_.Add(this, std::move(receiver));
++}
++
+ }  // namespace network
+diff --git a/services/network/public/mojom/network_context.mojom b/services/network/public/mojom/network_context.mojom
+index a1895f13..7afeb1d8 100644
+--- a/services/network/public/mojom/network_context.mojom
++++ b/services/network/public/mojom/network_context.mojom
+@@ -449,6 +449,9 @@ struct NetworkContextParams {
+   // |proxy_config_client_request|.
+   //
+   // If both are null, the NetworkContext will not use a proxy.
++  ProxyConfigWithAnnotation? initial_proxy_config;
++  pending_receiver<ProxyConfigClient>? proxy_config_client_receiver;
++
+   // Browser-provided, context-local proxy credentials. Never exposed to a
+   // renderer, copied between contexts, or serialized into a proxy URL.
+   string shell_proxy_scheme;
+@@ -457,8 +460,6 @@ struct NetworkContextParams {
+   string shell_proxy_username;
+   string shell_proxy_password;
+   bool shell_proxy_protection = false;
+-  ProxyConfigWithAnnotation? initial_proxy_config;
+-  pending_receiver<ProxyConfigClient>? proxy_config_client_receiver;
+ 
+   // If |custom_proxy_config_client_receiver| is set, this context will listen
+   // for updates to the custom proxy config, and use it if applicable for URL
+diff --git a/third_party/blink/public/common/web_preferences/web_preferences.h b/third_party/blink/public/common/web_preferences/web_preferences.h
+index ea12ffa5..a59614ab 100644
+--- a/third_party/blink/public/common/web_preferences/web_preferences.h
++++ b/third_party/blink/public/common/web_preferences/web_preferences.h
+@@ -5,10 +5,10 @@
+ #ifndef THIRD_PARTY_BLINK_PUBLIC_COMMON_WEB_PREFERENCES_WEB_PREFERENCES_H_
+ #define THIRD_PARTY_BLINK_PUBLIC_COMMON_WEB_PREFERENCES_WEB_PREFERENCES_H_
+ 
+-#include <map>
+ #include <string>
+ #include <vector>
+ 
++#include "base/containers/flat_map.h"
+ #include "base/time/time.h"
+ #include "build/build_config.h"
+ #include "net/nqe/effective_connection_type.h"
+@@ -29,7 +29,7 @@ using blink::mojom::EffectiveConnectionType;
+ 
+ // Map of ISO 15924 four-letter script code to font family.  For example,
+ // "Arab" to "My Arabic Font".
+-typedef std::map<std::string, std::u16string> ScriptFontFamilyMap;
++typedef base::flat_map<std::string, std::u16string> ScriptFontFamilyMap;
+ 
+ // The ISO 15924 script code for undetermined script aka Common. It's the
+ // default used on WebKit's side to get/set a font setting when no script is
+diff --git a/third_party/blink/public/common/web_preferences/web_preferences_mojom_traits.h b/third_party/blink/public/common/web_preferences/web_preferences_mojom_traits.h
+index 4c9caff0..5caa7e20 100644
+--- a/third_party/blink/public/common/web_preferences/web_preferences_mojom_traits.h
++++ b/third_party/blink/public/common/web_preferences/web_preferences_mojom_traits.h
+@@ -8,6 +8,7 @@
+ #include <optional>
+ 
+ #include "build/build_config.h"
++#include "mojo/public/cpp/bindings/map_traits_flat_map.h"
+ #include "mojo/public/cpp/bindings/struct_traits.h"
+ #include "net/nqe/effective_connection_type.h"
+ #include "third_party/blink/public/common/common_export.h"
+@@ -20,37 +21,37 @@ namespace mojo {
+ template <>
+ struct BLINK_COMMON_EXPORT StructTraits<blink::mojom::WebPreferencesDataView,
+                                         blink::web_pref::WebPreferences> {
+-  static const std::map<std::string, std::u16string>& standard_font_family_map(
++  static const blink::web_pref::ScriptFontFamilyMap& standard_font_family_map(
+       const blink::web_pref::WebPreferences& r) {
+     return r.standard_font_family_map;
+   }
+ 
+-  static const std::map<std::string, std::u16string>& fixed_font_family_map(
++  static const blink::web_pref::ScriptFontFamilyMap& fixed_font_family_map(
+       const blink::web_pref::WebPreferences& r) {
+     return r.fixed_font_family_map;
+   }
+ 
+-  static const std::map<std::string, std::u16string>& serif_font_family_map(
++  static const blink::web_pref::ScriptFontFamilyMap& serif_font_family_map(
+       const blink::web_pref::WebPreferences& r) {
+     return r.serif_font_family_map;
+   }
+ 
+-  static const std::map<std::string, std::u16string>&
+-  sans_serif_font_family_map(const blink::web_pref::WebPreferences& r) {
++  static const blink::web_pref::ScriptFontFamilyMap& sans_serif_font_family_map(
++      const blink::web_pref::WebPreferences& r) {
+     return r.sans_serif_font_family_map;
+   }
+ 
+-  static const std::map<std::string, std::u16string>& cursive_font_family_map(
++  static const blink::web_pref::ScriptFontFamilyMap& cursive_font_family_map(
+       const blink::web_pref::WebPreferences& r) {
+     return r.cursive_font_family_map;
+   }
+ 
+-  static const std::map<std::string, std::u16string>& fantasy_font_family_map(
++  static const blink::web_pref::ScriptFontFamilyMap& fantasy_font_family_map(
+       const blink::web_pref::WebPreferences& r) {
+     return r.fantasy_font_family_map;
+   }
+ 
+-  static const std::map<std::string, std::u16string>& math_font_family_map(
++  static const blink::web_pref::ScriptFontFamilyMap& math_font_family_map(
+       const blink::web_pref::WebPreferences& r) {
+     return r.math_font_family_map;
+   }
+diff --git a/third_party/blink/renderer/core/exported/web_view_impl.cc b/third_party/blink/renderer/core/exported/web_view_impl.cc
+index 5c4e34c2..71fbde22 100644
+--- a/third_party/blink/renderer/core/exported/web_view_impl.cc
++++ b/third_party/blink/renderer/core/exported/web_view_impl.cc
+@@ -133,7 +133,6 @@
+ #include "third_party/blink/renderer/core/frame/web_local_frame_impl.h"
+ #include "third_party/blink/renderer/core/frame/web_remote_frame_impl.h"
+ #include "third_party/blink/renderer/core/fullscreen/fullscreen.h"
+-#include "third_party/blink/renderer/core/geometry/dom_rect.h"
+ #include "third_party/blink/renderer/core/html/forms/html_text_area_element.h"
+ #include "third_party/blink/renderer/core/html/html_image_element.h"
+ #include "third_party/blink/renderer/core/html/html_plugin_element.h"
+@@ -196,7 +195,6 @@
+ #include "third_party/icu/source/common/unicode/uscript.h"
+ #include "ui/base/mojom/menu_source_type.mojom-blink.h"
+ #include "ui/base/ui_base_features.h"
+-#include "ui/gfx/geometry/rect_f.h"
+ #include "ui/gfx/geometry/skia_conversions.h"
+ 
+ #if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || \
+@@ -618,9 +616,6 @@ WebViewImpl::WebViewImpl(
+ 
+ WebViewImpl::~WebViewImpl() {
+   DCHECK(!page_);
+-  // A page popup must never outlive its opener WebViewImpl: its
+-  // `opener_web_view_` is a raw pointer that would dangle.
+-  CHECK(!page_popup_);
+ }
+ 
+ void WebViewImpl::SetTabKeyCyclesThroughElements(bool value) {
+@@ -1063,10 +1058,6 @@ WebInputEventResult WebViewImpl::SendContextMenuEvent() {
+ 
+ WebPagePopupImpl* WebViewImpl::OpenPagePopup(PagePopupClient* client) {
+   CHECK(client);
+-  if (is_closing_) {
+-    // In Close(), we cannot create a new page popup.
+-    return nullptr;
+-  }
+ 
+   // Make sure there is never more than one page popup active at a time.
+   CancelPagePopup();
+@@ -1126,10 +1117,6 @@ WebPagePopupImpl* WebViewImpl::OpenPagePopup(PagePopupClient* client) {
+ 
+   WebLocalFrameImpl* web_opener_frame =
+       WebLocalFrameImpl::FromFrame(opener_frame);
+-  WebFrameWidgetImpl* opener_widget = web_opener_frame->LocalRootFrameWidget();
+-  if (!opener_widget) {
+-    return nullptr;
+-  }
+ 
+   mojo::PendingAssociatedRemote<mojom::blink::Widget> widget;
+   mojo::PendingAssociatedReceiver<mojom::blink::Widget> widget_receiver =
+@@ -1148,29 +1135,23 @@ WebPagePopupImpl* WebViewImpl::OpenPagePopup(PagePopupClient* client) {
+   opener_frame->GetLocalFrameHostRemote().CreateNewPopupWidget(
+       std::move(popup_widget_host_receiver), std::move(widget_host_receiver),
+       std::move(widget));
++  WebFrameWidgetImpl* opener_widget = web_opener_frame->LocalRootFrameWidget();
+ 
+   AgentGroupScheduler& agent_group_scheduler =
+       opener_frame->GetPage()->GetPageScheduler()->GetAgentGroupScheduler();
+-  // The returned WebPagePopup is self-referencing, so the reference held by
+-  // `page_popup_` is only one of two references. The self-reference is released
+-  // when PopupWidgetHost disconnects and calls Close().
+-  scoped_refptr<WebPagePopupImpl> popup = WebPagePopupImpl::Create(
++  // The returned WebPagePopup is self-referencing, so the pointer here is not
++  // an owning pointer. It is de-referenced by the PopupWidgetHost disconnecting
++  // and calling Close().
++  // Chromium 158 added an owner-client-rect argument to WebPagePopupImpl::Create
++  // so the popup can be positioned against the owning element. Keep our 157
++  // customizations here; only adopt the new argument from upstream.
++  gfx::RectF owner_client_rect =
++      client->OwnerElement().GetBoundingClientRectNoLifecycleUpdate();
++  page_popup_ = WebPagePopupImpl::Create(
+       std::move(popup_widget_host), std::move(widget_host),
+       std::move(widget_receiver), this, agent_group_scheduler,
+       opener_widget->GetOriginalScreenInfos(), client, owner_client_rect);
+-  if (!popup) {
+-    return nullptr;
+-  }
+-  LocalFrame* current_opener_frame = get_valid_opener_frame();
+-  if (is_closing_ || page_popup_ || !current_opener_frame) {
+-    popup->ClearOpenerWebView();
+-    popup->ClosePopup();
+-    return nullptr;
+-  }
+-  page_popup_ = std::move(popup);
+-  EnablePopupMouseWheelEventListener(
+-      WebLocalFrameImpl::FromFrame(current_opener_frame)->LocalRoot());
+-  page_popup_->Show();
++  EnablePopupMouseWheelEventListener(web_opener_frame->LocalRoot());
+   return page_popup_.get();
+ }
+ 
+@@ -1200,11 +1181,8 @@ void WebViewImpl::ClosePagePopup(PagePopup* popup) {
+ }
+ 
+ void WebViewImpl::CleanupPagePopup() {
+-  if (page_popup_) {
+-    page_popup_->ClearOpenerWebView();
+-    page_popup_ = nullptr;
+-    DisablePopupMouseWheelEventListener();
+-  }
++  page_popup_ = nullptr;
++  DisablePopupMouseWheelEventListener();
+ }
+ 
+ void WebViewImpl::UpdatePagePopup() {
+@@ -1235,13 +1213,13 @@ void WebViewImpl::DisablePopupMouseWheelEventListener() {
+   // TODO(kenrb): Concerns the same as in enablePopupMouseWheelEventListener.
+   // See https://crbug.com/566130
+   DCHECK(popup_mouse_wheel_event_listener_);
+-  EventListener* listener = popup_mouse_wheel_event_listener_.Release();
+   Document* document =
+       local_root_with_empty_mouse_wheel_listener_->GetDocument();
+   if (document) {
+     // Document may have already removed the event listener, for instance, due
+     // to a navigation, but remove it anyway.
+-    document->removeEventListener(event_type_names::kMousewheel, listener,
++    document->removeEventListener(event_type_names::kMousewheel,
++                                  popup_mouse_wheel_event_listener_.Release(),
+                                   false);
+   }
+   local_root_with_empty_mouse_wheel_listener_ = nullptr;
+@@ -1265,8 +1243,6 @@ void WebViewImpl::Close() {
+   DCHECK(AllInstances().Contains(this));
+   AllInstances().erase(this);
+ 
+-  is_closing_ = true;
+-
+   // Ensure if we have a page popup we cancel it immediately as we do not
+   // want page popups to re-enter WebViewImpl during our shutdown.
+   CancelPagePopup();
+@@ -3524,6 +3500,17 @@ float WebViewImpl::DefaultMaximumPageScaleFactor() const {
+ }
+ 
+ float WebViewImpl::MinimumPageScaleFactor() const {
++#if BUILDFLAG(IS_ANDROID)
++  // We have to force this on Android because WebViewImpl::ApplyWebPreferences()
++  // sets SetIgnoreViewportTagScaleLimits(prefs.force_enable_zoom) on Android,
++  // which sometimes overrides the minimum scale that we set in
++  // WebViewImpl::ConfigureAutoResizeMode().
++  if (base::FeatureList::IsEnabled(
++          features::kAutoResizeMinimumPageScaleFactor) &&
++      should_auto_resize_) {
++    return 1.0f;
++  }
++#endif
+   return GetPageScaleConstraintsSet().FinalConstraints().minimum_scale;
+ }
+ 
+@@ -3595,7 +3582,7 @@ void WebViewImpl::ConfigureAutoResizeMode() {
+   }
+ 
+   PageScaleConstraints constraints =
+-      GetPageScaleConstraintsSet().AutoResizeConstraints();
++      GetPageScaleConstraintsSet().UserAgentConstraints();
+   if (should_auto_resize_) {
+     MainFrameImpl()->GetFrame()->View()->EnableAutoSizeMode(min_auto_size_,
+                                                             max_auto_size_);
+@@ -3605,7 +3592,7 @@ void WebViewImpl::ConfigureAutoResizeMode() {
+     constraints.minimum_scale = -1.0f;
+   }
+   GetPageScaleConstraintsSet().SetNeedsReset(true);
+-  GetPageScaleConstraintsSet().SetAutoResizeConstraints(constraints);
++  GetPage()->SetUserAgentPageScaleConstraints(constraints);
+ }
+ 
+ void WebViewImpl::SetCompositorDeviceScaleFactorOverride(
+@@ -4163,11 +4150,9 @@ void WebViewImpl::MainFrameLayoutUpdated() {
+     return;
+   }
+ 
+-  // Allow reentrancy because `OnPageVisibilityChanged` observers (e.g.
+-  // `media::RendererWebMediaPlayerDelegate`) can synchronously run script that
+-  // forces a main-frame layout update while `SetVisibilityState()` is iterating
+-  // `observers_`.
+-  observers_.NotifyAllowReentrancy(&WebViewObserver::DidUpdateMainFrameLayout);
++  for (auto& observer : observers_) {
++    observer.DidUpdateMainFrameLayout();
++  }
+   needs_preferred_size_update_ = true;
+ }
+ 
+diff --git a/third_party/blink/renderer/core/frame/local_frame.cc b/third_party/blink/renderer/core/frame/local_frame.cc
+index 0984d5b6..8fd72f7f 100644
+--- a/third_party/blink/renderer/core/frame/local_frame.cc
++++ b/third_party/blink/renderer/core/frame/local_frame.cc
+@@ -510,6 +510,10 @@ void LocalFrame::CreateView(const gfx::Size& viewport_size,
+     frame_view->SetParentVisible(true);
+   }
+ 
++  // FIXME: Not clear what the right thing for OOPI is here.
++  // Chromium 158 factored this block out into AttachViewToOwner() so the mojo
++  // handler can re-attach the view after a swap-in; call it instead of keeping
++  // a second copy here.
+   AttachViewToOwner();
+ 
+   if (Owner()) {

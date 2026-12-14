@@ -1,0 +1,23 @@
+diff --git a/services/network/public/mojom/network_context.mojom b/services/network/public/mojom/network_context.mojom
+index a1895f13..7afeb1d8 100644
+--- a/services/network/public/mojom/network_context.mojom
++++ b/services/network/public/mojom/network_context.mojom
+@@ -449,6 +449,9 @@ struct NetworkContextParams {
+   // |proxy_config_client_request|.
+   //
+   // If both are null, the NetworkContext will not use a proxy.
++  ProxyConfigWithAnnotation? initial_proxy_config;
++  pending_receiver<ProxyConfigClient>? proxy_config_client_receiver;
++
+   // Browser-provided, context-local proxy credentials. Never exposed to a
+   // renderer, copied between contexts, or serialized into a proxy URL.
+   string shell_proxy_scheme;
+@@ -457,8 +460,6 @@ struct NetworkContextParams {
+   string shell_proxy_username;
+   string shell_proxy_password;
+   bool shell_proxy_protection = false;
+-  ProxyConfigWithAnnotation? initial_proxy_config;
+-  pending_receiver<ProxyConfigClient>? proxy_config_client_receiver;
+ 
+   // If |custom_proxy_config_client_receiver| is set, this context will listen
+   // for updates to the custom proxy config, and use it if applicable for URL
