@@ -1,0 +1,9 @@
+### net/http/http_auth_controller.h
+@@ -130,11 +130,6 @@ class NET_EXPORT_PRIVATE HttpAuthController
+-  // Returns true if HandleAuthChallenge() has ever been called. Unlike
+-  // HaveAuthHandler(), this is false when only preemptive auth from the cache
+-  // has been used.
+-  bool has_handled_challenge() const { return has_handled_challenge_; }
+@@ -275,9 +270,6 @@ class NET_EXPORT_PRIVATE HttpAuthController
+-  // True if HandleAuthChallenge() has been called.
+-  bool has_handled_challenge_ = false;

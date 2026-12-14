@@ -1,0 +1,13 @@
+diff --git a/BUILD.gn b/BUILD.gn
+index 7560f700c0899abb55bd42398eabbf8c3afa5f98..896c4a48e00dd05044abc0e4fe4b5ba363e3df85 100644
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -53,7 +53,7 @@ config("vulkan_internal_config") {
+       "EXTRASYSCONFDIR=\"/pkg/data\"",
+     ]
+   }
+-  if (is_linux || is_chromeos || is_mac) {
++  if (is_linux || is_chromeos || is_mac || is_ohos) {
+     defines += [
+       "SYSCONFDIR=\"/etc\"",
+       "FALLBACK_CONFIG_DIRS=\"/etc/xdg\"",

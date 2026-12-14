@@ -1,0 +1,60 @@
+diff --git a/core/fxge/BUILD.gn b/core/fxge/BUILD.gn
+index 93de99d1b7a502776ca5146ede8d7878448bcaae..401a6aff7f6968848e96b4159fd75fa375650dcf 100644
+--- a/core/fxge/BUILD.gn
++++ b/core/fxge/BUILD.gn
+@@ -126,7 +126,7 @@ source_set("fxge") {
+   ]
+   defines = []
+ 
+-  if (is_android) {
++  if (is_android || is_ohos) {
+     sources += [
+       "android/cfx_androidfontinfo.cpp",
+       "android/cfx_androidfontinfo.h",
+diff --git a/core/fxge/cfx_face.cpp b/core/fxge/cfx_face.cpp
+index 2f3b7f40567de69512db0728e696f6c420e83ffe..746f477c0b712a06ee9b8b75a6cf746b69fae190 100644
+--- a/core/fxge/cfx_face.cpp
++++ b/core/fxge/cfx_face.cpp
+@@ -939,7 +939,8 @@ std::optional<std::array<uint32_t, 4>> CFX_Face::GetOs2UnicodeRange() {
+ }
+ #endif  // defined(PDF_ENABLE_XFA)
+ 
+-#if defined(PDF_ENABLE_XFA) || BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_LINUX)
++#if defined(PDF_ENABLE_XFA) || BUILDFLAG(IS_ANDROID) || \
++    BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_OHOS)
+ std::optional<std::array<uint32_t, 2>> CFX_Face::GetOs2CodePageRange() {
+ #if defined(PDF_ENABLE_FONTATIONS)
+   if (CFX_GEModule::IsFontations()) {
+@@ -2143,7 +2144,8 @@ void CFX_Face::AdjustSubstFontTransform(const CFX_SubstFont* subst_font,
+ }
+ #endif  // defined(PDF_ENABLE_FONTATIONS)
+ 
+-#if defined(PDF_ENABLE_XFA) || BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_LINUX)
++#if defined(PDF_ENABLE_XFA) || BUILDFLAG(IS_ANDROID) || \
++    BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_OHOS)
+ uint32_t CFX_Face::GetFontStyle() {
+   uint32_t style = 0;
+   if (IsBold()) {
+diff --git a/core/fxge/cfx_face.h b/core/fxge/cfx_face.h
+index 428ec692070205ebf69b83efae5cc3dd734f8f70..3c4f4677029ea9d39c2182cda880d5dddf84fb47 100644
+--- a/core/fxge/cfx_face.h
++++ b/core/fxge/cfx_face.h
+@@ -146,7 +146,8 @@ class CFX_Face final : public Retainable, public Observable {
+   void SetCharMapByIndex(size_t index);
+   bool SelectCharMap(fxge::FontEncoding encoding);
+ 
+-#if defined(PDF_ENABLE_XFA) || BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_LINUX)
++#if defined(PDF_ENABLE_XFA) || BUILDFLAG(IS_ANDROID) || \
++    BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_OHOS)
+   // Returns enum FontStyle values.
+   uint32_t GetFontStyle();
+ 
+@@ -204,7 +205,7 @@ class CFX_Face final : public Retainable, public Observable {
+   // it is large enough to hold the data.
+   size_t GetSfntTable(uint32_t table, pdfium::span<uint8_t> buffer);
+ 
+-#if defined(PDF_ENABLE_XFA) || BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_LINUX)
++#if defined(PDF_ENABLE_XFA) || BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_OHOS)
+   std::optional<std::array<uint8_t, 2>> GetOs2Panose();
+ #endif
+ 

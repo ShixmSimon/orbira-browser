@@ -1,0 +1,154 @@
+diff --git a/BUILD.gn b/BUILD.gn
+index a00ce51d43a5c3353fd3cebee6bc9d06a37ab0cc..2d52bae15ed6d112df99956e3432eb589e64ae97 100644
+--- a/BUILD.gn
++++ b/BUILD.gn
+@@ -84,6 +84,10 @@ if (has_nasm_deps) {
+   }
+ }
+ 
++config("ffmpeg_ohos_thinlto_link") {
++  ldflags = [ "-Wl,--lto-O3" ]
++}
++
+ config("ffmpeg_dependent_config") {
+   include_dirs = [
+     platform_config_root,
+@@ -296,6 +300,10 @@ target(link_target_type, "ffmpeg_internal") {
+   # when for example it tries to link an ARM symbol on X86.
+   configs -= [ "//build/config/compiler:default_optimization" ]
+   configs += [ "//build/config/compiler:optimize_max" ]
++  if (!is_debug && is_ohos && use_lld) {
++    cflags_c = [ "-flto=thin" ]
++    all_dependent_configs = [ ":ffmpeg_ohos_thinlto_link" ]
++  }
+ 
+   if (ffmpeg_use_unsafe_atomics) {
+     if (is_posix || is_fuchsia) {
+diff --git a/ffmpeg_generated.gni b/ffmpeg_generated.gni
+index ba2c2b258440a6b9199295e3d3e249df85cfe7b8..a791819985042cfe89252f3c0b78053c3943035e 100644
+--- a/ffmpeg_generated.gni
++++ b/ffmpeg_generated.gni
+@@ -16,7 +16,7 @@ ffmpeg_nasm_include_dirs = []
+ ffmpeg_c_deps = []
+ ffmpeg_asm_deps = []
+ 
+-use_linux_config = is_linux || is_chromeos || is_fuchsia
++use_linux_config = is_linux || is_chromeos || is_fuchsia || is_ohos
+ 
+ ffmpeg_asm_deps += [
+   "libavcodec/x86/sbrdsp.asm",
+diff --git a/ffmpeg_options.gni b/ffmpeg_options.gni
+index a6a012e5b94ea04b3df807a1e97c7f594b789e62..4e6a9a05606bfbd67c185b8a3ab0ea2447022923 100644
+--- a/ffmpeg_options.gni
++++ b/ffmpeg_options.gni
+@@ -63,7 +63,7 @@ if (current_cpu == "x86") {
+ os_config = current_os
+ if ((is_linux || is_chromeos) && is_msan) {
+   os_config = "linux-noasm"
+-} else if (is_chromeos || is_fuchsia) {
++} else if (is_chromeos || is_fuchsia || is_ohos) {
+   os_config = "linux"
+ } else if (is_win && !is_clang) {
+   os_config = "win-msvc"
+diff --git a/libavcodec/pthread_frame.c b/libavcodec/pthread_frame.c
+index 5ec9a8a974cd124efeecb4df9f3eb726bdfbdb3a..5334cecc2b2ade3501c6a88ee5ee5fb99cb5a3a7 100644
+--- a/libavcodec/pthread_frame.c
++++ b/libavcodec/pthread_frame.c
+@@ -24,6 +24,36 @@
+ 
+ #include <stdatomic.h>
+ 
++#if defined(__OHOS__) || defined(OS_OHOS)
++#include <dlfcn.h>
++#include <pthread.h>
++#include <string.h>
++
++typedef int (*ff_frame_ohos_set_qos_fn)(int);
++static pthread_once_t ff_frame_ohos_qos_once = PTHREAD_ONCE_INIT;
++static ff_frame_ohos_set_qos_fn ff_frame_ohos_set_qos = NULL;
++
++static void ff_frame_ohos_resolve_qos(void) {
++    void *handle = dlopen("libqos.so", RTLD_LAZY | RTLD_LOCAL);
++    if (!handle) {
++        handle = dlopen("libqos.z.so", RTLD_LAZY | RTLD_LOCAL);
++    }
++    if (handle) {
++        void *sym = dlsym(handle, "OH_QoS_SetThreadQoS");
++        if (sym) {
++            memcpy(&ff_frame_ohos_set_qos, &sym, sizeof(ff_frame_ohos_set_qos));
++        }
++    }
++}
++
++static void ff_frame_ohos_apply_worker_qos(void) {
++    pthread_once(&ff_frame_ohos_qos_once, ff_frame_ohos_resolve_qos);
++    if (ff_frame_ohos_set_qos) {
++        ff_frame_ohos_set_qos(5); /* QOS_USER_INTERACTIVE */
++    }
++}
++#endif
++
+ #include "avcodec.h"
+ #include "avcodec_internal.h"
+ #include "codec_internal.h"
+@@ -245,6 +275,9 @@ static attribute_align_arg void *frame_worker_thread(void *arg)
+     const FFCodec *codec = ffcodec(avctx->codec);
+ 
+     thread_set_name(p);
++#if defined(__OHOS__) || defined(OS_OHOS)
++    ff_frame_ohos_apply_worker_qos();
++#endif
+ 
+     pthread_mutex_lock(&p->mutex);
+     while (1) {
+diff --git a/libavutil/slicethread.c b/libavutil/slicethread.c
+index 60f0f8e55dc45884bc6070b5782c7ad54d887757..d55146d60f62d11876265c7a818b4275c45d936c 100644
+--- a/libavutil/slicethread.c
++++ b/libavutil/slicethread.c
+@@ -28,6 +28,36 @@
+ 
+ #if HAVE_PTHREADS || HAVE_W32THREADS || HAVE_OS2THREADS
+ 
++#if defined(__OHOS__) || defined(OS_OHOS)
++#include <dlfcn.h>
++#include <pthread.h>
++#include <string.h>
++
++typedef int (*ff_slice_ohos_set_qos_fn)(int);
++static pthread_once_t ff_slice_ohos_qos_once = PTHREAD_ONCE_INIT;
++static ff_slice_ohos_set_qos_fn ff_slice_ohos_set_qos = NULL;
++
++static void ff_slice_ohos_resolve_qos(void) {
++    void *handle = dlopen("libqos.so", RTLD_LAZY | RTLD_LOCAL);
++    if (!handle) {
++        handle = dlopen("libqos.z.so", RTLD_LAZY | RTLD_LOCAL);
++    }
++    if (handle) {
++        void *sym = dlsym(handle, "OH_QoS_SetThreadQoS");
++        if (sym) {
++            memcpy(&ff_slice_ohos_set_qos, &sym, sizeof(ff_slice_ohos_set_qos));
++        }
++    }
++}
++
++static void ff_slice_ohos_apply_worker_qos(void) {
++    pthread_once(&ff_slice_ohos_qos_once, ff_slice_ohos_resolve_qos);
++    if (ff_slice_ohos_set_qos) {
++        ff_slice_ohos_set_qos(5); /* QOS_USER_INTERACTIVE */
++    }
++}
++#endif
++
+ typedef struct WorkerContext {
+     AVSliceThread   *ctx;
+     pthread_mutex_t mutex;
+@@ -88,6 +118,9 @@ static void *attribute_align_arg thread_worker(void *v)
+ {
+     WorkerContext *w = v;
+     AVSliceThread *ctx = w->ctx;
++#if defined(__OHOS__) || defined(OS_OHOS)
++    ff_slice_ohos_apply_worker_qos();
++#endif
+ 
+     pthread_mutex_lock(&w->mutex);
+     pthread_cond_signal(&w->cond);

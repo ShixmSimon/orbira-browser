@@ -1,0 +1,35 @@
+### chrome/browser/prefs/browser_prefs.cc
+@@ -12,9 +12,7 @@
+-#include "base/functional/bind.h"
+-#include "base/task/thread_pool.h"
+@@ -35,7 +33,6 @@
+-#include "chrome/browser/glic/gemini_enterprise/geic_pref_names.h"
+@@ -93,13 +90,11 @@
+-#include "chrome/browser/ttc/core/prefs.h"
+-#include "chrome/browser/ui/side_panel/side_panel_prefs.h"
+@@ -129,6 +124,7 @@
++#include "components/dom_distiller/core/distilled_page_prefs.h"
+@@ -230,7 +226,6 @@
+-#include "components/web_distiller/core/distilled_page_prefs.h"
+@@ -289,7 +284,7 @@
+-#include "chrome/browser/accessibility/accessibility_prefs/accessibility_prefs_controller.h"
++#include "chrome/browser/accessibility/accessibility_prefs/android/accessibility_prefs_controller.h"
+@@ -305,6 +300,7 @@
++#include "chrome/browser/ui/android/enterprise_signals_disclaimer/acknowledgment_manager.h"
+@@ -329,11 +325,13 @@
+-#include "chrome/browser/task_manager/task_manager_prefs.h"
++#include "chrome/browser/task_manager/task_manager_interface.h"
++#include "chrome/browser/themes/theme_syncable_service.h"
++#include "chrome/browser/ui/side_panel/side_panel_prefs.h"
+@@ -391,7 +389,6 @@
+-#include "chrome/browser/ash/cloud_upload/upload_office_to_cloud.h"
+@@ -416,8 +413,9 @@
++#include "chrome/browser/ash/login/signin/legacy_token_handle_fetcher.h"
+-#include "chrome/browser/ash/login/signin/token_handle_store.h"
++#include "chrome/browser/ash/login/signin/token_handle_store_impl.h"
+@@ -461,6 +459,7 @@
++#include "chrome/browser/chromeos/upload_office_to_cloud/upload_office_to_cloud.h"
+@@ -498,8 +497,8 @@
++#include "chromeos/ash/components/scheduler_config/scheduler_configuration_manager.h"
+-#include "chromeos/ash/components/system/scheduler_configuration_manager_base.h"
+@@ -510,6 +509,7 @@

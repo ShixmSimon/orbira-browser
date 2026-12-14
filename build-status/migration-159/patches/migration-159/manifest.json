@@ -1,0 +1,234 @@
+{
+  "source_adapter": "5fe510c40c44c3ffa2f2021450573eb3dbf6ee93",
+  "source_chromium": "158.0.8127.107",
+  "target_chromium": "159.0.8154.102",
+  "target_revision": "ae6123d9913418135bb46a44cb8ceaea1f626601",
+  "repositories": [
+    {
+      "path": ".",
+      "patch": "chromium.patch",
+      "source_base": "ae6123d9913418135bb46a44cb8ceaea1f626601",
+      "sha256": "fae979eef2b8b9b80f89051d0886308153090a762ca69b8cc528615823790db5",
+      "bytes": 1894660
+    },
+    {
+      "path": "v8",
+      "patch": "v8.patch",
+      "source_base": "1b85fe9f0245de21031daaaf386d20525c50a84d",
+      "sha256": "e5270379983f377194abf4234467c158d1efa2d107ed19f4a15d4f2a535773b8",
+      "bytes": 15097
+    },
+    {
+      "path": "third_party/angle",
+      "patch": "third_party_angle.patch",
+      "source_base": "a7c669049dfa4981aa817c3132148d7e765645e2",
+      "sha256": "be29162c7f5b20e21c815d196c3e991e996bd4ffa352592d73c33d568bec16b2",
+      "bytes": 71618
+    },
+    {
+      "path": "third_party/dawn",
+      "patch": "third_party_dawn.patch",
+      "source_base": "f06e27eee95fe671cbf46a8de7aa0c09c9de78ca",
+      "sha256": "1431752b47849c93d2548be10698bbea1d85b91e1f73048baba7d34e0f5e5123",
+      "bytes": 103197
+    },
+    {
+      "path": "third_party/ffmpeg",
+      "patch": "third_party_ffmpeg.patch",
+      "source_base": "50888952b9399d6f95316f19916d1a8ba31765d5",
+      "sha256": "ffd988cdfca5a12cb1006ec89a98c59fe3ffaa83af295de1af1791d45e17fd0b",
+      "bytes": 5056
+    },
+    {
+      "path": "third_party/pdfium",
+      "patch": "third_party_pdfium.patch",
+      "source_base": "0e1e2a6f7b72d979f6771d922c61c3c52323632a",
+      "sha256": "f700a3f890392eb4df18c2ee0dcb036e8f5220eb306b36189754fa52a74a59d6",
+      "bytes": 2575
+    },
+    {
+      "path": "third_party/perfetto",
+      "patch": "third_party_perfetto.patch",
+      "source_base": "b6533c5df1422eae58d2d3212510d47483d2631c",
+      "sha256": "a8c117a9a635b0d381cf47f006c4a9d7518443eaeec4e1fd856a928756ab15dd",
+      "bytes": 811
+    },
+    {
+      "path": "third_party/skia",
+      "patch": "third_party_skia.patch",
+      "source_base": "8dd5129a33854d117f550aa9e2fb495a6d4b209c",
+      "sha256": "5d2856fa5c9974b68f6591541681b57ac1d41a65aef54d112c13ced3e8a46692",
+      "bytes": 17855
+    },
+    {
+      "path": "third_party/vulkan-loader/src",
+      "patch": "third_party_vulkan-loader_src.patch",
+      "source_base": "f61c41f6b4c0a2fa3d2b900ab690febbf3235172",
+      "sha256": "6bce89c53faa197660f3ac4279e436ada4c3cdab4c4d7697cd3d9ee6700ab962",
+      "bytes": 455
+    },
+    {
+      "path": "third_party/webrtc",
+      "patch": "third_party_webrtc.patch",
+      "source_base": "e4a7ca72d35873b589b3b5cb85bb016c60b2534d",
+      "sha256": "083c6c3d86e10626c64da2a46c588532fb37380299ad210aa0034db5f179ebfa",
+      "bytes": 3700
+    },
+    {
+      "path": "third_party/dav1d/libdav1d",
+      "patch": "third_party_dav1d_libdav1d.patch",
+      "source_base": "4e3ab21fbbf84a4bd283ea27f96287fcd7c228c1",
+      "sha256": "671096cd0ab26bcfed28ac045fc1d51398bb7675a5d082fb77eefbdb7eb4c2f4",
+      "bytes": 1668
+    },
+    {
+      "path": "third_party/libvpx/source/libvpx",
+      "patch": "third_party_libvpx_source_libvpx.patch",
+      "source_base": "9b43d01d84dd08d99d9db9fcbdbe3d8095d30856",
+      "sha256": "a74dab13b88b605e425b51d1d340d8f57b51d4b671c8a2908cd931890a6ac734",
+      "bytes": 1563
+    }
+  ],
+  "included_incremental_patches": [
+    {
+      "patch": "ohos-lumie-shell-action-158.patch",
+      "sha256": "81348870032e10749d7f08d3ee7605ff0e60d17caedca682ba3b618cc2c5e3a0"
+    },
+    {
+      "patch": "ohos-audio-device-routing-158.patch",
+      "sha256": "41962b0958d1e2bef0af0f2265a9536b14024cc8524ec6e2e415e1d661b91975"
+    },
+    {
+      "patch": "ohos-remote-debugging-158.patch",
+      "sha256": "d5046122d34a0751ec90eb3bed631eecd63e826f199f34810e93828260963fee"
+    },
+    {
+      "patch": "ohos-video-perf-158.patch",
+      "sha256": "31e0423cb99d05665c74675a79dcf96dedf37b607203ba1baa791bfceedbb681"
+    },
+    {
+      "patch": "ohos-dav1d-qos-158.patch",
+      "sha256": "bb1582409d3672fa18ff0f76a0154ce94c09126c2ce26b5c3f20c302e6c75fdc"
+    },
+    {
+      "patch": "ohos-libvpx-qos-158.patch",
+      "sha256": "ebbe1274eca0c66c90f50bfe9a6144808b6110206739843d1795a328f76454b2"
+    },
+    {
+      "patch": "ohos-ffmpeg-qos-158.patch",
+      "sha256": "54981ddba8d20daa193118569372b19c68df5ce59662074b05a21fd58d5f31a6"
+    },
+    {
+      "patch": "ohos-ffmpeg-thinlto-158.patch",
+      "sha256": "d5601bc7d8a75f7d898e94ce93ac0064bed5ad67e52f1eeeec4b2f1d3f9bfb22"
+    },
+    {
+      "patch": "ohos-angle-fixes-158.patch",
+      "sha256": "66b231c4a226790e974e672fb9a86a6616d3b8db4fa33412609c61014e74c968"
+    },
+    {
+      "patch": "ohos-vulkan-gl-zero-copy-158.patch",
+      "sha256": "161f4ff289de6f52ada321f8ffbe15f61914aa3ae1979d3c31875541cbe7c85a"
+    },
+    {
+      "patch": "ohos-skia-fixes-158.patch",
+      "sha256": "2b91098d5b202dbe6b6da423f1514373ecd9e72f8a1490c99da20daa9e7da0be"
+    },
+    {
+      "patch": "ohos-skia-backend-fixes-158.patch",
+      "sha256": "ffec5474ae01b54fbdb63f3faa205c6ac9e0c7f1320ddde5f8952e4d565eb52e"
+    },
+    {
+      "patch": "ohos-dawn-fixes-158.patch",
+      "sha256": "e6f59f0bb8ef5bc3fdacc0ef4ce4c32abde33d86695c654ea8f8d373bbc8d5f6"
+    },
+    {
+      "patch": "ohos-dawn-backend-fixes-158.patch",
+      "sha256": "69b0f91f3eaf47c8081e93e52edf32ac6a446930b50efd4a3711bb5e3f381aca"
+    },
+    {
+      "patch": "ohos-media-zerocopy-fixes-158.patch",
+      "sha256": "e9157a159b0f5810d5ea739f587c7333830ca3f79412be9a31bfd2b05e3646de"
+    },
+    {
+      "patch": "ohos-media-codec-fixes-158.patch",
+      "sha256": "555d3adca9241b728c9484b1b99557e8b913b6b3328a70a0fcf1edaf8ba12edb"
+    },
+    {
+      "patch": "ohos-media-audio-fixes-158.patch",
+      "sha256": "2671c5b2b3ae245fe39bdeeb89e6692ce6a9820581ab5fee9840f4b60d348b54"
+    },
+    {
+      "patch": "ohos-media-capture-fixes-158.patch",
+      "sha256": "024cef8298a43a9ed166fcd23be0edd43848d8e1a7796a9ebaa29080282eb386"
+    },
+    {
+      "patch": "ohos-video-capture-in-process-158.patch",
+      "sha256": "b0d5c4845a178cdb3063e7233624a3d0cf0f2173e9868d298127b28e6fb1c1c1"
+    },
+    {
+      "patch": "ohos-media-system-permission-158.patch",
+      "sha256": "02b4d2c6fd69f4fded4b8e0e4642f4e20860f12d17d8b00c73f3eeacf2db79b1"
+    },
+    {
+      "patch": "ohos-media-facing-mode-158.patch",
+      "sha256": "2f6370a5b0481703f8fd4262522f72fa32a9228ee07295727e8b6e35aa6b1c9f"
+    },
+    {
+      "patch": "ohos-display-compositing-gpu-158.patch",
+      "sha256": "a5373de168635dad7982287ee33cbdc73d8693c8d15bfd868432be163699bd84"
+    },
+    {
+      "patch": "ohos-display-vsync-color-158.patch",
+      "sha256": "030b5a060f6588e80c585f8bf347057aa11171ee1c605c5f40860688bdad48f5"
+    },
+    {
+      "patch": "ohos-display-shell-158.patch",
+      "sha256": "3baaef1db0de7216aff32ae98993242979b52d1e50ca917e3d1b3f934a379b1b"
+    },
+    {
+      "patch": "ohos-webrtc-capture-fixes-158.patch",
+      "sha256": "5e7b236b000ccdf8538905824bbb1390e51d8221cef076ddb57b01190295a378"
+    },
+    {
+      "patch": "ohos-runtime-memory-158.patch",
+      "sha256": "f30e02160f3de5a5a169462604049261f099ca3410b6af4ef69ff61aabd0185b"
+    },
+    {
+      "patch": "ohos-runtime-v8-158.patch",
+      "sha256": "03967b0cb3343fa0ef93cc1ea22a57f4553c7481056ec0a8d360c1605605b287"
+    },
+    {
+      "patch": "ohos-runtime-v8-subrepo-158.patch",
+      "sha256": "36617da75f88aaa86f2a0341705f50b7b4455890246e8502af81f136b8bf0e9e"
+    },
+    {
+      "patch": "ohos-runtime-process-158.patch",
+      "sha256": "ba3eb4440172fc7d8bdbf8f8d59befcabc00c3a086a359860e016b35a0cf2fbe"
+    },
+    {
+      "patch": "ohos-device-sensors-geo-tz-158.patch",
+      "sha256": "6d729a8ba9e35420c23b8afb2e4db0c2707f0ddb3486e0a62ff1e3f47de69def"
+    },
+    {
+      "patch": "ohos-device-usb-serial-158.patch",
+      "sha256": "d531d7a38d91bfd094c9b3e9a17e51f505a6a768a11223f4b370c028b4f26408"
+    },
+    {
+      "patch": "ohos-device-drm-cdm-158.patch",
+      "sha256": "276f6e3fa07c1091115200bf701614e1ae0de0b761a564122c44ec692e9169b0"
+    },
+    {
+      "patch": "ohos-interaction-fonts-theme-158.patch",
+      "sha256": "da87949facb8be06975d0e837d6c070a40b33e27540b974043650ba5d191288b"
+    },
+    {
+      "patch": "ohos-interaction-skia-cjk-158.patch",
+      "sha256": "90b5be24c978adee5dd9227c5f45a752b4a14a8b6c6ab84fd693039a2380e51b"
+    },
+    {
+      "patch": "ohos-interaction-speech-158.patch",
+      "sha256": "5a58ac9a9c597ddc608308a8c8984fd10cedc629c0ed76d4bbe2deeb7000263a"
+    }
+  ]
+}

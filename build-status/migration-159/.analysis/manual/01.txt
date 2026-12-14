@@ -1,0 +1,35 @@
+### chrome/browser/BUILD.gn
+@@ -128,9 +128,11 @@ source_set("browser_process") {
+-  deps = [ "//chrome/browser/status_icons" ]
+-  public_deps = [
++  deps = [
++    "//chrome/browser/status_icons",
++  ]
++  public_deps = [
+@@ -145,13 +147,15 @@ source_set("main_extra_parts") {
++  deps = [
++    "//chrome/common:buildflags",
++    "//net:buildflags",
++    "//ui/base/unowned_user_data",
++  ]
+-    "//chrome/common:buildflags",
+-    "//net:buildflags",
+-    "//ui/base/unowned_user_data",
+@@ -188,7 +192,7 @@ source_set("shell_integration") {
+-  public_deps = [
++  deps = [
+@@ -197,7 +201,7 @@ source_set("shell_integration") {
+-  public_deps = [ "//base" ]
++  deps = [ "//base" ]
+@@ -216,10 +220,10 @@ source_set("browser_about_handler") {
+-  public_deps = [
++  public_deps = [ "//chrome/browser/accessibility/accessibility_prefs" ]
++  deps = [
+-    "//chrome/browser/accessibility/accessibility_prefs",
+@@ -231,14 +235,13 @@ source_set("browser_process_impl") {
+-    public_deps += [
++    deps += [
+-    public_deps +=
+-        [ "//chrome/browser/win/isolated_browser:isolated_browser_support" ]
++    deps += [ "//chrome/browser/win/isolated_browser:isolated_browser_support" ]
+@@ -260,7 +263,7 @@ source_set("browser_process_platform_part") {

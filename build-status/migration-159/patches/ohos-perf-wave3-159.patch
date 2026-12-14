@@ -1,0 +1,418 @@
+diff --git a/gpu/command_buffer/common/shared_image_capabilities.h b/gpu/command_buffer/common/shared_image_capabilities.h
+index e279265..a5b5b18 100644
+--- a/gpu/command_buffer/common/shared_image_capabilities.h
++++ b/gpu/command_buffer/common/shared_image_capabilities.h
+@@ -42,6 +42,7 @@ struct GPU_COMMAND_BUFFER_COMMON_EXPORT SharedImageCapabilities {
+   std::vector<viz::SharedImageFormat> skia_writable_yuv_formats;
+ 
+   bool is_r16f_supported = false;
++  bool supports_ohos_mappable_video_webgpu = false;
+   bool disable_webgpu_shared_images = false;
+   bool disable_one_component_textures = false;
+ 
+diff --git a/gpu/command_buffer/service/gpu_persistent_cache.cc b/gpu/command_buffer/service/gpu_persistent_cache.cc
+index dbe7417..467a31a 100644
+--- a/gpu/command_buffer/service/gpu_persistent_cache.cc
++++ b/gpu/command_buffer/service/gpu_persistent_cache.cc
+@@ -4,10 +4,14 @@
+ 
+ #include "gpu/command_buffer/service/gpu_persistent_cache.h"
+ 
++#include <atomic>
+ #include <optional>
+ #include <string_view>
+ 
++#include "base/command_line.h"
+ #include "base/compiler_specific.h"
++#include "base/files/file_path.h"
++#include "base/files/file_util.h"
+ #include "base/containers/span.h"
+ #include "base/dcheck_is_on.h"
+ #include "base/feature_list.h"
+@@ -290,6 +294,16 @@ void GpuPersistentCache::DiskCache::SignalUsingCacheComplete(
+       backend_failed_ = true;
+       LOG(ERROR) << "OHOS GPU persistent cache: retiring failed disk backend "
+                  << cache_prefix_ << "; continuing without disk cache";
++      static std::atomic<bool> marked{false};
++      if (!marked.exchange(true)) {
++        const base::FilePath data_dir =
++            base::CommandLine::ForCurrentProcess()->GetSwitchValuePath(
++                "user-data-dir");
++        if (!data_dir.empty()) {
++          base::WriteFile(data_dir.AppendASCII("GpuPersistentCacheCorrupt"),
++                          cache_prefix_);
++        }
++      }
+     }
+ #endif
+     cache_in_use_ = false;
+diff --git a/gpu/command_buffer/service/shared_context_state.cc b/gpu/command_buffer/service/shared_context_state.cc
+index f0a9a7f..84fee35 100644
+--- a/gpu/command_buffer/service/shared_context_state.cc
++++ b/gpu/command_buffer/service/shared_context_state.cc
+@@ -7,9 +7,14 @@
+ #include <map>
+ #include <string_view>
+ 
++#include <atomic>
++
+ #include "base/atomic_sequence_num.h"
++#include "base/command_line.h"
+ #include "base/compiler_specific.h"
+ #include "base/debug/dump_without_crashing.h"
++#include "base/files/file_path.h"
++#include "base/files/file_util.h"
+ #include "base/hash/hash.h"
+ #include "base/no_destructor.h"
+ #include "base/synchronization/lock.h"
+@@ -301,25 +306,32 @@ void SharedContextState::compileError(const char* shader,
+     static crash_reporter::CrashKeyString<2048> error_key("skia-compile-error");
+     error_key.Set(errors);
+ 
+-    if (shaderWasCached && use_shader_cache_shm_count_ != nullptr) {
+ #if BUILDFLAG(IS_OHOS)
++    if (shaderWasCached) {
+       // Crashing the GPU process so the browser clears the cache when it
+-      // starts another assumes a GPU process of its own. On HarmonyOS the GPU
+-      // runs in the browser process: this took down the whole browser (a
+-      // cached rounded-rect shader failed to compile on a tablet emulator,
+-      // once, after IME input). Drop the cache here instead; Skia skips the
+-      // draw it could not make a program for and builds it from source next
+-      // time.
++      // starts another assumes a GPU process of its own. On HarmonyOS drop the
++      // in-memory cache and leave a one-shot startup marker so corrupt on-disk
++      // shader blobs are purged on the next browser launch instead of cycling.
+       if (gr_shader_cache_) {
+-        // How full it was says whether it refilled since the last failure:
+-        // the same shader failing again from a refilled cache points at the
+-        // cache, failing again uncached at the driver.
+         LOG(ERROR) << "OHOS shader cache cleared after a cached shader failed: "
+                    << gr_shader_cache_->Clear() << " entries, context="
+                    << this;
+       }
++      static std::atomic<bool> marked{false};
++      if (!marked.exchange(true)) {
++        const base::FilePath data_dir =
++            base::CommandLine::ForCurrentProcess()->GetSwitchValuePath(
++                "user-data-dir");
++        if (!data_dir.empty()) {
++          base::WriteFile(data_dir.AppendASCII("GpuShaderCacheCorrupt"), "1");
++        }
++      }
+       return;
++    } else {
++      base::debug::DumpWithoutCrashing();
++    }
+ #else
++    if (shaderWasCached && use_shader_cache_shm_count_ != nullptr) {
+       // https://crbug.com/1442633 Sometimes we would fail to compile a cached
+       // GLSL shader because of GL driver change. Increase shader cache shm
+       // count and crash the GPU process so that the browser process would clear
+@@ -328,10 +340,10 @@ void SharedContextState::compileError(const char* shader,
+           use_shader_cache_shm_count_.get());
+ 
+       base::ImmediateCrash();
+-#endif
+     } else {
+       base::debug::DumpWithoutCrashing();
+     }
++#endif
+   }
+ }
+ 
+diff --git a/gpu/command_buffer/service/shared_image/dawn_ozone_image_representation.cc b/gpu/command_buffer/service/shared_image/dawn_ozone_image_representation.cc
+index 0d6abfe..d6b281c 100644
+--- a/gpu/command_buffer/service/shared_image/dawn_ozone_image_representation.cc
++++ b/gpu/command_buffer/service/shared_image/dawn_ozone_image_representation.cc
+@@ -17,6 +17,7 @@
+ #include <cstring>
+ 
+ #include "base/posix/eintr_wrapper.h"
++#include "gpu/command_buffer/service/shared_context_state.h"
+ #include "ui/ozone/platform/ohos/ohos_native_pixmap.h"  // nogncheck
+ #else
+ #include <sync/sync.h>
+@@ -147,10 +148,14 @@ wgpu::Texture DawnOzoneImageRepresentation::BeginAccess(
+   wgpu::SharedTextureMemoryVkImageLayoutBeginState begin_layout{};
+ 
+ #if BUILDFLAG(IS_OHOS)
+-  // NativeBuffer producers release to the foreign queue in GENERAL. UNDEFINED
+-  // would discard initialized Canvas/Skia/video content on the first access.
+-  begin_layout.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+-  begin_layout.newLayout = VK_IMAGE_LAYOUT_GENERAL;
++  const int32_t tracked_layout = ozone_backing()->ohos_vk_image_layout();
++  const int32_t initial_layout =
++      IsCleared() ? (tracked_layout != VK_IMAGE_LAYOUT_UNDEFINED
++                         ? tracked_layout
++                         : VK_IMAGE_LAYOUT_GENERAL)
++                  : VK_IMAGE_LAYOUT_UNDEFINED;
++  begin_layout.oldLayout = initial_layout;
++  begin_layout.newLayout = initial_layout;
+ #else
+   // TODO(crbug.com/330385376): Track layouts correctly.
+   begin_layout.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+@@ -204,6 +209,14 @@ wgpu::Texture DawnOzoneImageRepresentation::BeginAccess(
+   texture_descriptor.viewFormatCount = view_formats_.size();
+   texture_descriptor.viewFormats = view_formats_.data();
+   texture_descriptor.nextInChain = &internalDesc;
++#if BUILDFLAG(IS_OHOS)
++  if (ozone_backing()->usage().HasAny(SHARED_IMAGE_USAGE_GLES2_READ |
++                                      SHARED_IMAGE_USAGE_GLES2_WRITE) ||
++      (ozone_backing()->context_state() &&
++       !ozone_backing()->context_state()->IsGraphiteDawnVulkan())) {
++    texture_descriptor.label = "OhosRequireGeneralLayout";
++  }
++#endif
+ 
+ #if BUILDFLAG(IS_OHOS)
+   // The pixmap is an OH_NativeBuffer, which Dawn imports through the
+@@ -292,6 +305,14 @@ void DawnOzoneImageRepresentation::EndAccess() {
+   }
+   wgpu::SharedTextureMemoryEndAccessState end_access_desc = {};
+   wgpu::SharedTextureMemoryVkImageLayoutEndState end_layout{};
++#if BUILDFLAG(IS_OHOS)
++  const int32_t expected_layout =
++      ozone_backing()->ohos_vk_image_layout() != VK_IMAGE_LAYOUT_UNDEFINED
++          ? ozone_backing()->ohos_vk_image_layout()
++          : VK_IMAGE_LAYOUT_GENERAL;
++  end_layout.oldLayout = expected_layout;
++  end_layout.newLayout = expected_layout;
++#endif
+   end_access_desc.nextInChain = &end_layout;
+ 
+   if (shared_texture_memory_.EndAccess(texture_, &end_access_desc) !=
+@@ -305,6 +326,11 @@ void DawnOzoneImageRepresentation::EndAccess() {
+   if (end_access_desc.initialized) {
+     SetCleared();
+   }
++#if BUILDFLAG(IS_OHOS)
++  if (end_layout.newLayout != VK_IMAGE_LAYOUT_UNDEFINED) {
++    ozone_backing()->SetOhosVkImageLayout(end_layout.newLayout);
++  }
++#endif
+ 
+   CHECK(end_access_desc.fenceCount == end_access_desc.signaledValueCount);
+ 
+diff --git a/gpu/command_buffer/service/shared_image/external_vk_image_backing.cc b/gpu/command_buffer/service/shared_image/external_vk_image_backing.cc
+index 71eb3a4..0346b0a 100644
+--- a/gpu/command_buffer/service/shared_image/external_vk_image_backing.cc
++++ b/gpu/command_buffer/service/shared_image/external_vk_image_backing.cc
+@@ -204,7 +204,7 @@ class OhosNativeBufferDawnRepresentation final : public DawnImageRepresentation
+       return nullptr;
+     }
+     wgpu::TextureDescriptor descriptor;
+-    descriptor.label = "OhosDecoderExternalTexture";
++    descriptor.label = "OhosRequireGeneralLayout";
+     descriptor.format = wgpu::TextureFormat::OpaqueYCbCrAndroid;
+     descriptor.usage = wgpu::TextureUsage::TextureBinding;
+     descriptor.dimension = wgpu::TextureDimension::e2D;
+diff --git a/gpu/command_buffer/service/shared_image/ozone_image_backing.cc b/gpu/command_buffer/service/shared_image/ozone_image_backing.cc
+index a1e2209..89d230b 100644
+--- a/gpu/command_buffer/service/shared_image/ozone_image_backing.cc
++++ b/gpu/command_buffer/service/shared_image/ozone_image_backing.cc
+@@ -545,6 +545,10 @@ OzoneImageBacking::OzoneImageBacking(
+                                     : (used_by_vulkan ? AccessStream::kVulkan
+                                                       : AccessStream::kWebGPU);
+   }
++#if BUILDFLAG(IS_OHOS)
++  // External decoder surfaces start in GENERAL layout without Vulkan metadata.
++  ohos_vk_image_layout_ = format().PrefersExternalSampler() ? 1 : 0;
++#endif
+ }
+ 
+ OzoneImageBacking::~OzoneImageBacking() {
+@@ -1024,7 +1028,12 @@ bool OzoneImageBacking::BeginAccess(bool readonly,
+ 
+   // If current stream is different than `last_write_stream_` then wait on that
+   // stream's `write_fence_`.
+-  if (!write_fence_.is_null() && last_write_stream_ != access_stream) {
++  if (!write_fence_.is_null() &&
++      (last_write_stream_ != access_stream
++#if BUILDFLAG(IS_OHOS)
++       || access_stream == AccessStream::kWebGPU
++#endif
++       )) {
+     DCHECK(external_write_fence_
+                .is_null());  // `external_write_fence_` should be null.
+     // For write access we expect new `write_fence_` so we can move the old
+@@ -1096,6 +1105,11 @@ void OzoneImageBacking::EndAccess(bool readonly,
+     // Export failure must never turn an unfinished read into early reuse.
+     ohos_native_video::Quarantine(pixmap_, context_state_);
+   }
++  if (access_stream == AccessStream::kGL ||
++      access_stream == AccessStream::kVulkan ||
++      access_stream == AccessStream::kOverlay) {
++    ohos_vk_image_layout_ = 1;  // VK_IMAGE_LAYOUT_GENERAL
++  }
+ #endif
+   // Track reads and writes if not being used for concurrent read/writes.
+   if (!usage().Has(SHARED_IMAGE_USAGE_CONCURRENT_READ_WRITE)) {
+diff --git a/gpu/command_buffer/service/shared_image/ozone_image_backing.h b/gpu/command_buffer/service/shared_image/ozone_image_backing.h
+index 6bbcd69..5d12248 100644
+--- a/gpu/command_buffer/service/shared_image/ozone_image_backing.h
++++ b/gpu/command_buffer/service/shared_image/ozone_image_backing.h
+@@ -146,6 +146,9 @@ class GPU_GLES2_EXPORT OzoneImageBacking final
+   void CancelBeginAccess(bool readonly,
+                          AccessStream access_stream,
+                          std::vector<gfx::GpuFenceHandle> unconsumed_fences);
++  int32_t ohos_vk_image_layout() const { return ohos_vk_image_layout_; }
++  void SetOhosVkImageLayout(int32_t layout) { ohos_vk_image_layout_ = layout; }
++  SharedContextState* context_state() const { return context_state_.get(); }
+ #endif
+ 
+   scoped_refptr<OzoneImageGLTexturesHolder> RetainGLTexturePerContextCache();
+@@ -189,6 +192,9 @@ class GPU_GLES2_EXPORT OzoneImageBacking final
+   gfx::GpuFenceHandle write_fence_;
+   base::flat_map<AccessStream, gfx::GpuFenceHandle> read_fences_;
+   AccessStream last_write_stream_;
++#if BUILDFLAG(IS_OHOS)
++  int32_t ohos_vk_image_layout_ = 0;
++#endif
+   scoped_refptr<SharedContextState> context_state_;
+   const GpuDriverBugWorkarounds workarounds_;
+   const bool imported_from_exo_ = false;
+diff --git a/gpu/command_buffer/service/shared_image/ozone_image_backing_factory.cc b/gpu/command_buffer/service/shared_image/ozone_image_backing_factory.cc
+index 5259dc1..4e41a5f 100644
+--- a/gpu/command_buffer/service/shared_image/ozone_image_backing_factory.cc
++++ b/gpu/command_buffer/service/shared_image/ozone_image_backing_factory.cc
+@@ -305,12 +305,22 @@ bool OzoneImageBackingFactory::IsSupported(
+   bool vulkan_gl_interop_format = false;
+   if (format == viz::SinglePlaneFormat::kRGBA_8888) {
+     vulkan_gl_interop_format = true;
++  } else if (format == viz::SinglePlaneFormat::kRGBX_8888) {
++    vulkan_gl_interop_format =
++        feature_info &&
++        (feature_info->IsWebGL2OrES3OrHigherContext() ||
++         feature_info->feature_flags().angle_rgbx_internal_format);
+   } else if (format == viz::SinglePlaneFormat::kBGRA_8888) {
+     vulkan_gl_interop_format =
+         feature_info &&
+         feature_info->feature_flags().ext_texture_format_bgra8888 &&
+         (!gl_write ||
+          feature_info->feature_flags().ext_render_buffer_format_bgra8888);
++  } else if (format == viz::SinglePlaneFormat::kRGBA_1010102) {
++    vulkan_gl_interop_format =
++        feature_info &&
++        (feature_info->IsWebGL2OrES3OrHigherContext() ||
++         (!gl_write && feature_info->feature_flags().chromium_image_ab30));
+   } else if (format == viz::SinglePlaneFormat::kRGBA_F16) {
+     vulkan_gl_interop_format =
+         feature_info &&
+@@ -330,6 +340,16 @@ bool OzoneImageBackingFactory::IsSupported(
+   const bool ohos_size_ok = !size.IsEmpty() && size.width() <= 8192 &&
+                             size.height() <= 8192 && ohos_pixel_bytes > 0 &&
+                             ohos_pixel_bytes <= ohos_max_bytes;
++  const bool ohos_webgpu = usage.HasAny(
++      SHARED_IMAGE_USAGE_WEBGPU_READ | SHARED_IMAGE_USAGE_WEBGPU_WRITE |
++      SHARED_IMAGE_USAGE_WEBGPU_SWAP_CHAIN_TEXTURE |
++      SHARED_IMAGE_USAGE_WEBGPU_STORAGE_TEXTURE);
++  if (format.is_single_plane() && ohos_webgpu &&
++      (usage.Has(SHARED_IMAGE_USAGE_WEBGPU_STORAGE_TEXTURE) || !ohos_size_ok ||
++       !pixel_data.empty() ||
++       (gmb_type != gfx::EMPTY_BUFFER && gmb_type != gfx::NATIVE_PIXMAP))) {
++    return false;
++  }
+   const bool vulkan_gl_interop =
+       gr_context_type == GrContextType::kVulkan &&
+       gmb_type == gfx::EMPTY_BUFFER &&
+@@ -342,9 +362,7 @@ bool OzoneImageBackingFactory::IsSupported(
+   if (format.is_single_plane() && !overlay_primary && !overlay_software_video &&
+       !vulkan_gl_interop &&
+       gr_context_type != GrContextType::kGraphiteDawn &&
+-      !usage.HasAny(SHARED_IMAGE_USAGE_WEBGPU_READ | SHARED_IMAGE_USAGE_WEBGPU_WRITE |
+-                      SHARED_IMAGE_USAGE_WEBGPU_SWAP_CHAIN_TEXTURE |
+-                      SHARED_IMAGE_USAGE_WEBGPU_STORAGE_TEXTURE)) {
++      !ohos_webgpu) {
+     return false;
+   }
+ #endif
+diff --git a/gpu/command_buffer/service/shared_image/shared_image_factory.cc b/gpu/command_buffer/service/shared_image/shared_image_factory.cc
+index 1543365..560fc7e 100644
+--- a/gpu/command_buffer/service/shared_image/shared_image_factory.cc
++++ b/gpu/command_buffer/service/shared_image/shared_image_factory.cc
+@@ -821,14 +821,24 @@ gpu::SharedImageCapabilities SharedImageFactory::MakeCapabilities() {
+       return true;
+     }();
+   }
++#endif
++#if BUILDFLAG(IS_OHOS)
++  shared_image_caps.supports_ohos_mappable_video_webgpu =
++      gr_context_type_ == GrContextType::kGL && !ui::IsOhosPhoneGpuChild() &&
++      !workarounds_.disable_webgpu_shared_images;
+ #endif
+   shared_image_caps.disable_webgpu_shared_images =
+       workarounds_.disable_webgpu_shared_images;
+ #if BUILDFLAG(ENABLE_VULKAN) && BUILDFLAG(IS_OHOS)
+-  // CPU-backed ExternalVk images still require the Raster conversion path.
+-  // Native decoder frames opt into WEBGPU_READ independently of this pool.
+   if (gr_context_type_ == GrContextType::kVulkan) {
+-    shared_image_caps.disable_webgpu_shared_images = true;
++    const bool native_buffer_interop =
++        context_state_ && context_state_->vk_context_provider() &&
++        ui::CanImportOhosVideoVulkan(
++            context_state_->vk_context_provider()->GetDeviceQueue()) &&
++        gl::GLFence::IsGpuFenceSupported();
++    if (!native_buffer_interop) {
++      shared_image_caps.disable_webgpu_shared_images = true;
++    }
+   }
+ #endif
+   if (context_state_) {
+diff --git a/gpu/ipc/common/shared_image_capabilities.mojom b/gpu/ipc/common/shared_image_capabilities.mojom
+index 520948f..2ecae08 100644
+--- a/gpu/ipc/common/shared_image_capabilities.mojom
++++ b/gpu/ipc/common/shared_image_capabilities.mojom
+@@ -16,6 +16,7 @@ struct SharedImageCapabilities {
+   bool supports_ohos_video_native_buffers;
+   bool supports_ohos_graphite_video_native_buffers;
+   bool supports_ohos_native_rgba_f16;
++  bool supports_ohos_mappable_video_webgpu;
+   bool supports_r16_shared_images;
+   bool supports_ycbcr_nv12_sampling;
+   bool supports_ycbcr_p010_sampling;
+diff --git a/gpu/ipc/common/shared_image_capabilities_mojom_traits.cc b/gpu/ipc/common/shared_image_capabilities_mojom_traits.cc
+index 983869a..4d7d01a 100644
+--- a/gpu/ipc/common/shared_image_capabilities_mojom_traits.cc
++++ b/gpu/ipc/common/shared_image_capabilities_mojom_traits.cc
+@@ -23,6 +23,8 @@ bool StructTraits<gpu::mojom::SharedImageCapabilitiesDataView,
+   out->supports_ohos_graphite_video_native_buffers =
+       data.supports_ohos_graphite_video_native_buffers();
+   out->supports_ohos_native_rgba_f16 = data.supports_ohos_native_rgba_f16();
++  out->supports_ohos_mappable_video_webgpu =
++      data.supports_ohos_mappable_video_webgpu();
+   out->supports_r16_shared_images = data.supports_r16_shared_images();
+   out->supports_ycbcr_nv12_sampling = data.supports_ycbcr_nv12_sampling();
+   out->supports_ycbcr_p010_sampling = data.supports_ycbcr_p010_sampling();
+diff --git a/gpu/ipc/common/shared_image_capabilities_mojom_traits.h b/gpu/ipc/common/shared_image_capabilities_mojom_traits.h
+index eb52dbd..b5942fe 100644
+--- a/gpu/ipc/common/shared_image_capabilities_mojom_traits.h
++++ b/gpu/ipc/common/shared_image_capabilities_mojom_traits.h
+@@ -47,6 +47,10 @@ struct GPU_IPC_COMMON_EXPORT StructTraits<
+       const gpu::SharedImageCapabilities& input) {
+     return input.supports_ohos_native_rgba_f16;
+   }
++  static bool supports_ohos_mappable_video_webgpu(
++      const gpu::SharedImageCapabilities& input) {
++    return input.supports_ohos_mappable_video_webgpu;
++  }
+   static bool supports_r16_shared_images(
+       const gpu::SharedImageCapabilities& input) {
+     return input.supports_r16_shared_images;
+diff --git a/media/gfx/mappable_shared_image_video_frame_pool.cc b/media/gfx/mappable_shared_image_video_frame_pool.cc
+index b38df27..be79f2e 100644
+--- a/media/gfx/mappable_shared_image_video_frame_pool.cc
++++ b/media/gfx/mappable_shared_image_video_frame_pool.cc
+@@ -1229,9 +1229,10 @@ MappableSharedImageVideoFramePool::PoolImpl::GetOrCreateFrameResource(
+   if (base::CommandLine::ForCurrentProcess()->HasSwitch(
+           switches::kEnableUnsafeWebGPU)
+ #if BUILDFLAG(IS_OHOS)
+-      // Phone Skia Vulkan can upload shared-memory video, but cannot also
+-      // expose these images to Dawn. Keep that optional usage off in this case.
+-      && !si_caps.disable_webgpu_shared_images
++      // Software CPU-backed video frames only use WebGPU SharedImages when
++      // multi-plane Ozone backing supports them (decoupled from single-plane
++      // Canvas/WebGL WebGPU zero-copy on Ganesh Vulkan).
++      && si_caps.supports_ohos_mappable_video_webgpu
+ #endif
+   ) {
+     // This SharedImage may be used for zero-copy import into WebGPU.

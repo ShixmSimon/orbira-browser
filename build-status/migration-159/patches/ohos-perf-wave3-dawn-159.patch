@@ -1,0 +1,39 @@
+diff --git a/src/dawn/native/vulkan/TextureVk.cpp b/src/dawn/native/vulkan/TextureVk.cpp
+index 1d4b8c5..27795c6 100644
+--- a/src/dawn/native/vulkan/TextureVk.cpp
++++ b/src/dawn/native/vulkan/TextureVk.cpp
+@@ -747,15 +747,7 @@ VkImageLayout VulkanImageLayout(const Format& format,
+             // The layout returned here is the one that will be used at bindgroup creation time.
+         case wgpu::TextureUsage::TextureBinding:
+         case kResolveAttachmentLoadingUsage:
+-#if defined(__OHOS__)
+-            if (format.format == wgpu::TextureFormat::OpaqueYCbCrAndroid) {
+-                // Native video is acquired/released in GENERAL. Use that same
+-                // layout for sampling AND descriptor writes so the eager queue
+-                // release already has the consumer's layout. EndAccess must not
+-                // need an extra submit after the client destroys its device.
+-                return VK_IMAGE_LAYOUT_GENERAL;
+-            }
+-#endif
++
+             // The sampled image can be used as a readonly depth/stencil attachment at the same
+             // time if it is a depth/stencil renderable format, so the image layout need to be
+             // VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL.
+@@ -1802,10 +1794,13 @@ MaybeError ImportedTextureBase::EndAccess(ExternalSemaphoreHandle* handle,
+     VkImageLayout currentLayout = GetCurrentLayout(GetDisjointVulkanAspects());
+     VkImageLayout targetLayout;
+ #if defined(__OHOS__)
+-    // OH_NativeBuffer consumers (Skia and EGL) share the allocation through
+-    // the foreign queue in GENERAL. Keep that layout when an import is
+-    // destroyed/recreated, rather than leaking a Dawn-specific optimal layout.
+-    targetLayout = VK_IMAGE_LAYOUT_GENERAL;
++    if (GetLabel() == "OhosRequireGeneralLayout") {
++        targetLayout = VK_IMAGE_LAYOUT_GENERAL;
++    } else if (currentLayout != VK_IMAGE_LAYOUT_UNDEFINED) {
++        targetLayout = currentLayout;
++    } else {
++        targetLayout = VK_IMAGE_LAYOUT_GENERAL;
++    }
+ #else
+     if (currentLayout != VK_IMAGE_LAYOUT_UNDEFINED) {
+         targetLayout = currentLayout;

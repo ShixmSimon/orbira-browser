@@ -1,0 +1,11 @@
+### third_party/blink/public/common/web_preferences/web_preferences.h
+@@ -5,10 +5,10 @@
+-#include <map>
++#include "base/containers/flat_map.h"
+@@ -29,7 +29,7 @@ using blink::mojom::EffectiveConnectionType;
+-typedef std::map<std::string, std::u16string> ScriptFontFamilyMap;
++typedef base::flat_map<std::string, std::u16string> ScriptFontFamilyMap;
+@@ -88,9 +88,6 @@ struct BLINK_COMMON_EXPORT WebPreferences {
+-  // If false then the values of allow_universal_access_from_file_urls and
+-  // allow_file_access_from_file_urls are disregarded.
+-  bool allow_file_access_from_workers = true;

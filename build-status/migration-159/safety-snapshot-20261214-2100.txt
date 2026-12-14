@@ -1,0 +1,3 @@
+=== 159 tree safety snapshot @ 2026-12-14 21:00:38 ===
+HEAD: ae6123d9913418135bb46a44cb8ceaea1f626601
+--- git status (short) ---

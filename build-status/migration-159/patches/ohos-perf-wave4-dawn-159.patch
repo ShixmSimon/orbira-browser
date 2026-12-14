@@ -1,0 +1,20 @@
+diff --git a/src/dawn/native/BUILD.gn b/src/dawn/native/BUILD.gn
+index 824ace6..0cff368 100644
+--- a/src/dawn/native/BUILD.gn
++++ b/src/dawn/native/BUILD.gn
+@@ -209,6 +209,15 @@ source_set("sources") {
+     "${dawn_root}/src/tint:tint_public_config",
+   ]
+ 
++  if (build_with_chromium && !is_debug && is_ohos) {
++    if (filter_include(configs,
++                       [ "//build/config/compiler:default_optimization" ]) !=
++        []) {
++      configs -= [ "//build/config/compiler:default_optimization" ]
++    }
++    configs += [ "//build/config/compiler:optimize_max" ]
++  }
++
+   # Enable -Wglobal-constructors here only, instead of in internal_config,
+   # because gtest and some other targets don't build with it.
+   if (is_clang) {

@@ -1,0 +1,40 @@
+### net/BUILD.gn
+@@ -337,6 +337,8 @@ component("net") {
++    "base/sockaddr_storage.cc",
++    "base/sockaddr_storage.h",
+@@ -1033,8 +1035,6 @@ component("net") {
+-    "socket/delayed_client_socket_factory.cc",
+-    "socket/delayed_client_socket_factory.h",
+@@ -1214,8 +1214,6 @@ component("net") {
+-    "url_request/isolated_http_network_session.cc",
+-    "url_request/isolated_http_network_session.h",
+@@ -1238,8 +1236,6 @@ component("net") {
+-    "url_request/url_request_http_transaction_factory_override.cc",
+-    "url_request/url_request_http_transaction_factory_override.h",
+@@ -1618,6 +1614,8 @@ component("net") {
++      "base/sockaddr_util_posix.cc",
++      "base/sockaddr_util_posix.h",
+@@ -1961,7 +1959,7 @@ component("net") {
+-  if (!is_debug && (!optimize_for_size || is_ohos)) {
++  if (!is_debug && !optimize_for_size) {
+@@ -2142,7 +2140,6 @@ source_set("net_public_deps") {
+-    "//net/base:sockaddr_util",
+@@ -3031,6 +3028,7 @@ target(_test_target_type, "net_unittests") {
++    "cert/ev_root_ca_metadata_unittest.cc",
+@@ -3106,7 +3104,6 @@ target(_test_target_type, "net_unittests") {
+-    "http/http_cache_util_unittest.cc",
+@@ -3238,7 +3235,6 @@ target(_test_target_type, "net_unittests") {
+-    "socket/delayed_client_socket_factory_unittest.cc",
+@@ -3316,7 +3312,6 @@ target(_test_target_type, "net_unittests") {
+-    "url_request/isolated_http_network_session_unittest.cc",
+@@ -3420,6 +3415,7 @@ target(_test_target_type, "net_unittests") {
++    "HttpNoVarySearchTest.AreEquivalentImplementationsMatch",
+@@ -3790,21 +3786,18 @@ target(_test_target_type, "net_unittests") {
+-  if (chrome_root_store_supported || is_fuchsia) {
+-    sources += [ "cert/ev_root_ca_metadata_unittest.cc" ]
+-    deps += [ "//net/data/ssl/chrome_root_store:gen_root_store_test_inc" ]
++  if (chrome_root_store_supported) {
++    sources += [ "cert/internal/trust_store_chrome_unittest.cc" ]
++    deps += [
++      "//base/version_info",
++      "//net/data/ssl/chrome_root_store:gen_root_store_test_inc",

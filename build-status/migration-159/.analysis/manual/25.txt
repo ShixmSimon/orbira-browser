@@ -1,0 +1,45 @@
+### third_party/blink/renderer/core/frame/local_frame.cc
+@@ -510,6 +510,10 @@ void LocalFrame::CreateView(const gfx::Size& viewport_size,
++  // FIXME: Not clear what the right thing for OOPI is here.
++  // Chromium 158 factored this block out into AttachViewToOwner() so the mojo
++  // handler can re-attach the view after a swap-in; call it instead of keeping
++  // a second copy here.
+@@ -1011,6 +1015,12 @@ void LocalFrame::PrintNavigationErrorMessage(const Frame& target_frame,
++void LocalFrame::PrintNavigationWarning(const String& message) {
++  console_->AddMessage(MakeGarbageCollected<ConsoleMessage>(
++      mojom::ConsoleMessageSource::kJavaScript,
++      mojom::ConsoleMessageLevel::kWarning, message));
++}
+@@ -2931,7 +2941,8 @@ void LocalFrame::SetAdEvidence(const FrameAdEvidence& ad_evidence) {
+-  return ad_tracker_ && ad_tracker_->IsAdScriptInStack();
++  return ad_tracker_ &&
++         ad_tracker_->IsAdScriptInStack(AdTracker::StackType::kTopOnly);
+@@ -2986,19 +2997,8 @@ void LocalFrame::ResumeSubresourceLoading() {
+-void LocalFrame::AddAdTaskTime(base::TimeDelta time) {
+-  unreported_ad_task_time_ += time;
+-}
+-  // Note: `ad_time` can occasionally exceed `time` in non-ad frames because
+-  // `AdTracker` measures all ad script execution in the frame (including tasks
+-  // on queues without a `FrameScheduler`, such as the shared main-thread input
+-  // queue), whereas `time` only includes tasks attributed to the frame's
+-  // `FrameScheduler`.
+-  base::TimeDelta ad_time =
+-      std::exchange(unreported_ad_task_time_, base::TimeDelta());
+-  Client()->DidChangeCpuTiming(time, IsAdFrame() ? time : ad_time);
++  Client()->DidChangeCpuTiming(time);
+@@ -3073,10 +3073,9 @@ mojom::blink::DevicePostureProvider* LocalFrame::GetDevicePostureProvider() {
+-    mojom::blink::UserActivationNotificationType notification_type,
+-    bool need_browser_verification) {
++    mojom::blink::UserActivationNotificationType notification_type) {
+-    frame->NotifyUserActivation(notification_type, need_browser_verification);
++    frame->NotifyUserActivation(notification_type);
+@@ -3093,15 +3092,10 @@ bool LocalFrame::ConsumeTransientUserActivation(
+-    mojom::blink::UserActivationNotificationType notification_type,
+-    bool need_browser_verification) {
+-  mojom::blink::UserActivationUpdateType update_type =
+-      need_browser_verification
+-          ? mojom::blink::UserActivationUpdateType::
+-                kNotifyActivationPendingBrowserVerification
+-          : mojom::blink::UserActivationUpdateType::kNotifyActivation;
+-  GetLocalFrameHostRemote().UpdateUserActivationState(update_type,
+-                                                      notification_type);

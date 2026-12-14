@@ -1,0 +1,45 @@
+### services/network/public/mojom/network_context.mojom
+@@ -224,11 +224,6 @@ interface TrustedURLLoaderHeaderClient {
+-  // Called when a URLLoader fails after resolving a remote endpoint, before
+-  // `URLLoaderClient::OnComplete()` is dispatched.
+-  OnLoaderFailedWithRemoteEndpoint(
+-      int32 request_id, IPEndPoint remote_endpoint);
+@@ -449,6 +444,9 @@ struct NetworkContextParams {
++  ProxyConfigWithAnnotation? initial_proxy_config;
++  pending_receiver<ProxyConfigClient>? proxy_config_client_receiver;
+@@ -457,8 +455,6 @@ struct NetworkContextParams {
+-  ProxyConfigWithAnnotation? initial_proxy_config;
+-  pending_receiver<ProxyConfigClient>? proxy_config_client_receiver;
+@@ -632,6 +628,15 @@ struct NetworkContextParams {
++  // Represents a net::handles::NetworkHandle.
++  // If != net::handles::kInvalidNetworkHandle (== -1), then the NetworkContext
++  // built out of this will own a URLRequestContext bound to that network (refer
++  // to net::UrlRequestContextBuilder::bindToNetwork documentation). This
++  // effectively means that URLLoaderFactories, returned by the NetworkContext
++  // created out of this, will perform all network request using only
++  // |bound_network|.
++  int64 bound_network = -1;
+@@ -1455,39 +1460,6 @@ interface NetworkContext {
+-  // Applies network delay at the socket layer. Unlike SetNetworkConditions
+-  // (which throttles at the URLLoader level), this creates or updates an
+-  // isolated throttling session for a specific throttling profile (DevTools
+-  // session). Requests carrying this throttling_profile_id will use an isolated
+-  // HttpNetworkSession with socket-level delay instead of the primary session.
+-  //
+-  // `latency` is the simulated round-trip time applied at the socket layer.
+-  // Unlike the legacy NetworkConditions latency (a one-time delay injected
+-  // before response delivery), socket RTT compounds across every network
+-  // round trip: TCP handshake, TLS negotiation, and each HTTP request/
+-  // response exchange all pay it, as on a real link.
+-  //
+-  // Throughputs are in bytes per second; values <= 0 mean that direction is
+-  // unconstrained. Calls with invalid values (negative or infinite latency,
+-  // non-finite throughput) are ignored, leaving existing conditions
+-  // unchanged.
+-  //
+-  // A request uses the conditions in effect when it started, for its whole
+-  // lifetime: calling this again (or ClearSocketLayerNetworkConditions)
+-  // affects only requests started afterwards; in-flight requests finish
+-  // under their captured conditions.
+-  SetSocketLayerNetworkConditions(
+-      mojo_base.mojom.UnguessableToken throttling_profile_id,

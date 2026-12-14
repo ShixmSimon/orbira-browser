@@ -1,0 +1,14 @@
+### chrome/browser/net/proxy_config_monitor.cc
+@@ -128,21 +128,15 @@ void ProxyConfigMonitor::AddToNetworkContextParams(
+-  CHECK(BrowserThread::CurrentlyOn(BrowserThread::UI) ||
+-            !BrowserThread::IsThreadInitialized(BrowserThread::UI),
+-        base::NotFatalUntil::M162);
++  DCHECK(BrowserThread::CurrentlyOn(BrowserThread::UI) ||
++         !BrowserThread::IsThreadInitialized(BrowserThread::UI));
+-      // Intentionally check `config.has_pac_url()` rather than
+-      // `config.HasAutomaticSettings()`. On Windows, WPAD auto-detection
+-      // (`config.auto_detect()`) is enabled by default in OS settings even when
+-      // no proxy exists on the network, which would otherwise cause almost all
+-      // Windows connections to report a proxy as configured.
+-      return !config.proxy_rules().empty() || config.has_pac_url() ||
++      return !config.proxy_rules().empty() || config.HasAutomaticSettings() ||

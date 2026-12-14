@@ -1,0 +1,6 @@
+### net/http/http_auth_controller.cc
+@@ -233,7 +233,6 @@ int HttpAuthController::HandleAuthChallenge(
+-  has_handled_challenge_ = true;
+@@ -688,7 +687,7 @@ void HttpAuthController::TakeAuthInfo(std::optional<AuthChallengeInfo>* other) {
+-  return disabled_schemes_.contains(scheme);
++  return disabled_schemes_.find(scheme) != disabled_schemes_.end();

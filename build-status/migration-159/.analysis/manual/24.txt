@@ -1,0 +1,45 @@
+### third_party/blink/renderer/core/exported/web_view_impl.cc
+@@ -133,9 +133,7 @@
+-#include "third_party/blink/renderer/core/geometry/dom_rect.h"
+-#include "third_party/blink/renderer/core/html/html_image_element.h"
+@@ -196,7 +194,6 @@
+-#include "ui/gfx/geometry/rect_f.h"
+@@ -268,6 +265,52 @@ class EmptyEventListener final : public NativeEventListener {
++typedef void (*SetFontFamilyWrapper)(blink::WebSettings*,
++                                     const std::u16string&,
++                                     UScriptCode);
++void SetStandardFontFamilyWrapper(WebSettings* settings,
++                                  const std::u16string& font,
++                                  UScriptCode script) {
++  settings->SetStandardFontFamily(WebString::FromUtf16(font), script);
++}
++void SetFixedFontFamilyWrapper(WebSettings* settings,
++                               const std::u16string& font,
++                               UScriptCode script) {
++  settings->SetFixedFontFamily(WebString::FromUtf16(font), script);
++}
++void SetSerifFontFamilyWrapper(WebSettings* settings,
++                               const std::u16string& font,
++                               UScriptCode script) {
++  settings->SetSerifFontFamily(WebString::FromUtf16(font), script);
++}
++void SetSansSerifFontFamilyWrapper(WebSettings* settings,
++                                   const std::u16string& font,
++                                   UScriptCode script) {
++  settings->SetSansSerifFontFamily(WebString::FromUtf16(font), script);
++}
++void SetCursiveFontFamilyWrapper(WebSettings* settings,
++                                 const std::u16string& font,
++                                 UScriptCode script) {
++  settings->SetCursiveFontFamily(WebString::FromUtf16(font), script);
++}
++void SetFantasyFontFamilyWrapper(WebSettings* settings,
++                                 const std::u16string& font,
++                                 UScriptCode script) {
++  settings->SetFantasyFontFamily(WebString::FromUtf16(font), script);
++}
++void SetMathFontFamilyWrapper(WebSettings* settings,
++                              const std::u16string& font,
++                              UScriptCode script) {
++  settings->SetMathFontFamily(WebString::FromUtf16(font), script);
++}

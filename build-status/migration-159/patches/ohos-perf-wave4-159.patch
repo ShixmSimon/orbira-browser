@@ -1,0 +1,98 @@
+diff --git a/gpu/command_buffer/service/BUILD.gn b/gpu/command_buffer/service/BUILD.gn
+index 4076c38..ba4a91b 100644
+--- a/gpu/command_buffer/service/BUILD.gn
++++ b/gpu/command_buffer/service/BUILD.gn
+@@ -90,8 +90,8 @@ source_set("service_sources") {
+     "//ui/gl",
+   ]
+ 
+-  if (is_android && !is_debug) {
+-    # On Android optimize more since this component can be a bottleneck.
++  if ((is_android || is_ohos) && !is_debug) {
++    # On Android/OHOS optimize more since this component can be a bottleneck.
+     configs -= [ "//build/config/compiler:default_optimization" ]
+     configs += [ "//build/config/compiler:optimize_max" ]
+   }
+@@ -575,6 +575,11 @@ target(link_target_type, "gles2_sources") {
+     }
+   }
+ 
++  if (is_ohos && !is_debug) {
++    configs -= [ "//build/config/compiler:default_optimization" ]
++    configs += [ "//build/config/compiler:optimize_max" ]
++  }
++
+   if (is_android) {
+     if (!is_debug) {
+       # On Android optimize more since this component can be a bottleneck.
+diff --git a/media/base/BUILD.gn b/media/base/BUILD.gn
+index 64956f9..86cdd72 100644
+--- a/media/base/BUILD.gn
++++ b/media/base/BUILD.gn
+@@ -442,6 +442,11 @@ source_set("base") {
+     "//media:subcomponent_config",
+   ]
+ 
++  if (!is_debug && is_ohos) {
++    configs -= [ "//build/config/compiler:default_optimization" ]
++    configs += [ "//build/config/compiler:optimize_max" ]
++  }
++
+   if (media_use_ffmpeg) {
+     deps += [
+       "//third_party/ffmpeg",
+diff --git a/net/BUILD.gn b/net/BUILD.gn
+index 2451aa6..5790594 100644
+--- a/net/BUILD.gn
++++ b/net/BUILD.gn
+@@ -1961,7 +1961,7 @@ component("net") {
+     ]
+   }
+ 
+-  if (!is_debug && !optimize_for_size) {
++  if (!is_debug && (!optimize_for_size || is_ohos)) {
+     configs -= [ "//build/config/compiler:default_optimization" ]
+     configs += [ "//build/config/compiler:optimize_max" ]
+   }
+diff --git a/third_party/blink/renderer/core/core.gni b/third_party/blink/renderer/core/core.gni
+index 9a287cb..df9d9c7 100644
+--- a/third_party/blink/renderer/core/core.gni
++++ b/third_party/blink/renderer/core/core.gni
+@@ -21,7 +21,7 @@ core_config_remove = []
+ # over size on all platforms.
+ # TODO(crbug.com/1125115): It's unclear if the perf vs size win here is a good
+ # trade-off for Android. Investigate that.
+-if (!is_debug && !optimize_for_size) {
++if (!is_debug && (!optimize_for_size || is_ohos)) {
+   core_config_remove += [ "//build/config/compiler:default_optimization" ]
+   core_config_add += [ "//build/config/compiler:optimize_max" ]
+ }
+diff --git a/third_party/blink/renderer/platform/BUILD.gn b/third_party/blink/renderer/platform/BUILD.gn
+index 48b16d9..94ad8dd 100644
+--- a/third_party/blink/renderer/platform/BUILD.gn
++++ b/third_party/blink/renderer/platform/BUILD.gn
+@@ -2037,7 +2037,7 @@ component("platform") {
+     ]
+   }
+ 
+-  if (!is_debug && !optimize_for_size) {
++  if (!is_debug && (!optimize_for_size || is_ohos)) {
+     configs -= [ "//build/config/compiler:default_optimization" ]
+     configs += [ "//build/config/compiler:optimize_max" ]
+   }
+diff --git a/third_party/blink/renderer/platform/wtf/BUILD.gn b/third_party/blink/renderer/platform/wtf/BUILD.gn
+index 3380598..6f9a521 100644
+--- a/third_party/blink/renderer/platform/wtf/BUILD.gn
++++ b/third_party/blink/renderer/platform/wtf/BUILD.gn
+@@ -303,6 +303,11 @@ component("wtf") {
+     configs -= [ "//build/config/compiler:afdo_optimize_size" ]
+   }
+ 
++  if (!is_debug && is_ohos) {
++    configs -= [ "//build/config/compiler:default_optimization" ]
++    configs += [ "//build/config/compiler:optimize_max" ]
++  }
++
+   configs -= [ "//build/config/compiler:default_symbols" ]
+   configs += blink_symbols_config
+ }

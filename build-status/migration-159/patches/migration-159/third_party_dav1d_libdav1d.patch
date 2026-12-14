@@ -1,0 +1,51 @@
+diff --git a/src/thread_task.c b/src/thread_task.c
+index d705d953f6eb34f8f813d102cdebcbcf9b4ddffa..25e1ee564315aa95bdf1695540043e90cf207b10 100644
+--- a/src/thread_task.c
++++ b/src/thread_task.c
+@@ -32,6 +32,36 @@
+ #include "src/thread_task.h"
+ #include "src/fg_apply.h"
+ 
++#if defined(__OHOS__) || defined(OS_OHOS)
++#include <dlfcn.h>
++#include <pthread.h>
++#include <string.h>
++
++typedef int (*dav1d_ohos_set_qos_fn)(int);
++static pthread_once_t dav1d_ohos_qos_once = PTHREAD_ONCE_INIT;
++static dav1d_ohos_set_qos_fn dav1d_ohos_set_qos = NULL;
++
++static void dav1d_ohos_resolve_qos(void) {
++    void *handle = dlopen("libqos.so", RTLD_LAZY | RTLD_LOCAL);
++    if (!handle) {
++        handle = dlopen("libqos.z.so", RTLD_LAZY | RTLD_LOCAL);
++    }
++    if (handle) {
++        void *sym = dlsym(handle, "OH_QoS_SetThreadQoS");
++        if (sym) {
++            memcpy(&dav1d_ohos_set_qos, &sym, sizeof(dav1d_ohos_set_qos));
++        }
++    }
++}
++
++static void dav1d_ohos_apply_worker_qos(void) {
++    pthread_once(&dav1d_ohos_qos_once, dav1d_ohos_resolve_qos);
++    if (dav1d_ohos_set_qos) {
++        dav1d_ohos_set_qos(5); /* QOS_USER_INTERACTIVE */
++    }
++}
++#endif
++
+ // This function resets the cur pointer to the first frame theoretically
+ // executable after a task completed (ie. each time we update some progress or
+ // insert some tasks in the queue).
+@@ -559,6 +589,9 @@ void *dav1d_worker_task(void *data) {
+     struct TaskThreadData *const ttd = tc->task_thread.ttd;
+ 
+     dav1d_set_thread_name("dav1d-worker");
++#if defined(__OHOS__) || defined(OS_OHOS)
++    dav1d_ohos_apply_worker_qos();
++#endif
+ 
+     pthread_mutex_lock(&ttd->lock);
+     for (;;) {

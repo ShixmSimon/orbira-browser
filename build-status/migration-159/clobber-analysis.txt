@@ -1,0 +1,28 @@
+FILE                                                                                 OURS   TREE   BASE    CONFL     OADD DEL+ADD
+----                                                                                 ----   ----   ----    -----     ---- -------
+chrome/browser/BUILD.gn                                                              5742   5745   5742        0      0/0
+chrome/browser/file_select_helper.cc                                                 1027   1053   1045        0    21/39
+chrome/browser/net/profile_network_context_service.cc                                1705   1700   1703        0      3/1
+chrome/browser/net/proxy_config_monitor.cc                                            203    209    209        0      3/9
+chrome/browser/prefs/browser_prefs.cc                                                3094   3285   3182        4   30/118
+chrome/browser/renderer_preferences_util.cc                                           281    275    276        0    17/12
+chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc     1602   1659   1614        4    58/70
+chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.h       279    272    271        0      8/0
+content/browser/renderer_host/render_widget_host_view_aura.cc                        4132   4209   4173        0   98/139
+net/BUILD.gn                                                                         4596   4604   4596        0      0/0
+net/http/http_auth_cache.h                                                            310    310    310        0      0/0
+net/http/http_auth_controller.cc                                                      717    718    717        0      0/0
+net/http/http_auth_controller.h                                                       292    300    292        0      0/0
+net/proxy_resolution/proxy_config_service.cc                                          152    152    152        0      0/0
+net/socket/socks5_client_socket.cc                                                    565    565    565        0      0/0
+net/socket/socks5_client_socket.h                                                     172    172    172        0      0/0
+net/socket/socks_connect_job.cc                                                       230    230    230        0      0/0
+services/network/network_context.cc                                                  4420   4889   4409        0    76/65
+services/network/public/mojom/network_context.mojom                                  2026   2055   2025        0      3/2
+third_party/blink/common/web_preferences/web_preferences_mojom_traits.cc              267    267    267        0      0/0
+third_party/blink/public/common/web_preferences/web_preferences.h                     520    523    520        0      2/2
+third_party/blink/public/common/web_preferences/web_preferences_mojom_traits.h        877    876    876        0      9/8
+third_party/blink/public/mojom/webpreferences/web_preferences.mojom                   552    552    552        0      0/0
+third_party/blink/renderer/core/exported/web_view_impl.cc                            4527   4583   4590        2    34/97
+third_party/blink/renderer/core/frame/local_frame.cc                                 4621   4615   4617        0      4/0
+third_party/blink/renderer/core/page/page.cc                                         1634   1642   1634        0      0/0

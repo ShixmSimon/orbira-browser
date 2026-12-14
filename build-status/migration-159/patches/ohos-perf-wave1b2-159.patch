@@ -1,0 +1,153 @@
+diff --git a/content/renderer/render_thread_impl.cc b/content/renderer/render_thread_impl.cc
+index 000000000000..111111111111 100644
+--- a/content/renderer/render_thread_impl.cc
++++ b/content/renderer/render_thread_impl.cc
+@@ -164,8 +164,9 @@
+ #include "third_party/blink/public/web/web_user_level_memory_pressure_signal_generator.h"
+ #include "third_party/blink/public/web/web_v8_features.h"
+ #include "third_party/blink/public/web/web_view.h"
+ #if BUILDFLAG(IS_OHOS)
++#include <dlfcn.h>
+ #include "third_party/blink/renderer/platform/fonts/ohos/font_cache_ohos.h"
+ #endif
+ #include "third_party/perfetto/include/perfetto/tracing/track.h"
+ #include "third_party/perfetto/include/perfetto/tracing/track_event_args.h"
+@@ -673,6 +674,23 @@ void RenderThreadImpl::Init() {
+   base::DiscardableMemoryAllocator::SetInstance(
+       discardable_memory_allocator_.get());
+ #endif
+ 
++#if BUILDFLAG(IS_OHOS)
++  if (auto* child = ChildProcess::current(); child && child->io_task_runner()) {
++    child->io_task_runner()->PostTask(FROM_HERE, base::BindOnce([]() {
++      void* handle = dlopen("libqos.so", RTLD_LAZY | RTLD_LOCAL);
++      if (!handle) {
++        handle = dlopen("libqos.z.so", RTLD_LAZY | RTLD_LOCAL);
++      }
++      if (handle) {
++        using SetFn = int (*)(int);
++        if (auto set_fn = reinterpret_cast<SetFn>(
++                dlsym(handle, "OH_QoS_SetThreadQoS"))) {
++          set_fn(5);  // QOS_USER_INTERACTIVE
++        }
++      }
++    }));
++  }
++#endif
+ #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS)
+   ChildProcess::current()->SetIOThreadType(base::ThreadType::kPresentation);
+diff --git a/gpu/command_buffer/service/shared_image/shared_image_factory.cc b/gpu/command_buffer/service/shared_image/shared_image_factory.cc
+index 000000000000..111111111111 100644
+--- a/gpu/command_buffer/service/shared_image/shared_image_factory.cc
++++ b/gpu/command_buffer/service/shared_image/shared_image_factory.cc
+@@ -430,19 +430,25 @@ SharedImageFactory::SharedImageFactory(
+           ui::CanImportOhosVideoVulkan(
+               context_state_->vk_context_provider()->GetDeviceQueue()) &&
+           gl::GLFence::IsGpuFenceSupported();
+-      LOG(WARNING) << "OHOS Vulkan SharedImage bridge enabled; "
+-                   << "external_object_interop="
+-                   << context_state_->support_vulkan_external_object()
+-                   << " native_buffer_interop=" << native_buffer_interop
+-                   << "; external_vk_webgpu_gl_interop=0";
++      [[maybe_unused]] static const bool logged_vulkan_bridge = [&] {
++        LOG(WARNING) << "OHOS Vulkan SharedImage bridge enabled; "
++                     << "external_object_interop="
++                     << context_state_->support_vulkan_external_object()
++                     << " native_buffer_interop=" << native_buffer_interop
++                     << "; external_vk_webgpu_gl_interop=0";
++        return true;
++      }();
+     }
+ #if BUILDFLAG(SKIA_USE_DAWN)
+     else {
+-      LOG(WARNING) << "OHOS Graphite Dawn SharedImage bridge enabled; "
+-                   << "video_native_buffers="
+-                   << SupportsOhosGraphiteVideo(context_state_.get());
++      [[maybe_unused]] static const bool logged_graphite_bridge = [&] {
++        LOG(WARNING) << "OHOS Graphite Dawn SharedImage bridge enabled; "
++                     << "video_native_buffers="
++                     << SupportsOhosGraphiteVideo(context_state_.get());
++        return true;
++      }();
+     }
+ #endif
+   }
+ #endif
+ #endif  // BUILDFLAG(IS_OZONE)
+@@ -808,9 +814,12 @@ gpu::SharedImageCapabilities SharedImageFactory::MakeCapabilities() {
+   if (context_state_ && context_state_->IsGraphiteDawnVulkan()) {
+     shared_image_caps.supports_r16_shared_images =
+         context_state_->dawn_context_provider()->SupportsFeature(
+             wgpu::FeatureName::Unorm16TextureFormats);
+-    LOG(WARNING) << "OHOS Graphite: R16 video upload="
+-                 << shared_image_caps.supports_r16_shared_images;
++    [[maybe_unused]] static const bool logged_graphite_r16 = [&] {
++      LOG(WARNING) << "OHOS Graphite: R16 video upload="
++                   << shared_image_caps.supports_r16_shared_images;
++      return true;
++    }();
+   }
+ #endif
+   shared_image_caps.disable_webgpu_shared_images =
+@@ -869,9 +878,12 @@ gpu::SharedImageCapabilities SharedImageFactory::MakeCapabilities() {
+     shared_image_caps.supports_r16_shared_images =
+         context_state_->gr_context() &&
+         context_state_->gr_context()->colorTypeSupportedAsImage(
+             kA16_unorm_SkColorType);
+-    LOG(WARNING) << "OHOS phone Vulkan: R16 video upload="
+-                 << shared_image_caps.supports_r16_shared_images;
++    [[maybe_unused]] static const bool logged_phone_vulkan_r16 = [&] {
++      LOG(WARNING) << "OHOS phone Vulkan: R16 video upload="
++                   << shared_image_caps.supports_r16_shared_images;
++      return true;
++    }();
+   }
+ #endif
+ 
+diff --git a/gpu/ipc/service/webgpu_command_buffer_stub.cc b/gpu/ipc/service/webgpu_command_buffer_stub.cc
+index 000000000000..111111111111 100644
+--- a/gpu/ipc/service/webgpu_command_buffer_stub.cc
++++ b/gpu/ipc/service/webgpu_command_buffer_stub.cc
+@@ -77,10 +77,13 @@ gpu::ContextResult WebGPUCommandBufferStub::Initialize(
+   GpuChannelManager* manager = channel_->gpu_channel_manager();
+   DCHECK(manager);
+ 
+ #if BUILDFLAG(IS_OHOS)
+-  LOG(WARNING) << "OHOS WebGPU context: starting, GL implementation="
+-               << static_cast<int>(gl::GetGLImplementation());
++  [[maybe_unused]] static const bool logged_webgpu_start = [] {
++    LOG(WARNING) << "OHOS WebGPU context: starting, GL implementation="
++                 << static_cast<int>(gl::GetGLImplementation());
++    return true;
++  }();
+ #endif
+ 
+   ContextResult result;
+   scoped_refptr<SharedContextState> shared_context_state =
+@@ -113,10 +116,10 @@ gpu::ContextResult WebGPUCommandBufferStub::Initialize(
+           sequence_id_, CommandBufferNamespace::GPU_IO, command_buffer_id_);
+ 
+   result = decoder->Initialize(manager->gpu_feature_info());
+ #if BUILDFLAG(IS_OHOS)
+-  LOG(WARNING) << "OHOS WebGPU context: decoder result="
+-               << static_cast<int>(result);
++  LOG_IF(WARNING, result != gpu::ContextResult::kSuccess)
++      << "OHOS WebGPU context: decoder result=" << static_cast<int>(result);
+ #endif
+   if (result != gpu::ContextResult::kSuccess) {
+     DLOG(ERROR) << "Failed to initialize decoder.";
+     return result;
+@@ -142,9 +145,12 @@ gpu::ContextResult WebGPUCommandBufferStub::Initialize(
+     manager->delegate()->DidCreateOffscreenContext(active_url_.url());
+ 
+   manager->delegate()->DidCreateContextSuccessfully();
+ #if BUILDFLAG(IS_OHOS)
+-  LOG(WARNING) << "OHOS WebGPU context: service initialized";
++  [[maybe_unused]] static const bool logged_webgpu_init = [] {
++    LOG(WARNING) << "OHOS WebGPU context: service initialized";
++    return true;
++  }();
+ #endif
+   initialized_ = true;
+   return gpu::ContextResult::kSuccess;
+ #endif  // BUILDFLAG(IS_FUCHSIA)

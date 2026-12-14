@@ -1,0 +1,24 @@
+### chrome/browser/net/profile_network_context_service.cc
+@@ -37,6 +37,7 @@
++#include "chrome/browser/browser_features.h"
+@@ -82,9 +83,9 @@
++#include "content/public/browser/reduce_accept_language_utils.h"
+-#include "content/public/common/content_features.h"
+@@ -272,6 +273,7 @@ void UpdateAntiAbuseSettings(Profile* profile) {
++    case ContentSettingsType::TOP_LEVEL_STORAGE_ACCESS:
+@@ -308,7 +310,8 @@ void UpdateCookieSettings(Profile* profile, ContentSettingsType type) {
+-    if (type == ContentSettingsType::STORAGE_ACCESS) {
++    if (type == ContentSettingsType::STORAGE_ACCESS ||
++        type == ContentSettingsType::TOP_LEVEL_STORAGE_ACCESS) {
+@@ -714,10 +717,11 @@ void ProfileNetworkContextService::OnThirdPartyCookieBlockingChanged(
+-  return ComputeAcceptLanguageFromPref(language::GetLanguagesWithMaxCount(
+-      profile_->IsOffTheRecord()
+-          ? language::GetIncognitoLanguageList(pref_accept_language_.GetValue())
+-          : pref_accept_language_.GetValue()));
++  return ComputeAcceptLanguageFromPref(
++      content::ReduceAcceptLanguageUtils::GetLanguagesWithMaxCount(
++          profile_->IsOffTheRecord() ? language::GetIncognitoLanguageList(
++                                           pref_accept_language_.GetValue())
++                                     : pref_accept_language_.GetValue()));
+@@ -748,6 +752,7 @@ void ProfileNetworkContextService::UpdateCTPolicy() {
++  std::vector<network::mojom::NetworkContext*> contexts;

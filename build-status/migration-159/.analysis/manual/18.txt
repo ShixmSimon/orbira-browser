@@ -1,0 +1,45 @@
+### services/network/network_context.cc
+@@ -5,7 +5,6 @@
+-#include <cmath>
+@@ -21,7 +20,6 @@
+-#include "base/containers/adapters.h"
+@@ -35,11 +33,9 @@
+-#include "base/numerics/safe_conversions.h"
+-#include "base/strings/string_split.h"
+@@ -72,6 +68,8 @@
++// Needed by the restored GetProxySettings implementation (kNetInfoProxySettings
++// / kNetInfoBadProxies); our 157-based copy had dropped this method entirely.
+@@ -108,25 +106,20 @@
+-#include "net/http/no_vary_search_cache_storage_file_operations.h"
+-#include "net/shared_dictionary/shared_dictionary_network_transaction_factory.h"
+-#include "net/socket/delayed_client_socket_factory.h"
+-#include "net/url_request/isolated_http_network_session.h"
+-#include "net/url_request/url_request_http_transaction_factory_override.h"
+@@ -174,6 +167,10 @@
++// Restored with the 158 mojom interface: these backing types are needed by the
++// GetRestrictedDeviceBoundSessionManager / GetProxySettings implementations.
++#include "base/values.h"
++#include "services/network/restricted_device_bound_session_manager_impl.h"
+@@ -181,7 +178,6 @@
+-#include "services/network/throttling/throttling_network_interceptor.h"
+@@ -200,7 +196,6 @@
+-#include "services/network/restricted_device_bound_session_manager_impl.h"
+@@ -248,70 +243,6 @@ namespace network {
+-// Validates and normalizes `rules_str` from `kDnsHostMappingExperimentRules`.
+-// Only comma-separated `MAP <source_host> <target_host>` clauses where both
+-// hosts canonicalize to compliant, non-IP, non-localhost hostnames within the
+-// `google.com` registrable domain (without wildcards, ports, or trailing dots)
+-// are accepted. Fails closed (`std::nullopt`) if `rules_str` is empty or if any
+-// clause is malformed or out of scope.
+-std::optional<std::string> ValidateAndNormalizeExperimentHostMappingRules(
+-    std::string_view rules_str) {
+-  std::string_view trimmed =
+-      base::TrimWhitespaceASCII(rules_str, base::TRIM_ALL);
+-  if (trimmed.empty()) {
+-    return std::nullopt;
+-  }
+-  auto canonicalize_and_validate_host =
+-      [](std::string_view raw_host) -> std::optional<std::string> {
+-    if (raw_host.empty() ||
+-        raw_host.find_first_of("*?\\:[]") != std::string_view::npos) {
+-      return std::nullopt;

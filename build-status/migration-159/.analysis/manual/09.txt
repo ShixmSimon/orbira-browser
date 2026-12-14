@@ -1,0 +1,40 @@
+### content/browser/renderer_host/render_widget_host_view_aura.cc
+@@ -23,8 +23,8 @@
++#include "base/memory/weak_auto_reset.h"
+-#include "base/not_fatal_until.h"
+@@ -63,7 +63,6 @@
+-#include "content/public/common/content_features.h"
+@@ -126,6 +125,7 @@
++#include "base/strings/utf_string_conversions.h"
+@@ -179,9 +179,6 @@ DEFINE_UI_CLASS_PROPERTY_KEY(InputScope,
+-BASE_FEATURE(kPreventReentrantInternalSetBounds,
+-             base::FEATURE_DISABLED_BY_DEFAULT);
+@@ -190,6 +187,8 @@ namespace {
++BASE_FEATURE(kDeduplicateSetInputScope, base::FEATURE_ENABLED_BY_DEFAULT);
+@@ -419,42 +418,12 @@ void RenderWidgetHostViewAura::InitAsChild(gfx::NativeView parent_view) {
+-  // Adding the window to a root window can run a nested message loop
+-  // (UpdateLegacyWin() on Windows) in which this view is destroyed, and so can
+-  // SetInputScope() below. Don't delete it until this returns, but stop using
+-  // it once it is destroyed.
+-  ScopedInputDispatchPin pin(this);
+-  if (destroy_pending()) {
+-    return;
+-  }
+-  aura::Window* root = window_->GetRootWindow();
+-  if (!root && base::FeatureList::IsEnabled(
+-                   features::kPopulateUnattachedAuraScreenInfo)) {
+-    // If `parent_view` is not attached to a root window, `AddedToRootWindow()`
+-    // was not called by `AddChild()`. Populate `screen_infos_` directly now
+-    // (falling back to the display for new windows for better ChromeOS support,
+-    // matching `RenderWidgetHostViewMac` constructor behavior) without calling
+-    // `UpdateScreenInfo()`, which would trigger `SynchronizeVisualProperties()`
+-    // for a detached/hidden view.
+-    //
+-    // TODO(b/573268718): The client should ideally pass in the target display.
+-    // In multi-window setups with different device scale factors, attaching on
+-    // an external display with a different DSF will trigger a full visual
+-    // properties update.
+-    if (auto* screen = display::Screen::Get()) {
+-      const display::Display display = screen->GetDisplayForNewWindows();
+-      screen_infos_ = screen->GetScreenInfosNearestDisplay(display.id());
+-    } else {

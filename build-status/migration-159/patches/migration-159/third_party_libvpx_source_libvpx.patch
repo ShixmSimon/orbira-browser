@@ -1,0 +1,51 @@
+diff --git a/vpx_util/vpx_thread.c b/vpx_util/vpx_thread.c
+index fe703c2dca385672a42a679598761ade9f7b5ab6..24d76c29db48f03acddc35874167f0597ecc5f12 100644
+--- a/vpx_util/vpx_thread.c
++++ b/vpx_util/vpx_thread.c
+@@ -27,6 +27,36 @@
+ 
+ #if CONFIG_MULTITHREAD
+ 
++#if defined(__OHOS__) || defined(OS_OHOS)
++#include <dlfcn.h>
++#include <pthread.h>
++#include <string.h>
++
++typedef int (*vpx_ohos_set_qos_fn)(int);
++static pthread_once_t vpx_ohos_qos_once = PTHREAD_ONCE_INIT;
++static vpx_ohos_set_qos_fn vpx_ohos_set_qos = NULL;
++
++static void vpx_ohos_resolve_qos(void) {
++    void *handle = dlopen("libqos.so", RTLD_LAZY | RTLD_LOCAL);
++    if (!handle) {
++        handle = dlopen("libqos.z.so", RTLD_LAZY | RTLD_LOCAL);
++    }
++    if (handle) {
++        void *sym = dlsym(handle, "OH_QoS_SetThreadQoS");
++        if (sym) {
++            memcpy(&vpx_ohos_set_qos, &sym, sizeof(vpx_ohos_set_qos));
++        }
++    }
++}
++
++static void vpx_ohos_apply_worker_qos(void) {
++    pthread_once(&vpx_ohos_qos_once, vpx_ohos_resolve_qos);
++    if (vpx_ohos_set_qos) {
++        vpx_ohos_set_qos(5); /* QOS_USER_INTERACTIVE */
++    }
++}
++#endif
++
+ struct VPxWorkerImpl {
+   pthread_mutex_t mutex_;
+   pthread_cond_t condition_;
+@@ -39,6 +69,9 @@ static void execute(VPxWorker *const worker);  // Forward declaration.
+ 
+ static THREADFN thread_loop(void *ptr) {
+   VPxWorker *const worker = (VPxWorker *)ptr;
++#if defined(__OHOS__) || defined(OS_OHOS)
++  vpx_ohos_apply_worker_qos();
++#endif
+ #ifdef HAVE_PTHREAD_SETNAME_NP
+ #ifdef __APPLE__
+   if (worker->thread_name != NULL) {

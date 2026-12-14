@@ -1,0 +1,65 @@
+diff --git a/chrome/browser/enterprise/connectors/device_trust/device_trust_connector_service_factory.cc b/chrome/browser/enterprise/connectors/device_trust/device_trust_connector_service_factory.cc
+index 0c77a5fac51a366aa16085ec96ff32933cc219a0..79421bbad793ac746bb0456fe9ddc7fae6d5d3fc 100644
+--- a/chrome/browser/enterprise/connectors/device_trust/device_trust_connector_service_factory.cc
++++ b/chrome/browser/enterprise/connectors/device_trust/device_trust_connector_service_factory.cc
+@@ -10,13 +10,13 @@
+ #include "components/enterprise/device_trust/core/device_trust_connector_service.h"
+ #include "components/keyed_service/core/keyed_service.h"
+ 
+-#if !BUILDFLAG(IS_CHROMEOS)
++#if !BUILDFLAG(IS_CHROMEOS) && !BUILDFLAG(IS_OHOS)
+ #include "chrome/browser/browser_process.h"
+ #include "chrome/browser/enterprise/connectors/device_trust/browser/signing_key_policy_observer.h"
+ #include "chrome/browser/policy/chrome_browser_policy_connector.h"
+ #include "components/enterprise/browser/controller/chrome_browser_cloud_management_controller.h"
+ #include "components/enterprise/device_trust/core/device_trust_key_manager.h"
+-#endif  // !BUILDFLAG(IS_CHROMEOS)
++#endif  // !BUILDFLAG(IS_CHROMEOS) && !BUILDFLAG(IS_OHOS)
+ 
+ #if BUILDFLAG(IS_ANDROID)
+ #include "chrome/browser/enterprise/connectors/device_trust/device_trust_features.h"
+@@ -28,7 +28,7 @@
+ 
+ namespace enterprise_connectors {
+ 
+-#if !BUILDFLAG(IS_CHROMEOS)
++#if !BUILDFLAG(IS_CHROMEOS) && !BUILDFLAG(IS_OHOS)
+ namespace {
+ 
+ // Returns whether the browser-level policy should initialize the browser-wide
+@@ -48,7 +48,7 @@ bool ShouldObserveSigningKeyPolicy() {
+ }
+ 
+ }  // namespace
+-#endif  // !BUILDFLAG(IS_CHROMEOS)
++#endif  // !BUILDFLAG(IS_CHROMEOS) && !BUILDFLAG(IS_OHOS)
+ 
+ // static
+ DeviceTrustConnectorServiceFactory*
+@@ -66,7 +66,7 @@ DeviceTrustConnectorService* DeviceTrustConnectorServiceFactory::GetForProfile(
+ 
+ bool DeviceTrustConnectorServiceFactory::ServiceIsCreatedWithBrowserContext()
+     const {
+-#if BUILDFLAG(IS_CHROMEOS)
++#if BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_OHOS)
+   return false;
+ #elif BUILDFLAG(IS_ANDROID)
+   // Created with the profile so that the browser-level policy pre-warms the
+@@ -120,7 +120,7 @@ DeviceTrustConnectorServiceFactory::BuildServiceInstanceForBrowserContext(
+   std::unique_ptr<DeviceTrustConnectorService> service =
+       std::make_unique<DeviceTrustConnectorService>(profile->GetPrefs());
+ 
+-#if !BUILDFLAG(IS_CHROMEOS)
++#if !BUILDFLAG(IS_CHROMEOS) && !BUILDFLAG(IS_OHOS)
+   if (ShouldObserveSigningKeyPolicy()) {
+     auto* key_manager = g_browser_process->browser_policy_connector()
+                             ->chrome_browser_cloud_management_controller()
+@@ -128,7 +128,7 @@ DeviceTrustConnectorServiceFactory::BuildServiceInstanceForBrowserContext(
+     service->AddObserver(
+         std::make_unique<SigningKeyPolicyObserver>(key_manager));
+   }
+-#endif  // !BUILDFLAG(IS_CHROMEOS)
++#endif  // !BUILDFLAG(IS_CHROMEOS) && !BUILDFLAG(IS_OHOS)
+ 
+   return service;
+ }

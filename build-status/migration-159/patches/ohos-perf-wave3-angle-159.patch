@@ -1,0 +1,94 @@
+diff --git a/src/libANGLE/renderer/vulkan/FramebufferVk.cpp b/src/libANGLE/renderer/vulkan/FramebufferVk.cpp
+index 237cc4a..afcf059 100644
+--- a/src/libANGLE/renderer/vulkan/FramebufferVk.cpp
++++ b/src/libANGLE/renderer/vulkan/FramebufferVk.cpp
+@@ -2946,6 +2946,38 @@ void FramebufferVk::updateRenderPassDesc(ContextVk *contextVk)
+     {
+         // Update descriptions regarding multisampled-render-to-texture use.
+         bool isRenderToTexture = false;
++#if defined(ANGLE_PLATFORM_OHOS)
++        bool hasRenderToTextureAttachment = false;
++        bool allAttachmentsHaveMSRTSS     = true;
++        for (size_t colorIndexGL : mState.getColorAttachmentsMask())
++        {
++            const gl::FramebufferAttachment *color = mState.getColorAttachment(colorIndexGL);
++            ASSERT(color);
++
++            if (color->isRenderToTexture())
++            {
++                hasRenderToTextureAttachment = true;
++                if ((colorRenderTargets[colorIndexGL]->getImageForRenderPass().getCreateFlags() &
++                     VK_IMAGE_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT) == 0)
++                {
++                    allAttachmentsHaveMSRTSS = false;
++                }
++            }
++        }
++        const gl::FramebufferAttachment *depthStencil = mState.getDepthOrStencilAttachment();
++        if (depthStencil && depthStencil->isRenderToTexture())
++        {
++            hasRenderToTextureAttachment = true;
++            if ((depthStencilRenderTarget->getImageForRenderPass().getCreateFlags() &
++                 VK_IMAGE_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT) == 0)
++            {
++                allAttachmentsHaveMSRTSS = false;
++            }
++        }
++        isRenderToTexture = hasRenderToTextureAttachment &&
++                            (!contextVk->getFeatures().supportsMultisampledRenderToSingleSampled.enabled ||
++                             allAttachmentsHaveMSRTSS);
++#else
+         for (size_t colorIndexGL : mState.getColorAttachmentsMask())
+         {
+             const gl::FramebufferAttachment *color = mState.getColorAttachment(colorIndexGL);
+@@ -2969,6 +3001,7 @@ void FramebufferVk::updateRenderPassDesc(ContextVk *contextVk)
+                     VK_IMAGE_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT) != 0);
+             isRenderToTexture = true;
+         }
++#endif
+ 
+         mCurrentFramebufferDesc.updateRenderToTexture(isRenderToTexture);
+         mRenderPassDesc.updateRenderToTexture(isRenderToTexture);
+diff --git a/src/libANGLE/renderer/vulkan/TextureVk.cpp b/src/libANGLE/renderer/vulkan/TextureVk.cpp
+index 91da9f0..a7bae64 100644
+--- a/src/libANGLE/renderer/vulkan/TextureVk.cpp
++++ b/src/libANGLE/renderer/vulkan/TextureVk.cpp
+@@ -3486,8 +3486,15 @@ angle::Result TextureVk::getAttachmentRenderTarget(const gl::Context *context,
+     const uint32_t readViewLevelCount = getMipLevelCount(ImageMipLevels::EnabledLevels);
+     ANGLE_TRY(initReadImageViews(contextVk, readViewLevelCount));
+ 
++#if defined(ANGLE_PLATFORM_OHOS)
++    const bool hasRenderToTextureEXT =
++        contextVk->getFeatures().supportsMultisampledRenderToSingleSampled.enabled &&
++        mImage != nullptr &&
++        (mImage->getCreateFlags() & VK_IMAGE_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT) != 0;
++#else
+     const bool hasRenderToTextureEXT =
+         contextVk->getFeatures().supportsMultisampledRenderToSingleSampled.enabled;
++#endif
+ 
+     // If samples > 1 here, we have a singlesampled texture that's being multisampled rendered to.
+     // In this case, create a multisampled image that is otherwise identical to the single sampled
+@@ -4455,12 +4462,22 @@ angle::Result TextureVk::initImage(ContextVk *contextVk,
+ 
+         bool supportsMSRTTUsage =
+             supportsMSRTTUsageActualFormat && supportsMSRTTUsageAdditionalFormat;
++#if defined(ANGLE_PLATFORM_OHOS)
++        if (ANGLE_UNLIKELY(mState.hasBeenBoundToMSRTTFramebuffer() && !supportsMSRTTUsage &&
++                           !contextVk->getFeatures().allowMultisampledRenderToTextureEmulation.enabled))
++        {
++            ERR() << "Texture bound to EXT_multisampled_render_to_texture framebuffer, "
++                  << "but this device does not support this format.";
++            ANGLE_VK_TRY(contextVk, VK_ERROR_FORMAT_NOT_SUPPORTED);
++        }
++#else
+         if (ANGLE_UNLIKELY(mState.hasBeenBoundToMSRTTFramebuffer() && !supportsMSRTTUsage))
+         {
+             ERR() << "Texture bound to EXT_multisampled_render_to_texture framebuffer, "
+                   << "but this device does not support this format.";
+             ANGLE_VK_TRY(contextVk, VK_ERROR_FORMAT_NOT_SUPPORTED);
+         }
++#endif
+ 
+         // Note: If we ever fail the following check, we should use the emulation path for this
+         // texture instead of ignoring MSRTT.
