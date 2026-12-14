@@ -1,0 +1,12 @@
+DO NOT APPLY - these 14 patches are INVALID (verified 2026-12-14 21:05).
+
+Reason: generated with a wrong 3-way base. They would revert the 159 tree to
+stale 158-era code: CHECK->DCHECK downgrades, old ReduceAcceptLanguageUtils /
+std::map / .find() APIs, removal of 159 split-tab and safe-area logic, etc.
+
+Verified by direct per-file diff (159 tree vs local overlay) across all 26
+clobber files: the 159 tree already holds the correct, newer versions. Our
+158-era overlay copies are outdated and must NOT be copied in.
+
+Current 159 tree is the correct working base. Keep clobber files as-is.
+These patches are kept only as an audit record.
