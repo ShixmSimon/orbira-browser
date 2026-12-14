@@ -4,11 +4,16 @@
 #include "ui/ozone/platform/ohos/ohos_video_vulkan.h"
 #include <algorithm>
 #include <atomic>
+#include <list>
 #include <optional>
+#include <vector>
 #include <native_buffer/native_buffer.h>
 #include <vulkan/vulkan.h>
 #include <vulkan/vulkan_ohos.h>
 #include "base/logging.h"
+#include "base/no_destructor.h"
+#include "base/synchronization/lock.h"
+#include "base/time/time.h"
 #include "gpu/vulkan/vulkan_device_queue.h"
 #include "gpu/vulkan/vulkan_function_pointers.h"
 #include "gpu/vulkan/vulkan_image.h"
@@ -19,16 +24,40 @@ namespace ui {
 namespace {
 using GetProperties = PFN_vkGetNativeBufferPropertiesOHOS;
 GetProperties GetQuery(VkDevice device) {
-  return reinterpret_cast<GetProperties>(
-      vkGetDeviceProcAddr(device, "vkGetNativeBufferPropertiesOHOS"));
+  struct Cache {
+    base::Lock lock;
+    VkDevice device = VK_NULL_HANDLE;
+    GetProperties fn = nullptr;
+  };
+  static base::NoDestructor<Cache> cache;
+  base::AutoLock lock(cache->lock);
+  if (cache->device != device) {
+    cache->device = device;
+    cache->fn = reinterpret_cast<GetProperties>(
+        vkGetDeviceProcAddr(device, "vkGetNativeBufferPropertiesOHOS"));
+  }
+  return cache->fn;
 }
 
 std::optional<uint32_t> SelectNativeBufferMemoryType(
     gpu::VulkanDeviceQueue* queue,
     uint32_t memory_type_bits) {
   VkPhysicalDeviceMemoryProperties memory_properties{};
-  vkGetPhysicalDeviceMemoryProperties(queue->GetVulkanPhysicalDevice(),
-                                      &memory_properties);
+  {
+    struct Cache {
+      base::Lock lock;
+      VkPhysicalDevice physical_device = VK_NULL_HANDLE;
+      VkPhysicalDeviceMemoryProperties properties{};
+    };
+    static base::NoDestructor<Cache> cache;
+    const VkPhysicalDevice phys = queue->GetVulkanPhysicalDevice();
+    base::AutoLock lock(cache->lock);
+    if (cache->physical_device != phys) {
+      cache->physical_device = phys;
+      vkGetPhysicalDeviceMemoryProperties(phys, &cache->properties);
+    }
+    memory_properties = cache->properties;
+  }
   const uint32_t count =
       std::min<uint32_t>(memory_properties.memoryTypeCount, 32u);
   std::optional<uint32_t> fallback;
@@ -44,7 +73,193 @@ std::optional<uint32_t> SelectNativeBufferMemoryType(
   }
   return fallback;
 }
+
+class OhosVideoVulkanCache {
+ public:
+  static constexpr size_t kMaxSlots = 8;
+  static constexpr uint64_t kMaxBytes = 128ULL * 1024 * 1024;
+  static constexpr base::TimeDelta kIdleTimeout = base::Seconds(10);
+
+  struct Entry {
+    VkDevice device = VK_NULL_HANDLE;
+    OhosVideoVulkanCacheKey key;
+    std::unique_ptr<gpu::VulkanImage> image;
+    OH_NativeBuffer* allocation_ref = nullptr;
+    uint64_t bytes = 0;
+    base::TimeTicks last_used;
+  };
+
+  static OhosVideoVulkanCache& Get() {
+    static base::NoDestructor<OhosVideoVulkanCache> cache;
+    return *cache;
+  }
+
+  std::unique_ptr<gpu::VulkanImage> Take(VkDevice device,
+                                         const OhosVideoVulkanCacheKey& key) {
+    if (device == VK_NULL_HANDLE || !key.seq_num)
+      return nullptr;
+    std::vector<Entry> evicted;
+    std::unique_ptr<gpu::VulkanImage> hit;
+    const base::TimeTicks now = base::TimeTicks::Now();
+    {
+      base::AutoLock lock(lock_);
+      PurgeExpiredLocked(now, &evicted);
+      for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+        if (it->device == device && it->key == key) {
+          total_bytes_ -= it->bytes;
+          hit = std::move(it->image);
+          if (it->allocation_ref)
+            OH_NativeBuffer_Unreference(it->allocation_ref);
+          entries_.erase(it);
+          break;
+        }
+      }
+    }
+    DestroyEntries(evicted);
+    return hit;
+  }
+
+  void Put(VkDevice device,
+           const OhosVideoVulkanCacheKey& key,
+           std::unique_ptr<gpu::VulkanImage> image,
+           OH_NativeBuffer* allocation_ref,
+           uint64_t bytes) {
+    if (!image)
+      return;
+    if (device == VK_NULL_HANDLE || !key.seq_num || !allocation_ref ||
+        bytes > kMaxBytes) {
+      if (allocation_ref)
+        OH_NativeBuffer_Unreference(allocation_ref);
+      image->Destroy();
+      return;
+    }
+    std::vector<Entry> evicted;
+    const base::TimeTicks now = base::TimeTicks::Now();
+    {
+      base::AutoLock lock(lock_);
+      PurgeExpiredLocked(now, &evicted);
+      for (auto it = entries_.begin(); it != entries_.end();) {
+        if (it->device == device && it->key == key) {
+          total_bytes_ -= it->bytes;
+          evicted.push_back(std::move(*it));
+          it = entries_.erase(it);
+        } else {
+          ++it;
+        }
+      }
+      total_bytes_ += bytes;
+      entries_.push_front(Entry{device, key, std::move(image), allocation_ref,
+                                bytes, now});
+      while (entries_.size() > kMaxSlots || total_bytes_ > kMaxBytes) {
+        total_bytes_ -= entries_.back().bytes;
+        evicted.push_back(std::move(entries_.back()));
+        entries_.pop_back();
+      }
+    }
+    DestroyEntries(evicted);
+  }
+
+  void Clear(VkDevice device) {
+    std::vector<Entry> evicted;
+    {
+      base::AutoLock lock(lock_);
+      for (auto it = entries_.begin(); it != entries_.end();) {
+        if (device == VK_NULL_HANDLE || it->device == device) {
+          total_bytes_ -= it->bytes;
+          evicted.push_back(std::move(*it));
+          it = entries_.erase(it);
+        } else {
+          ++it;
+        }
+      }
+    }
+    DestroyEntries(evicted);
+  }
+
+ private:
+  void PurgeExpiredLocked(base::TimeTicks now, std::vector<Entry>* evicted) {
+    while (!entries_.empty() &&
+           now - entries_.back().last_used > kIdleTimeout) {
+      total_bytes_ -= entries_.back().bytes;
+      evicted->push_back(std::move(entries_.back()));
+      entries_.pop_back();
+    }
+  }
+
+  static void DestroyEntries(std::vector<Entry>& entries) {
+    for (auto& entry : entries) {
+      if (entry.image) {
+        entry.image->set_native_pixmap(nullptr);
+        entry.image->Destroy();
+      }
+      if (entry.allocation_ref)
+        OH_NativeBuffer_Unreference(entry.allocation_ref);
+    }
+  }
+
+  base::Lock lock_;
+  std::list<Entry> entries_;
+  uint64_t total_bytes_ = 0;
+};
 }  // namespace
+
+std::optional<OhosVideoVulkanCacheKey> MakeOhosVideoVulkanCacheKey(
+    const gfx::NativePixmap& pixmap,
+    const gfx::ColorSpace& color_space) {
+  auto seq = GetOhosVideoNativePixmapId(pixmap);
+  if (!seq || !*seq)
+    return std::nullopt;
+  auto format = pixmap.GetSharedImageFormat();
+  if (!format.PrefersExternalSampler())
+    return std::nullopt;
+  format.ClearPrefersExternalSampler();
+  if (format != viz::MultiPlaneFormat::kP010 &&
+      format != viz::MultiPlaneFormat::kNV12)
+    return std::nullopt;
+  const gfx::Size size = pixmap.GetBufferSize();
+  if (size.IsEmpty() || size.width() > 8192 || size.height() > 8192)
+    return std::nullopt;
+  return OhosVideoVulkanCacheKey{
+      *seq,
+      size.width(),
+      size.height(),
+      format == viz::MultiPlaneFormat::kP010,
+      static_cast<int>(color_space.GetMatrixID()),
+      static_cast<int>(color_space.GetRangeID()),
+  };
+}
+
+void ReturnOhosVideoVulkanToCache(gpu::VulkanDeviceQueue* queue,
+                                  const OhosVideoVulkanCacheKey& key,
+                                  std::unique_ptr<gpu::VulkanImage> image,
+                                  uint64_t bytes) {
+  if (!image)
+    return;
+  OH_NativeBuffer* allocation_ref = nullptr;
+  if (queue && queue->GetVulkanDevice() != VK_NULL_HANDLE &&
+      image->native_pixmap()) {
+    auto* raw = static_cast<OH_NativeBuffer*>(
+        GetOhosNativeBuffer(*image->native_pixmap()));
+    if (raw) {
+      OH_NativeBuffer_Reference(raw);
+      allocation_ref = raw;
+    }
+  }
+  // Drop the per-frame ConsumerSurface lease immediately so the decoder slot
+  // returns regardless of whether the VkImage is cached or destroyed.
+  image->set_native_pixmap(nullptr);
+  if (!allocation_ref) {
+    image->Destroy();
+    return;
+  }
+  OhosVideoVulkanCache::Get().Put(queue->GetVulkanDevice(), key,
+                                  std::move(image), allocation_ref, bytes);
+}
+
+void ClearOhosVideoVulkanCache(gpu::VulkanDeviceQueue* queue) {
+  OhosVideoVulkanCache::Get().Clear(
+      queue ? queue->GetVulkanDevice() : VK_NULL_HANDLE);
+}
 
 bool CanImportOhosVideoVulkan(gpu::VulkanDeviceQueue* queue) {
   if (!queue ||
@@ -72,6 +287,8 @@ std::unique_ptr<gpu::VulkanImage> ImportOhosOffscreenVulkan(
   viz::SharedImageFormat format;
   if (prefix[8] == NATIVEBUFFER_PIXEL_FMT_RGBA_8888)
     format = viz::SinglePlaneFormat::kRGBA_8888;
+  else if (prefix[8] == NATIVEBUFFER_PIXEL_FMT_RGBX_8888)
+    format = viz::SinglePlaneFormat::kRGBX_8888;
   else if (prefix[8] == NATIVEBUFFER_PIXEL_FMT_BGRA_8888)
     format = viz::SinglePlaneFormat::kBGRA_8888;
   else if (prefix[8] == NATIVEBUFFER_PIXEL_FMT_RGBA_1010102)
@@ -91,10 +308,11 @@ std::unique_ptr<gpu::VulkanImage> ImportOhosOffscreenVulkan(
   if (!CanImportOhosVideoVulkan(queue) || !pixmap)
     return nullptr;
   const auto format = pixmap->GetSharedImageFormat();
+  const bool rgbx = format == viz::SinglePlaneFormat::kRGBX_8888;
   const bool bgra = format == viz::SinglePlaneFormat::kBGRA_8888;
   const bool rgba10 = format == viz::SinglePlaneFormat::kRGBA_1010102;
   const bool half_float = format == viz::SinglePlaneFormat::kRGBA_F16;
-  if (!bgra && !rgba10 && !half_float &&
+  if (!rgbx && !bgra && !rgba10 && !half_float &&
       format != viz::SinglePlaneFormat::kRGBA_8888)
     return nullptr;
   const auto size = pixmap->GetBufferSize();
@@ -109,7 +327,8 @@ std::unique_ptr<gpu::VulkanImage> ImportOhosOffscreenVulkan(
       half_float ? NATIVEBUFFER_PIXEL_FMT_RGBA16_FLOAT
                  : rgba10 ? NATIVEBUFFER_PIXEL_FMT_RGBA_1010102
                           : bgra ? NATIVEBUFFER_PIXEL_FMT_BGRA_8888
-                                 : NATIVEBUFFER_PIXEL_FMT_RGBA_8888;
+                                 : rgbx ? NATIVEBUFFER_PIXEL_FMT_RGBX_8888
+                                        : NATIVEBUFFER_PIXEL_FMT_RGBA_8888;
   const VkFormat vk_format =
       half_float ? VK_FORMAT_R16G16B16A16_SFLOAT
                  : rgba10 ? VK_FORMAT_A2B10G10R10_UNORM_PACK32
@@ -267,6 +486,13 @@ std::unique_ptr<gpu::VulkanImage> ImportOhosVideoVulkan(
       config.format != expected_native_format)
     return nullptr;
   const VkDevice device = queue->GetVulkanDevice();
+  if (auto cache_key = MakeOhosVideoVulkanCacheKey(*pixmap, color_space)) {
+    if (auto cached = OhosVideoVulkanCache::Get().Take(device, *cache_key)) {
+      cached->set_queue_family_index(VK_QUEUE_FAMILY_FOREIGN_EXT);
+      cached->set_native_pixmap(std::move(pixmap));
+      return cached;
+    }
+  }
   VkNativeBufferFormatPropertiesOHOS native_format{
       VK_STRUCTURE_TYPE_NATIVE_BUFFER_FORMAT_PROPERTIES_OHOS};
   VkNativeBufferPropertiesOHOS properties{

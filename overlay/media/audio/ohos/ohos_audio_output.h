@@ -8,6 +8,7 @@
 #include <ohaudio/native_audiorenderer.h>
 #include <stdint.h>
 
+#include <atomic>
 #include <memory>
 #include <optional>
 
@@ -68,13 +69,15 @@ class OhosAudioOutputStream final : public AudioOutputStream {
 
   OH_AudioData_Callback_Result FillBuffer(void* buffer, int32_t length);
   void RefillFifo(int frame_delay, AudioBus* destination);
-  base::TimeDelta ComputeOutputDelayLocked() EXCLUSIVE_LOCKS_REQUIRED(lock_);
-  void UpdateUnderflowGlitchesLocked() EXCLUSIVE_LOCKS_REQUIRED(lock_);
+  void PullAudioData(int frame_delay, AudioBus* destination);
+  base::TimeDelta ComputeOutputDelay();
+  void UpdateUnderflowGlitches();
   void HandleDeviceChange(OH_AudioStream_DeviceChangeReason reason);
   void HandleInterruptEvent(OH_AudioInterrupt_ForceType type,
                             OH_AudioInterrupt_Hint hint);
   void ResumeFromInterrupt();
   void ReportError(AudioSourceCallback::ErrorType type);
+  void NotifyDeviceChange(bool mark_route_lost);
 
   SEQUENCE_CHECKER(sequence_checker_);
 
@@ -88,19 +91,24 @@ class OhosAudioOutputStream final : public AudioOutputStream {
   std::unique_ptr<AudioPullFifo> pull_fifo_;
 
   base::Lock lock_;
-  bool route_lost_ GUARDED_BY(lock_) = false;
+  std::atomic<bool> streaming_{false};
+  std::atomic<uint32_t> fill_in_flight_{0};
+  std::atomic<bool> route_lost_{false};
   bool interrupted_pause_ GUARDED_BY(lock_) = false;
   bool interrupted_stop_ GUARDED_BY(lock_) = false;
   raw_ptr<AudioSourceCallback> callback_ GUARDED_BY(lock_) = nullptr;
-  double volume_ GUARDED_BY(lock_) = 1.0;
-  double ducking_scale_ GUARDED_BY(lock_) = 1.0;
-  uint64_t frames_written_since_reset_ GUARDED_BY(lock_) = 0;
-  int64_t last_frame_position_ GUARDED_BY(lock_) = 0;
-  int64_t frame_position_wrap_offset_ GUARDED_BY(lock_) = 0;
-  uint32_t last_underflow_count_ GUARDED_BY(lock_) = 0;
-  AudioGlitchInfo pending_glitch_info_ GUARDED_BY(lock_);
-  base::TimeDelta current_callback_delay_ GUARDED_BY(lock_);
-  int64_t current_callback_frames_ GUARDED_BY(lock_) = 0;
+  raw_ptr<AudioSourceCallback> rt_callback_ = nullptr;
+  std::atomic<double> volume_{1.0};
+  std::atomic<double> ducking_scale_{1.0};
+  bool use_audio_timestamp_info_ = true;
+  size_t fifo_buffered_frames_ = 0;
+  uint64_t frames_written_since_reset_ = 0;
+  int64_t last_frame_position_ = 0;
+  int64_t frame_position_wrap_offset_ = 0;
+  uint32_t last_underflow_count_ = 0;
+  AudioGlitchInfo pending_glitch_info_;
+  base::TimeDelta current_callback_delay_;
+  int64_t current_callback_frames_ = 0;
 
   base::WeakPtr<OhosAudioOutputStream> weak_this_;
   base::WeakPtrFactory<OhosAudioOutputStream> weak_factory_{this};

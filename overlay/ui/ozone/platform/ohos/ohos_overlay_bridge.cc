@@ -90,6 +90,11 @@ bool ReadColor(OH_NativeBuffer* buffer, Color& color, uint32_t flags) {
     case OH_COLORSPACE_BT2020_PQ_LIMIT:
       color.transfer = Transfer::kPq;
       break;
+    case OH_COLORSPACE_BT2020_HLG_FULL:
+    case OH_COLORSPACE_DISPLAY_BT2020_HLG:
+    case OH_COLORSPACE_BT2020_HLG_LIMIT:
+      color.transfer = Transfer::kHlg;
+      break;
     case OH_COLORSPACE_SRGB_FULL:
     case OH_COLORSPACE_DISPLAY_SRGB:
     case OH_COLORSPACE_BT709_FULL:
@@ -107,10 +112,16 @@ bool ReadColor(OH_NativeBuffer* buffer, Color& color, uint32_t flags) {
     // Some public SDKs cannot represent CM_METADATA_NONE in their type map.
     // Only the allocation owner can attest to a fresh SDR-only epoch. A getter
     // error alone never grants SDR eligibility, including imported video.
-    if (color.transfer != Transfer::kSdr ||
-        !(flags & OHOS_OVERLAY_SDR_TAGS_PRISTINE))
+    // HLG streams do not require static HDR10 mastering/CLL metadata.
+    if (color.transfer == Transfer::kPq ||
+        (color.transfer == Transfer::kSdr &&
+         !(flags & OHOS_OVERLAY_SDR_TAGS_PRISTINE)))
       return false;
     std::vector<uint8_t> static_metadata;
+    if (color.transfer == Transfer::kHlg) {
+      return ReadMetadata(buffer, OH_HDR_STATIC_METADATA, color.hdr_static,
+                          4096) != MetadataResult::kInvalid;
+    }
     return ReadMetadata(buffer, OH_HDR_STATIC_METADATA, static_metadata,
                         4096) == MetadataResult::kUnsupported;
   }
@@ -127,6 +138,14 @@ bool ReadColor(OH_NativeBuffer* buffer, Color& color, uint32_t flags) {
       return false;
     color.hdr_type.clear();
     return true;
+  }
+  if (color.transfer == Transfer::kHlg) {
+    if (type != OH_VIDEO_HDR_HLG && type != OH_VIDEO_NONE)
+      return false;
+    if (type == OH_VIDEO_NONE)
+      color.hdr_type.clear();
+    return ReadMetadata(buffer, OH_HDR_STATIC_METADATA, color.hdr_static,
+                        4096) != MetadataResult::kInvalid;
   }
   if (type != OH_VIDEO_HDR_HDR10)
     return false;
@@ -192,7 +211,7 @@ bool IsEligibleVideoBuffer(void* native_buffer, uint32_t flags) {
   Color color;
   if (!ReadColor(buffer, color, flags))
     return false;
-  if (color.transfer == Transfer::kPq &&
+  if ((color.transfer == Transfer::kPq || color.transfer == Transfer::kHlg) &&
       config.format != NATIVEBUFFER_PIXEL_FMT_YCBCR_P010) {
     return false;
   }
@@ -262,6 +281,12 @@ extern "C" void OhosOverlayPoll(OhosOverlayHost* host, OhosOverlayStatus* out) {
 extern "C" void OhosOverlayClose(OhosOverlayHost* host) {
   if (host && host->OnOwner())
     host->session.Close();
+}
+extern "C" void OhosOverlaySetWakeCallback(OhosOverlayHost* host,
+                                            void (*wake)(void*),
+                                            void* context) {
+  if (host && host->OnOwner() && host->backend)
+    host->backend->SetWakeCallback(wake, context);
 }
 extern "C" int OhosOverlayDestroy(OhosOverlayHost* host) {
   if (!host)

@@ -422,11 +422,11 @@ void OhosEventSource::DispatchOwnedEvent(std::unique_ptr<Event> event,
   const gfx::AcceleratedWidget previous_target = dispatch_target_;
   dispatch_target_ = ResolveDispatchTarget(event.get(), target_hint);
   if (trace_pointer) {
-    LOG(WARNING) << "OHOS input dispatch type="
-                 << static_cast<int>(event->type())
-                 << " local=" << incoming_location.ToString()
-                 << " root=" << incoming_root_location.ToString()
-                 << " target=" << dispatch_target_ << " hint=" << target_hint;
+    DVLOG(1) << "OHOS input dispatch type="
+             << static_cast<int>(event->type())
+             << " local=" << incoming_location.ToString()
+             << " root=" << incoming_root_location.ToString()
+             << " target=" << dispatch_target_ << " hint=" << target_hint;
   }
   if (event->IsLocatedEvent() &&
       dispatch_target_ != gfx::kNullAcceleratedWidget) {

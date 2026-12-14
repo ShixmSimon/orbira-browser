@@ -4,9 +4,14 @@
 #ifndef GPU_COMMAND_BUFFER_SERVICE_SHARED_IMAGE_OHOS_GRAPHITE_VIDEO_UTILS_H_
 #define GPU_COMMAND_BUFFER_SERVICE_SHARED_IMAGE_OHOS_GRAPHITE_VIDEO_UTILS_H_
 
+#include <list>
 #include <optional>
 #include <utility>
+#include <vector>
 #include <vulkan/vulkan.h>
+#include "base/no_destructor.h"
+#include "base/synchronization/lock.h"
+#include "base/time/time.h"
 #include "gpu/command_buffer/service/dawn_context_provider.h"
 #include "gpu/command_buffer/service/shared_context_state.h"
 #include "gpu/vulkan/vulkan_ycbcr_info.h"
@@ -41,6 +46,173 @@ struct OhosGraphiteVideoImport {
   VulkanYCbCrInfo info;
 };
 
+struct OhosGraphiteVideoCacheKey {
+  WGPUDevice raw_device = nullptr;
+  uint32_t seq_num = 0;
+  int width = 0;
+  int height = 0;
+  bool is_p010 = false;
+  int matrix_id = 0;
+  int range_id = 0;
+  bool operator==(const OhosGraphiteVideoCacheKey&) const = default;
+};
+
+class OhosVideoGraphiteCache {
+ public:
+  static constexpr size_t kMaxSlots = 8;
+  static constexpr uint64_t kMaxBytes = 128ULL * 1024 * 1024;
+  static constexpr base::TimeDelta kIdleTimeout = base::Seconds(10);
+
+  struct Entry {
+    OhosGraphiteVideoCacheKey key;
+    wgpu::SharedTextureMemory memory;
+    VulkanYCbCrInfo info;
+    scoped_refptr<gfx::NativePixmap> allocation_ref;
+    uint64_t bytes = 0;
+    base::TimeTicks last_used;
+  };
+
+  static OhosVideoGraphiteCache& Get() {
+    static base::NoDestructor<OhosVideoGraphiteCache> cache;
+    return *cache;
+  }
+
+  std::optional<OhosGraphiteVideoImport> Take(
+      const OhosGraphiteVideoCacheKey& key) {
+    if (!key.raw_device || !key.seq_num)
+      return std::nullopt;
+    std::vector<Entry> evicted;
+    std::optional<OhosGraphiteVideoImport> hit;
+    const base::TimeTicks now = base::TimeTicks::Now();
+    {
+      base::AutoLock lock(lock_);
+      PurgeExpiredLocked(now, &evicted);
+      for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+        if (it->key == key) {
+          total_bytes_ -= it->bytes;
+          hit.emplace(OhosGraphiteVideoImport{std::move(it->memory), it->info});
+          entries_.erase(it);
+          break;
+        }
+      }
+    }
+    return hit;
+  }
+
+  void Put(const OhosGraphiteVideoCacheKey& key,
+           wgpu::SharedTextureMemory memory,
+           const VulkanYCbCrInfo& info,
+           scoped_refptr<gfx::NativePixmap> allocation_ref,
+           uint64_t bytes) {
+    if (!memory || !key.raw_device || !key.seq_num || !allocation_ref ||
+        bytes > kMaxBytes)
+      return;
+    std::vector<Entry> evicted;
+    const base::TimeTicks now = base::TimeTicks::Now();
+    {
+      base::AutoLock lock(lock_);
+      PurgeExpiredLocked(now, &evicted);
+      for (auto it = entries_.begin(); it != entries_.end();) {
+        if (it->key == key) {
+          total_bytes_ -= it->bytes;
+          evicted.push_back(std::move(*it));
+          it = entries_.erase(it);
+        } else {
+          ++it;
+        }
+      }
+      total_bytes_ += bytes;
+      entries_.push_front(Entry{key, std::move(memory), info,
+                                std::move(allocation_ref), bytes, now});
+      while (entries_.size() > kMaxSlots || total_bytes_ > kMaxBytes) {
+        total_bytes_ -= entries_.back().bytes;
+        evicted.push_back(std::move(entries_.back()));
+        entries_.pop_back();
+      }
+    }
+  }
+
+  void Clear(WGPUDevice raw_device) {
+    std::vector<Entry> evicted;
+    {
+      base::AutoLock lock(lock_);
+      for (auto it = entries_.begin(); it != entries_.end();) {
+        if (!raw_device || it->key.raw_device == raw_device) {
+          total_bytes_ -= it->bytes;
+          evicted.push_back(std::move(*it));
+          it = entries_.erase(it);
+        } else {
+          ++it;
+        }
+      }
+    }
+  }
+
+ private:
+  void PurgeExpiredLocked(base::TimeTicks now, std::vector<Entry>* evicted) {
+    while (!entries_.empty() &&
+           now - entries_.back().last_used > kIdleTimeout) {
+      total_bytes_ -= entries_.back().bytes;
+      evicted->push_back(std::move(entries_.back()));
+      entries_.pop_back();
+    }
+  }
+
+  base::Lock lock_;
+  std::list<Entry> entries_;
+  uint64_t total_bytes_ = 0;
+};
+
+inline std::optional<OhosGraphiteVideoCacheKey> MakeOhosGraphiteVideoCacheKey(
+    SharedContextState* context,
+    const gfx::NativePixmap& pixmap,
+    const gfx::ColorSpace& color_space) {
+  if (!SupportsOhosGraphiteVideo(context))
+    return std::nullopt;
+  auto seq = ui::GetOhosVideoNativePixmapId(pixmap);
+  if (!seq || !*seq)
+    return std::nullopt;
+  auto format = pixmap.GetSharedImageFormat();
+  if (!format.PrefersExternalSampler())
+    return std::nullopt;
+  format.ClearPrefersExternalSampler();
+  const gfx::Size size = pixmap.GetBufferSize();
+  if (size.IsEmpty() || size.width() > 8192 || size.height() > 8192)
+    return std::nullopt;
+  return OhosGraphiteVideoCacheKey{
+      context->dawn_context_provider()->GetDevice().Get(),
+      *seq,
+      size.width(),
+      size.height(),
+      format == viz::MultiPlaneFormat::kP010,
+      static_cast<int>(color_space.GetMatrixID()),
+      static_cast<int>(color_space.GetRangeID()),
+  };
+}
+
+inline void ReturnOhosGraphiteVideoToCache(
+    SharedContextState* context,
+    const gfx::NativePixmap& pixmap,
+    const gfx::ColorSpace& color_space,
+    wgpu::SharedTextureMemory memory,
+    const VulkanYCbCrInfo& info,
+    uint64_t bytes) {
+  if (!memory)
+    return;
+  auto key = MakeOhosGraphiteVideoCacheKey(context, pixmap, color_space);
+  if (!key)
+    return;
+  auto allocation_ref = ui::CloneOhosVideoNativePixmapForImport(pixmap);
+  if (!allocation_ref)
+    return;
+  OhosVideoGraphiteCache::Get().Put(*key, std::move(memory), info,
+                                    std::move(allocation_ref), bytes);
+}
+
+inline void ClearOhosGraphiteVideoCache(WGPUDevice raw_device) {
+  OhosVideoGraphiteCache::Get().Clear(raw_device);
+}
+
 // Query the actual allocation on the active Dawn device. Never create a
 // second Vulkan device in the browser, or infer external-format IDs from P010.
 inline std::optional<OhosGraphiteVideoImport> ImportOhosGraphiteVideo(
@@ -49,6 +221,11 @@ inline std::optional<OhosGraphiteVideoImport> ImportOhosGraphiteVideo(
     const gfx::ColorSpace& color_space) {
   if (!SupportsOhosGraphiteVideo(context))
     return std::nullopt;
+  if (auto cache_key =
+          MakeOhosGraphiteVideoCacheKey(context, pixmap, color_space)) {
+    if (auto cached = OhosVideoGraphiteCache::Get().Take(*cache_key))
+      return cached;
+  }
   wgpu::SharedTextureMemoryAHardwareBufferDescriptor native{};
   native.handle = ui::GetOhosNativeBuffer(pixmap);
   if (!native.handle)

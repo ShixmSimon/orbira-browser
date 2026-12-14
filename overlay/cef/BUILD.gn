@@ -40,6 +40,8 @@ executable("libweb_engine") {
     "-Wl,--version-script=" + rebase_path(version_script, root_build_dir),
   ]
 
+  configs += [ "//build/config/ohos:lld_pack_relocations" ]
+
   deps = [ ":libweb_engine_core" ]
   libs = [ "hilog_ndk.z" ]
 }

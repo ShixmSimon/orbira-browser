@@ -69,6 +69,8 @@ class OhosTabDiscardingPolicy : public GraphOwned, public PageNodeObserver {
 
  private:
   void ScheduleEnforce();
+  void ScheduleHiddenCheck(const std::vector<const PageNode*>& loaded,
+                           base::TimeTicks now);
   void Enforce();
   void OnSystemServiceEvent(const std::string& event,
                             const base::DictValue& data);
@@ -89,8 +91,8 @@ class OhosTabDiscardingPolicy : public GraphOwned, public PageNodeObserver {
   const Limits limits_;
   // Folds the burst of changes one tab switch makes into one pass.
   base::OneShotTimer enforce_timer_;
-  // Finds tabs that have gone unseen too long without anything changing.
-  base::RepeatingTimer hidden_check_timer_;
+  // Fires only when the next hidden tab is due to expire (no periodic 1m tick).
+  base::OneShotTimer hidden_check_timer_;
   // HarmonyOS never reports that memory is fine again, so pressure passed on
   // to Chromium is withdrawn after a while instead.
   base::OneShotTimer pressure_release_timer_;

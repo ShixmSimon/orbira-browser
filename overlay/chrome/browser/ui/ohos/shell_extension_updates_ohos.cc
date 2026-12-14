@@ -34,6 +34,7 @@
 #include "extensions/browser/extension_prefs.h"
 #include "extensions/browser/extension_registry.h"
 #include "extensions/browser/extension_registry_observer.h"
+#include "extensions/browser/ohos_extension_mode.h"
 #include "extensions/browser/extension_system.h"
 #include "extensions/browser/management_policy.h"
 #include "extensions/browser/ui_util.h"
@@ -46,7 +47,8 @@ namespace {
 constexpr char kUpdateCoordinatorKey[] = "ohos-extension-updates-v1";
 
 bool Ready(Profile* profile) {
-  if (!profile || profile->IsOffTheRecord() || profile->IsGuestSession() ||
+  if (extensions::ohos::AreUserExtensionsPaused() || !profile ||
+      profile->IsOffTheRecord() || profile->IsGuestSession() ||
       profile->IsSystemProfile() || profile->ShutdownStarted()) {
     return false;
   }

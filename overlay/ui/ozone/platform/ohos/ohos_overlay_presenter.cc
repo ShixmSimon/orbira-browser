@@ -126,7 +126,8 @@ class Candidates final : public OverlayCandidatesOzone {
              !gfx::RectF(1.f, 1.f).Contains(v.crop_rect))
       rejection = "video-crop";
     else if (v.color_space.IsHDR() &&
-             v.color_space.GetTransferID() != gfx::ColorSpace::TransferID::PQ)
+             v.color_space.GetTransferID() != gfx::ColorSpace::TransferID::PQ &&
+             v.color_space.GetTransferID() != gfx::ColorSpace::TransferID::HLG)
       rejection = "video-hdr-transfer";
     // Resolve a decoder lease or an explicitly marked SDR software upload
     // before punching the hole.
@@ -259,10 +260,13 @@ class Presenter final : public gl::Presenter {
                PresentationCallback feedback,
                gfx::FrameData data) override {
     auto keep_alive = base::WrapRefCounted(this);
-    if (scheduled_[1] && scheduled_[1]->data.color_space.IsHDR() &&
-        !hdr_guard_.Validate()) {
-      invalid_reason_ = "hdr-guard";
-      invalid_ = true;
+    if (scheduled_[1] && scheduled_[1]->data.color_space.IsHDR()) {
+      const bool is_hlg = scheduled_[1]->data.color_space.GetTransferID() ==
+                          gfx::ColorSpace::TransferID::HLG;
+      if (!hdr_guard_.Validate(is_hlg)) {
+        invalid_reason_ = "hdr-guard";
+        invalid_ = true;
+      }
     }
     auto flight = std::make_unique<Flight>();
     flight->sequence = ++sequence_;
@@ -592,16 +596,27 @@ class Presenter final : public gl::Presenter {
       else
         ++it;
     }
+    base::TimeTicks timebase;
+    base::TimeDelta interval;
+    const bool has_timing =
+        ui::GetOhosPhoneGpuTiming(widget_, &timebase, &interval) &&
+        !timebase.is_null() && interval.is_positive();
     for (size_t i = 0; i < completions.size(); ++i) {
       std::move(completions[i])
           .Run(gfx::SwapCompletionResult(gfx::SwapResult::SWAP_ACK));
-      // Like the phone's shared-buffer GL presenter, report an estimated
-      // software presentation time after system submission was acknowledged.
-      // This is not a measured scanout time: no HWClock, HWCompletion, VSync or
-      // ZeroCopy flags are set. Reporting Failure for every accepted frame
-      // strands successful-presentation callbacks, including shell startup.
-      std::move(feedbacks[i]).Run(
-          gfx::PresentationFeedback(processed_times[i], base::TimeDelta(), 0));
+      // Report VSync-snapped presentation feedback when display timing is
+      // available; keep zero-flag fallback otherwise so startup callbacks do
+      // not stall.
+      gfx::PresentationFeedback feedback =
+          has_timing
+              ? gfx::PresentationFeedback(
+                    processed_times[i].SnappedToNextTick(timebase, interval),
+                    interval,
+                    gfx::PresentationFeedback::kVSync |
+                        gfx::PresentationFeedback::kHWClock)
+              : gfx::PresentationFeedback(processed_times[i], base::TimeDelta(),
+                                          0);
+      std::move(feedbacks[i]).Run(feedback);
     }
     if (flights_.empty() && !invalid_)
       timer_.Stop();

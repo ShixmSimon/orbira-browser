@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <thread>
 #include <utility>
 
 #include "base/check.h"
@@ -134,23 +135,35 @@ void OhosAudioInputStream::Start(AudioInputCallback* callback) {
       callback->OnError(AudioInputCallback::Error::kStartupFailed);
       return;
     }
-    if (route_state_ == RouteState::kLost) {
+    if (route_state_.load(std::memory_order_acquire) == RouteState::kLost) {
       callback->OnError(AudioInputCallback::Error::kRuntimeError);
       return;
     }
     callback_ = callback;
     interrupted_pause_ = false;
     interrupted_stop_ = false;
-    last_capture_time_ = base::TimeTicks();
-    current_block_time_ = base::TimeTicks();
-    fifo_queued_frames_ = 0;
-    last_frame_position_ = 0;
-    frame_position_wrap_offset_ = 0;
-    pending_glitch_info_ = {};
   }
+  rt_callback_ = callback;
+  last_capture_time_ = base::TimeTicks();
+  current_block_time_ = base::TimeTicks();
+  fifo_queued_frames_ = 0;
+  last_frame_position_ = 0;
+  frame_position_wrap_offset_ = 0;
+  pending_glitch_info_ = {};
+  if (device_id_) {
+    // Set before Start() so the capture thread sees kMonitoring immediately.
+    route_state_.store(RouteState::kMonitoring, std::memory_order_release);
+  }
+  streaming_.store(true, std::memory_order_release);
 
   if (!IsSuccess(OH_AudioCapturer_Start(capturer_))) {
     LOG(ERROR) << "OHAudio failed to start an input stream";
+    streaming_.store(false, std::memory_order_release);
+    while (capture_in_flight_.load(std::memory_order_acquire) != 0) {
+      std::this_thread::yield();
+    }
+    rt_callback_ = nullptr;
+    route_state_.store(RouteState::kUnselected, std::memory_order_release);
     {
       base::AutoLock auto_lock(lock_);
       callback_ = nullptr;
@@ -160,12 +173,6 @@ void OhosAudioInputStream::Start(AudioInputCallback* callback) {
   }
 
   started_ = true;
-  if (device_id_) {
-    // Explicit device selection completed in Open(); enable runtime route-loss
-    // monitoring once capture starts so any initial default callback is ignored.
-    base::AutoLock auto_lock(lock_);
-    route_state_ = RouteState::kMonitoring;
-  }
   if ((params_.effects() & AudioParameters::ECHO_CANCELLER) &&
       !registered_comm_mode_) {
     audio_manager_->IncrementCommunicationInputCount();
@@ -177,51 +184,65 @@ bool OhosAudioInputStream::InitializeCapturer() {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   DCHECK(!capturer_);
 
-  OH_AudioStreamBuilder* builder = nullptr;
-  if (!IsSuccess(
-          OH_AudioStreamBuilder_Create(&builder, AUDIOSTREAM_TYPE_CAPTURER))) {
-    LOG(ERROR) << "OHAudio failed to create a capturer builder";
-    return false;
-  }
-
   callback_context_ = std::make_shared<CallbackContext>(this);
   void* context_raw = callback_context_.get();
 
   const bool is_low_latency =
       params_.format() == AudioParameters::AUDIO_PCM_LOW_LATENCY;
-  const OH_AudioStream_LatencyMode latency_mode =
+
+  auto try_generate_capturer = [&](OH_AudioStream_LatencyMode mode,
+                                   bool set_frame_size) {
+    OH_AudioStreamBuilder* builder = nullptr;
+    if (!IsSuccess(
+            OH_AudioStreamBuilder_Create(&builder, AUDIOSTREAM_TYPE_CAPTURER))) {
+      LOG(ERROR) << "OHAudio failed to create a capturer builder";
+      return false;
+    }
+    const bool ok =
+        IsSuccess(OH_AudioStreamBuilder_SetSamplingRate(
+            builder, params_.sample_rate())) &&
+        IsSuccess(
+            OH_AudioStreamBuilder_SetChannelCount(builder, params_.channels())) &&
+        IsSuccess(OH_AudioStreamBuilder_SetSampleFormat(
+            builder, AUDIOSTREAM_SAMPLE_S16LE)) &&
+        IsSuccess(OH_AudioStreamBuilder_SetEncodingType(
+            builder, AUDIOSTREAM_ENCODING_TYPE_RAW)) &&
+        IsSuccess(OH_AudioStreamBuilder_SetLatencyMode(builder, mode)) &&
+        IsSuccess(OH_AudioStreamBuilder_SetCapturerInfo(
+            builder, SelectSourceType(params_))) &&
+        (!set_frame_size || params_.frames_per_buffer() <= 0 ||
+         IsSuccess(OH_AudioStreamBuilder_SetFrameSizeInCallback(
+             builder, params_.frames_per_buffer()))) &&
+        IsSuccess(OH_AudioStreamBuilder_SetCapturerReadDataCallback(
+            builder, &OhosAudioInputStream::OnReadData, context_raw)) &&
+        IsSuccess(OH_AudioStreamBuilder_SetCapturerDeviceChangeCallback(
+            builder, &OhosAudioInputStream::OnDeviceChange, context_raw)) &&
+        IsSuccess(OH_AudioStreamBuilder_SetCapturerInterruptCallback(
+            builder, &OhosAudioInputStream::OnInterruptEvent, context_raw)) &&
+        IsSuccess(OH_AudioStreamBuilder_SetCapturerErrorCallback(
+            builder, &OhosAudioInputStream::OnError, context_raw)) &&
+        IsSuccess(OH_AudioStreamBuilder_GenerateCapturer(builder, &capturer_));
+    const OH_AudioStream_Result destroy_result =
+        OH_AudioStreamBuilder_Destroy(builder);
+    if (!IsSuccess(destroy_result)) {
+      LOG(WARNING) << "OHAudio failed to destroy a capturer builder";
+    }
+    if (!ok && capturer_) {
+      OH_AudioCapturer_Release(capturer_);
+      capturer_ = nullptr;
+    }
+    return ok;
+  };
+
+  bool configured = try_generate_capturer(
       is_low_latency ? AUDIOSTREAM_LATENCY_MODE_FAST
-                     : AUDIOSTREAM_LATENCY_MODE_NORMAL;
-
-  const bool configured =
-      IsSuccess(OH_AudioStreamBuilder_SetSamplingRate(builder,
-                                                      params_.sample_rate())) &&
-      IsSuccess(
-          OH_AudioStreamBuilder_SetChannelCount(builder, params_.channels())) &&
-      IsSuccess(OH_AudioStreamBuilder_SetSampleFormat(
-          builder, AUDIOSTREAM_SAMPLE_S16LE)) &&
-      IsSuccess(OH_AudioStreamBuilder_SetEncodingType(
-          builder, AUDIOSTREAM_ENCODING_TYPE_RAW)) &&
-      IsSuccess(OH_AudioStreamBuilder_SetLatencyMode(builder, latency_mode)) &&
-      IsSuccess(OH_AudioStreamBuilder_SetCapturerInfo(
-          builder, SelectSourceType(params_))) &&
-      (!is_low_latency || params_.frames_per_buffer() <= 0 ||
-       IsSuccess(OH_AudioStreamBuilder_SetFrameSizeInCallback(
-           builder, params_.frames_per_buffer()))) &&
-      IsSuccess(OH_AudioStreamBuilder_SetCapturerReadDataCallback(
-          builder, &OhosAudioInputStream::OnReadData, context_raw)) &&
-      IsSuccess(OH_AudioStreamBuilder_SetCapturerDeviceChangeCallback(
-          builder, &OhosAudioInputStream::OnDeviceChange, context_raw)) &&
-      IsSuccess(OH_AudioStreamBuilder_SetCapturerInterruptCallback(
-          builder, &OhosAudioInputStream::OnInterruptEvent, context_raw)) &&
-      IsSuccess(OH_AudioStreamBuilder_SetCapturerErrorCallback(
-          builder, &OhosAudioInputStream::OnError, context_raw)) &&
-      IsSuccess(OH_AudioStreamBuilder_GenerateCapturer(builder, &capturer_));
-
-  const OH_AudioStream_Result destroy_result =
-      OH_AudioStreamBuilder_Destroy(builder);
-  if (!IsSuccess(destroy_result)) {
-    LOG(WARNING) << "OHAudio failed to destroy a capturer builder";
+                     : AUDIOSTREAM_LATENCY_MODE_NORMAL,
+      is_low_latency);
+  if (!configured && is_low_latency) {
+    LOG(WARNING)
+        << "OHAudio fast input stream setup failed; falling back to normal";
+    configured =
+        try_generate_capturer(AUDIOSTREAM_LATENCY_MODE_NORMAL, false);
   }
 
   if (!configured) {
@@ -237,19 +258,17 @@ bool OhosAudioInputStream::InitializeCapturer() {
   }
 
   scratch_bus_ = AudioBus::Create(params_.channels(), kMaxScratchFrames);
+  direct_bus_ = AudioBus::Create(params_);
   input_wrapper_ = AudioBus::CreateWrapper(params_.channels());
   audio_fifo_ = std::make_unique<AudioPushFifo>(base::BindRepeating(
       &OhosAudioInputStream::DeliverFifoBlock, base::Unretained(this)));
   audio_fifo_->Reset(params_.frames_per_buffer());
 
-  {
-    base::AutoLock auto_lock(lock_);
-    last_overflow_count_ = 0;
-    uint32_t initial_overflows = 0;
-    if (IsSuccess(
-            OH_AudioCapturer_GetOverflowCount(capturer_, &initial_overflows))) {
-      last_overflow_count_ = initial_overflows;
-    }
+  last_overflow_count_ = 0;
+  uint32_t initial_overflows = 0;
+  if (IsSuccess(
+          OH_AudioCapturer_GetOverflowCount(capturer_, &initial_overflows))) {
+    last_overflow_count_ = initial_overflows;
   }
   return true;
 }
@@ -257,6 +276,7 @@ bool OhosAudioInputStream::InitializeCapturer() {
 void OhosAudioInputStream::Stop() {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
 
+  streaming_.store(false, std::memory_order_release);
   if (capturer_ && started_) {
     OH_AudioStream_State state = AUDIOSTREAM_STATE_INVALID;
     if (!IsSuccess(OH_AudioCapturer_GetCurrentState(capturer_, &state)) ||
@@ -269,17 +289,23 @@ void OhosAudioInputStream::Stop() {
       }
     }
   }
+  while (capture_in_flight_.load(std::memory_order_acquire) != 0) {
+    std::this_thread::yield();
+  }
   started_ = false;
   if (registered_comm_mode_) {
     audio_manager_->DecrementCommunicationInputCount();
     registered_comm_mode_ = false;
   }
 
-  base::AutoLock auto_lock(lock_);
-  callback_ = nullptr;
-  route_state_ = RouteState::kUnselected;
-  interrupted_pause_ = false;
-  interrupted_stop_ = false;
+  {
+    base::AutoLock auto_lock(lock_);
+    callback_ = nullptr;
+    interrupted_pause_ = false;
+    interrupted_stop_ = false;
+  }
+  rt_callback_ = nullptr;
+  route_state_.store(RouteState::kUnselected, std::memory_order_release);
   last_capture_time_ = base::TimeTicks();
   current_block_time_ = base::TimeTicks();
   fifo_queued_frames_ = 0;
@@ -413,10 +439,13 @@ void OhosAudioInputStream::HandleDeviceChange(uint32_t current_device_id,
   }
   // Do not deliver samples from a replacement microphone to a track opened
   // with an explicit device ID. Chromium can offer the new default to the page.
-  base::AutoLock auto_lock(lock_);
-  if (callback_ && route_state_ == RouteState::kMonitoring) {
-    route_state_ = RouteState::kLost;
-    callback_->OnError(AudioInputCallback::Error::kRuntimeError);
+  RouteState expected = RouteState::kMonitoring;
+  if (route_state_.compare_exchange_strong(expected, RouteState::kLost,
+                                           std::memory_order_acq_rel)) {
+    audio_manager_->GetTaskRunner()->PostTask(
+        FROM_HERE,
+        base::BindOnce(&OhosAudioInputStream::NotifyDeviceChangeError,
+                       weak_this_));
   }
 }
 
@@ -434,7 +463,9 @@ void OhosAudioInputStream::HandleInterruptEvent(
       }
     } else if (type == AUDIOSTREAM_INTERRUPT_SHARE &&
                hint == AUDIOSTREAM_INTERRUPT_HINT_RESUME) {
-      should_resume = callback_ != nullptr && route_state_ != RouteState::kLost;
+      should_resume =
+          callback_ != nullptr &&
+          route_state_.load(std::memory_order_acquire) != RouteState::kLost;
     }
   }
   if (should_resume) {
@@ -452,25 +483,28 @@ void OhosAudioInputStream::ResumeFromInterrupt() {
   bool should_start = false;
   {
     base::AutoLock auto_lock(lock_);
-    should_start = callback_ != nullptr && route_state_ != RouteState::kLost &&
-                   (interrupted_pause_ || interrupted_stop_);
+    should_start =
+        callback_ != nullptr &&
+        route_state_.load(std::memory_order_acquire) != RouteState::kLost &&
+        (interrupted_pause_ || interrupted_stop_);
   }
   if (!should_start) {
     return;
   }
+  streaming_.store(true, std::memory_order_release);
   if (IsSuccess(OH_AudioCapturer_Start(capturer_))) {
     base::AutoLock auto_lock(lock_);
     interrupted_pause_ = false;
     interrupted_stop_ = false;
   } else {
+    streaming_.store(false, std::memory_order_release);
     ReportError(AudioInputCallback::Error::kRuntimeError);
   }
 }
 
-base::TimeTicks OhosAudioInputStream::ComputePacketEndTimeLocked(
+base::TimeTicks OhosAudioInputStream::ComputePacketEndTime(
     OH_AudioCapturer* capturer,
     int frames) {
-  lock_.AssertAcquired();
   const base::TimeTicks now_ticks = base::TimeTicks::Now();
   const int64_t now_ns = NowMonotonicNs();
   if (!capturer) {
@@ -520,9 +554,8 @@ base::TimeTicks OhosAudioInputStream::ComputePacketEndTimeLocked(
   return now_ticks;
 }
 
-void OhosAudioInputStream::UpdateOverflowGlitchesLocked(
+void OhosAudioInputStream::UpdateOverflowGlitches(
     OH_AudioCapturer* capturer) {
-  lock_.AssertAcquired();
   if (!capturer) {
     return;
   }
@@ -549,24 +582,37 @@ void OhosAudioInputStream::CaptureData(OH_AudioCapturer* capturer,
     return;
   }
 
+  capture_in_flight_.fetch_add(1, std::memory_order_acq_rel);
+  struct InFlightGuard {
+    std::atomic<uint32_t>& count;
+    ~InFlightGuard() { count.fetch_sub(1, std::memory_order_release); }
+  } guard{capture_in_flight_};
+
+  if (!streaming_.load(std::memory_order_acquire) || !rt_callback_ ||
+      route_state_.load(std::memory_order_acquire) == RouteState::kLost ||
+      !audio_fifo_ || !scratch_bus_ || !input_wrapper_) {
+    return;
+  }
+
   const int frames =
       static_cast<int>(static_cast<size_t>(length) / bytes_per_frame);
   const size_t total_samples = static_cast<size_t>(frames) * params_.channels();
   auto samples = UNSAFE_BUFFERS(
       base::span(static_cast<const int16_t*>(buffer), total_samples));
 
-  base::AutoLock auto_lock(lock_);
-  if (!callback_ || route_state_ == RouteState::kLost || !audio_fifo_ ||
-      !scratch_bus_ || !input_wrapper_) {
-    return;
-  }
-
-  UpdateOverflowGlitchesLocked(capturer);
-  const base::TimeTicks packet_end =
-      ComputePacketEndTimeLocked(capturer, frames);
+  UpdateOverflowGlitches(capturer);
+  const base::TimeTicks packet_end = ComputePacketEndTime(capturer, frames);
   current_block_time_ = packet_end - AudioTimestampHelper::FramesToTime(
                                          frames + fifo_queued_frames_,
                                          params_.sample_rate());
+
+  if (fifo_queued_frames_ == 0 && frames == params_.frames_per_buffer() &&
+      direct_bus_) {
+    direct_bus_->FromInterleaved<SignedInt16SampleTypeTraits>(samples);
+    fifo_queued_frames_ = frames;
+    DeliverFifoBlock(*direct_bus_, 0);
+    return;
+  }
 
   int remaining_frames = frames;
   while (remaining_frames > 0) {
@@ -590,8 +636,7 @@ void OhosAudioInputStream::CaptureData(OH_AudioCapturer* capturer,
 
 void OhosAudioInputStream::DeliverFifoBlock(const AudioBus& output_bus,
                                             int /*frame_delay*/) {
-  lock_.AssertAcquired();
-  if (!callback_) {
+  if (!rt_callback_) {
     return;
   }
   const base::TimeDelta block_duration = AudioTimestampHelper::FramesToTime(
@@ -601,14 +646,29 @@ void OhosAudioInputStream::DeliverFifoBlock(const AudioBus& output_bus,
     capture_time = last_capture_time_ + block_duration;
   }
   const AudioGlitchInfo glitch_info = std::exchange(pending_glitch_info_, {});
-  callback_->OnData(&output_bus, capture_time, 0.0, glitch_info);
+  rt_callback_->OnData(&output_bus, capture_time, 0.0, glitch_info);
   last_capture_time_ = capture_time;
   current_block_time_ = capture_time + block_duration;
   fifo_queued_frames_ =
       std::max(0, fifo_queued_frames_ - params_.frames_per_buffer());
 }
 
+void OhosAudioInputStream::NotifyDeviceChangeError() {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  base::AutoLock auto_lock(lock_);
+  if (callback_) {
+    callback_->OnError(AudioInputCallback::Error::kRuntimeError);
+  }
+}
+
 void OhosAudioInputStream::ReportError(AudioInputCallback::Error error) {
+  if (!audio_manager_->GetTaskRunner()->BelongsToCurrentThread()) {
+    audio_manager_->GetTaskRunner()->PostTask(
+        FROM_HERE, base::BindOnce(&OhosAudioInputStream::ReportError,
+                                  weak_this_, error));
+    return;
+  }
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   base::AutoLock auto_lock(lock_);
   if (callback_) {
     callback_->OnError(error);
@@ -628,6 +688,7 @@ void OhosAudioInputStream::ReleaseCapturer() {
   weak_factory_.InvalidateWeakPtrs();
   audio_fifo_.reset();
   input_wrapper_.reset();
+  direct_bus_.reset();
   scratch_bus_.reset();
 }
 

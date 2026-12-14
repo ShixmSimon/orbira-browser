@@ -111,7 +111,12 @@ class OhosNativeVideoDawnRepresentation final : public DawnImageRepresentation {
       return nullptr;
     }
     wgpu::TextureDescriptor descriptor;
-    descriptor.label = "OhosGLDecoderExternalTexture";
+    descriptor.label =
+        (context_ && context_->IsGraphiteDawnVulkan() &&
+         !backing_->usage().HasAny(SHARED_IMAGE_USAGE_GLES2_READ |
+                                   SHARED_IMAGE_USAGE_GLES2_WRITE))
+            ? "OhosNativeVideoDawn"
+            : "OhosRequireGeneralLayout";
     descriptor.format = wgpu::TextureFormat::OpaqueYCbCrAndroid;
     descriptor.usage = wgpu::TextureUsage::TextureBinding;
     descriptor.dimension = wgpu::TextureDimension::e2D;
@@ -167,9 +172,13 @@ class OhosNativeVideoDawnRepresentation final : public DawnImageRepresentation {
       fences.push_back(device_.ImportSharedFence(&descriptor));
     }
     std::vector<uint64_t> values(fences.size(), 1);
+    const int32_t current_layout =
+        backing_->ohos_vk_image_layout() != VK_IMAGE_LAYOUT_UNDEFINED
+            ? backing_->ohos_vk_image_layout()
+            : VK_IMAGE_LAYOUT_GENERAL;
     wgpu::SharedTextureMemoryVkImageLayoutBeginState layout{};
-    layout.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-    layout.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    layout.oldLayout = current_layout;
+    layout.newLayout = current_layout;
     wgpu::SharedTextureMemoryBeginAccessDescriptor access{};
     access.nextInChain = &layout;
     access.initialized = true;
@@ -190,13 +199,18 @@ class OhosNativeVideoDawnRepresentation final : public DawnImageRepresentation {
     if (!access_active_)
       return;
     access_active_ = false;
+    const int32_t expected_layout =
+        backing_->ohos_vk_image_layout() != VK_IMAGE_LAYOUT_UNDEFINED
+            ? backing_->ohos_vk_image_layout()
+            : VK_IMAGE_LAYOUT_GENERAL;
     wgpu::SharedTextureMemoryVkImageLayoutEndState layout{};
-    layout.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-    layout.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    layout.oldLayout = expected_layout;
+    layout.newLayout = expected_layout;
     wgpu::SharedTextureMemoryEndAccessState access{};
     access.nextInChain = &layout;
     if (memory_.EndAccess(texture_, &access) != wgpu::Status::Success ||
-        layout.newLayout != VK_IMAGE_LAYOUT_GENERAL ||
+        (layout.newLayout != VK_IMAGE_LAYOUT_GENERAL &&
+         layout.newLayout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) ||
         access.fenceCount != access.signaledValueCount) {
       Fail();
       return;
@@ -231,6 +245,9 @@ class OhosNativeVideoDawnRepresentation final : public DawnImageRepresentation {
     }
     const bool producer_completed =
         access.fenceCount > 0 && completed.is_null();
+    if (layout.newLayout != VK_IMAGE_LAYOUT_UNDEFINED) {
+      backing_->SetOhosVkImageLayout(layout.newLayout);
+    }
     backing_->EndAccess(false, OzoneImageBacking::AccessStream::kWebGPU,
                         std::move(completed), producer_completed,
                         /*content_modified=*/false);

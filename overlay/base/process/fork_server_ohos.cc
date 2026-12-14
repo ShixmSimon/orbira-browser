@@ -13,6 +13,7 @@
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
+#include <sys/signalfd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -462,6 +463,7 @@ void ResetSignals() {
 }
 
 [[noreturn]] void RunChild(int control,
+                           int sig_fd,
                            pid_t server,
                            const char* library,
                            const RequestHeader& header,
@@ -473,6 +475,9 @@ void ResetSignals() {
   child_minimum_fd = minimum_fd;
   ReportOhosForkStage(OhosForkStage::kForked);
   close(control);
+  if (sig_fd >= 0) {
+    close(sig_fd);
+  }
   if (!BindLifetime(server))
     _exit(77);
   ResetSignals();
@@ -524,12 +529,41 @@ void ResetSignals() {
   Reply pending;
   if (!SendReply(socket, pending))
     _exit(79);
+  sigset_t chld_mask;
+  sigemptyset(&chld_mask);
+  sigaddset(&chld_mask, SIGCHLD);
+  int sig_fd = -1;
+  if (sigprocmask(SIG_BLOCK, &chld_mask, nullptr) == 0) {
+    sig_fd = signalfd(-1, &chld_mask, SFD_NONBLOCK | SFD_CLOEXEC);
+    if (sig_fd < 0) {
+      sigprocmask(SIG_UNBLOCK, &chld_mask, nullptr);
+    }
+  }
   static char params_buffer[kMaxParams] = {};
   for (;;) {
     // Reap even while the browser is idle; preserve exact statuses for its
     // next RPC. No application-global SIGCHLD handler or waitpid(-1).
     ReapServerChildren(children, pending);
-    if (!WaitReadable(socket, 100)) {
+    if (sig_fd >= 0) {
+      pollfd pfds[2] = {
+          {socket, POLLIN, 0},
+          {sig_fd, POLLIN, 0},
+      };
+      int ready = poll(pfds, 2, -1);
+      if (ready < 0) {
+        if (errno == EINTR)
+          continue;
+        break;
+      }
+      if (pfds[1].revents & POLLIN) {
+        struct signalfd_siginfo info[8];
+        while (read(sig_fd, info, sizeof(info)) > 0) {
+        }
+      }
+      if (!(pfds[0].revents & (POLLIN | POLLHUP | POLLERR))) {
+        continue;
+      }
+    } else if (!WaitReadable(socket, 100)) {
       if (errno == ETIMEDOUT || errno == EINTR)
         continue;
       break;
@@ -565,7 +599,7 @@ void ResetSignals() {
         pid_t server = getpid();
         pid_t child = fork();
         if (!child)
-          RunChild(socket, server, library, header, params_buffer, fds,
+          RunChild(socket, sig_fd, server, library, header, params_buffer, fds,
                    slot->progress, minimum_received_fd);
         if (child < 0)
           reply.error = errno;
@@ -615,6 +649,8 @@ void ResetSignals() {
       while (waitpid(child.pid, nullptr, 0) < 0 && errno == EINTR) {
       }
     }
+  if (sig_fd >= 0)
+    close(sig_fd);
   close(socket);
   _exit(0);
 }

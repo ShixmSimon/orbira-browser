@@ -110,7 +110,9 @@ bool SetColor(Target* target,
                          reinterpret_cast<uint8_t*>(&metadata)));
       });
 }
-bool SingleDisplaySupportsHdr10(uint64_t* display_id, bool log_details) {
+bool SingleDisplaySupportsHdrFormat(uint32_t target_format,
+                                    uint64_t* display_id,
+                                    bool log_details) {
   NativeDisplayManager_DisplaysInfo* displays = nullptr;
   const auto result = OH_NativeDisplayManager_CreateAllDisplays(&displays);
   if (log_details) {
@@ -143,8 +145,7 @@ bool SingleDisplaySupportsHdr10(uint64_t* display_id, bool log_details) {
     const auto* formats = displays->displaysInfo[0].hdrFormat;
     if (formats && formats->hdrFormats) {
       for (uint32_t i = 0; i < formats->hdrFormatLength; ++i)
-        supported |=
-            formats->hdrFormats[i] == 2;  // hdrCapability.HDRFormat.VIDEO_HDR10
+        supported |= formats->hdrFormats[i] == target_format;
     }
   }
   OH_NativeDisplayManager_DestroyAllDisplays(displays);
@@ -390,27 +391,44 @@ OhosOutputColor GetOhosRequestedOutputColor() {
                                  : OhosOutputColor{},
                   "startup-brightness-unavailable-or-invalid");
 }
-bool OhosSingleDisplaySupportsHdr10(uint64_t* display_id, bool log_details) {
+bool SingleDisplaySupportsHdrFormatQuery(uint32_t target_format,
+                                         bool hlg,
+                                         uint64_t* display_id,
+                                         bool log_details) {
   if (IsOhosPhoneGpuChild()) {
     uint64_t id = 0;
-    const bool supported = QueryOhosPhoneHdrDisplay(&id);
+    const bool supported = QueryOhosPhoneHdrDisplay(&id, hlg);
     if (log_details) {
-      LOG(WARNING) << "OHOS HDR display probe: via=browser supported="
-                   << supported << " id=" << id;
+      LOG(WARNING) << "OHOS HDR display probe: via=browser hlg=" << hlg
+                   << " supported=" << supported << " id=" << id;
     }
     if (supported && display_id)
       *display_id = id;
     return supported;
   }
-  return SingleDisplaySupportsHdr10(display_id, log_details);
+  return SingleDisplaySupportsHdrFormat(target_format, display_id, log_details);
 }
-bool OhosHdrDisplayGuard::Validate() {
+bool OhosSingleDisplaySupportsHdr10(uint64_t* display_id, bool log_details) {
+  // hdrCapability.HDRFormat.VIDEO_HDR10 == 2.
+  return SingleDisplaySupportsHdrFormatQuery(2, /*hlg=*/false, display_id,
+                                            log_details);
+}
+bool OhosSingleDisplaySupportsHlg(uint64_t* display_id, bool log_details) {
+  // hdrCapability.HDRFormat.VIDEO_HLG == 1.
+  return SingleDisplaySupportsHdrFormatQuery(1, /*hlg=*/true, display_id,
+                                            log_details);
+}
+bool OhosHdrDisplayGuard::Validate(bool hlg) {
   const auto now = base::TimeTicks::Now();
-  if (!checked_.is_null() && now - checked_ < base::Seconds(1))
+  if (!checked_.is_null() && checked_hlg_ == hlg &&
+      now - checked_ < base::Seconds(1)) {
     return valid_;
+  }
   checked_ = now;
+  checked_hlg_ = hlg;
   uint64_t id = 0;
-  valid_ = OhosSingleDisplaySupportsHdr10(&id) &&
+  valid_ = (hlg ? OhosSingleDisplaySupportsHlg(&id)
+                : OhosSingleDisplaySupportsHdr10(&id)) &&
            (!display_id_ || *display_id_ == id);
   if (valid_)
     display_id_ = id;

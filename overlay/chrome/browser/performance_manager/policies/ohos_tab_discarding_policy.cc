@@ -56,7 +56,7 @@ constexpr OhosTabDiscardingPolicy::Limits kTabletLimits = {
 // shown. Waiting folds that into one pass, and keeps a quick look at another
 // tab and back from costing anything.
 constexpr base::TimeDelta kEnforceDelay = base::Seconds(5);
-constexpr base::TimeDelta kHiddenCheckPeriod = base::Minutes(1);
+constexpr base::TimeDelta kIneligibleHiddenRecheckDelay = base::Minutes(5);
 // HarmonyOS may report the same level several times in a row; one report's
 // worth of discarding is enough until memory has had time to come back.
 constexpr base::TimeDelta kMemoryDiscardInterval = base::Seconds(10);
@@ -83,12 +83,11 @@ OhosTabDiscardingPolicy::~OhosTabDiscardingPolicy() = default;
 
 void OhosTabDiscardingPolicy::OnPassedToGraph(Graph* graph) {
   graph->AddPageNodeObserver(this);
-  hidden_check_timer_.Start(FROM_HERE, kHiddenCheckPeriod, this,
-                            &OhosTabDiscardingPolicy::Enforce);
   memory_events_ = ohos_system_service::SubscribeToEvents(
       kMemoryLevelService,
       base::BindRepeating(&OhosTabDiscardingPolicy::OnSystemServiceEvent,
                           base::Unretained(this)));
+  ScheduleEnforce();
   LOG(WARNING) << "OHOS tab discard: keeping " << limits_.max_loaded_tabs
             << " tabs loaded, hidden ones for "
             << limits_.max_hidden_time.InMinutes() << " min";
@@ -128,6 +127,31 @@ void OhosTabDiscardingPolicy::ScheduleEnforce() {
   }
 }
 
+void OhosTabDiscardingPolicy::ScheduleHiddenCheck(
+    const std::vector<const PageNode*>& loaded,
+    base::TimeTicks now) {
+  std::optional<base::TimeDelta> next_delay;
+  for (const PageNode* page : loaded) {
+    if (page->IsVisible()) {
+      continue;
+    }
+    const base::TimeDelta remaining =
+        (page->GetLastVisibilityChangeTime() + limits_.max_hidden_time) - now;
+    const base::TimeDelta delay = remaining <= base::TimeDelta()
+                                      ? kIneligibleHiddenRecheckDelay
+                                      : std::max(remaining, base::Seconds(1));
+    if (!next_delay || delay < *next_delay) {
+      next_delay = delay;
+    }
+  }
+  if (!next_delay) {
+    hidden_check_timer_.Stop();
+    return;
+  }
+  hidden_check_timer_.Start(FROM_HERE, *next_delay, this,
+                            &OhosTabDiscardingPolicy::Enforce);
+}
+
 void OhosTabDiscardingPolicy::Enforce() {
   enforce_timer_.Stop();
   const std::vector<const PageNode*> loaded = LoadedTabs();
@@ -146,6 +170,7 @@ void OhosTabDiscardingPolicy::Enforce() {
     }
   }
   if (victims.empty()) {
+    ScheduleHiddenCheck(loaded, now);
     return;
   }
   LOG(WARNING) << "OHOS tab discard: " << loaded.size() << " loaded, limit "
@@ -153,6 +178,14 @@ void OhosTabDiscardingPolicy::Enforce() {
             << " discardable";
   Discard(victims, /*urgent=*/false,
           over_limit ? "over the loaded tab limit" : "hidden too long");
+  std::vector<const PageNode*> remaining;
+  remaining.reserve(loaded.size());
+  for (const PageNode* page : loaded) {
+    if (std::ranges::find(victims, page) == victims.end()) {
+      remaining.push_back(page);
+    }
+  }
+  ScheduleHiddenCheck(remaining, now);
 }
 
 void OhosTabDiscardingPolicy::OnSystemServiceEvent(

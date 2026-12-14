@@ -74,15 +74,18 @@ OhosOutputColor GetOhosRequestedOutputColor();
 // the native display-service path. Details are logged only for startup probes.
 bool OhosSingleDisplaySupportsHdr10(uint64_t* display_id = nullptr,
                                     bool log_details = false);
+bool OhosSingleDisplaySupportsHlg(uint64_t* display_id = nullptr,
+                                  bool log_details = false);
 // Poll at most once a second while drawing; hotplug revokes HDR on the next
 // check. Display-manager IPC is not added to every 120 Hz frame.
 class OhosHdrDisplayGuard {
  public:
-  bool Validate();
+  bool Validate(bool hlg = false);
 
  private:
   std::optional<uint64_t> display_id_;
   base::TimeTicks checked_;
+  bool checked_hlg_ = false;
   bool valid_ = false;
 };
 gfx::DisplayColorSpaces MakeOhosOutputColorSpaces(const OhosOutputColor& color);

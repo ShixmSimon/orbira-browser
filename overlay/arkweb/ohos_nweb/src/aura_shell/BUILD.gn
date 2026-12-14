@@ -105,7 +105,10 @@ executable("libnweb_render") {
         rebase_path(allocator_version_script, root_build_dir),
   ]
 
-  configs += [ ":aura_shell_config" ]
+  configs += [
+    ":aura_shell_config",
+    "//build/config/ohos:lld_pack_relocations",
+  ]
 
   # NativeChildProcess loads this library by name. Keep the ABI entry points
   # here, while the single Chromium runtime lives in libweb_engine.so.

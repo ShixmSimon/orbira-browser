@@ -204,6 +204,7 @@ class PasswordSync : public PasswordStoreInterface::Observer {
     observation_.Observe(store);
     // What is in the store now, so that an update which only touched the
     // last-used time can be told from a real one.
+    baseline_dirty_ = false;
     ReadAll(base::BindOnce(&PasswordSync::OnBaseline,
                            weak_factory_.GetWeakPtr()));
   }
@@ -211,6 +212,7 @@ class PasswordSync : public PasswordStoreInterface::Observer {
   void StopWatching() {
     observation_.Reset();
     fingerprints_.reset();
+    baseline_dirty_ = false;
     change_timer_.Stop();
   }
 
@@ -236,6 +238,7 @@ class PasswordSync : public PasswordStoreInterface::Observer {
       return;
     }
     applying_ = true;
+    ++read_epoch_;
     ReadAll(base::BindOnce(&PasswordSync::OnApplyRead,
                            weak_factory_.GetWeakPtr(), target,
                            std::move(ops)));
@@ -244,25 +247,32 @@ class PasswordSync : public PasswordStoreInterface::Observer {
   // PasswordStoreInterface::Observer:
   void OnLoginsChanged(PasswordStoreInterface* store,
                        const PasswordStoreChangeList& changes) override {
-    bool changed = !fingerprints_;
-    if (fingerprints_) {
-      for (const PasswordStoreChange& change : changes) {
-        const StoredCredential& credential = change.credential();
-        if (!IsSyncable(credential)) {
-          continue;
-        }
-        const std::string key = FormKey(credential);
-        if (change.type() == PasswordStoreChange::REMOVE) {
-          changed |= fingerprints_->erase(key) > 0;
-          continue;
-        }
-        std::string& fingerprint = (*fingerprints_)[key];
-        const std::string now = Fingerprint(credential);
-        // Filling a password only moves its last-used time, which is not
-        // worth a sync round -- and every fill would be one.
-        changed |= fingerprint != now;
-        fingerprint = now;
+    if (!changes.empty()) {
+      ++read_epoch_;
+    }
+    if (!fingerprints_) {
+      if (!changes.empty()) {
+        baseline_dirty_ = true;
       }
+      return;
+    }
+    bool changed = false;
+    for (const PasswordStoreChange& change : changes) {
+      const StoredCredential& credential = change.credential();
+      if (!IsSyncable(credential)) {
+        continue;
+      }
+      const std::string key = FormKey(credential);
+      if (change.type() == PasswordStoreChange::REMOVE) {
+        changed |= fingerprints_->erase(key) > 0;
+        continue;
+      }
+      std::string& fingerprint = (*fingerprints_)[key];
+      const std::string now = Fingerprint(credential);
+      // Filling a password only moves its last-used time, which is not
+      // worth a sync round -- and every fill would be one.
+      changed |= fingerprint != now;
+      fingerprint = now;
     }
     if (changed) {
       ScheduleChanged();
@@ -272,6 +282,8 @@ class PasswordSync : public PasswordStoreInterface::Observer {
   void OnLoginsRetained(
       PasswordStoreInterface* store,
       const std::vector<StoredCredential>& retained) override {
+    ++read_epoch_;
+    baseline_dirty_ = false;
     if (Rebaseline(retained)) {
       ScheduleChanged();
     }
@@ -330,8 +342,14 @@ class PasswordSync : public PasswordStoreInterface::Observer {
   }
 
   void OnBaseline(Logins logins) {
-    if (logins && observation_.IsObserving()) {
-      Rebaseline(*logins);
+    if (!logins || !observation_.IsObserving()) {
+      return;
+    }
+    Rebaseline(*logins);
+    if (baseline_dirty_) {
+      baseline_dirty_ = false;
+      ReadAll(base::BindOnce(&PasswordSync::OnBaseline,
+                             weak_factory_.GetWeakPtr()));
     }
   }
 
@@ -453,6 +471,10 @@ class PasswordSync : public PasswordStoreInterface::Observer {
       observation_{this};
   // FormKey -> Fingerprint of every syncable form, once read.
   std::optional<std::map<std::string, std::string>> fingerprints_;
+  bool baseline_dirty_ = false;
+  uint64_t read_epoch_ = 0;
+  std::optional<uint64_t> in_flight_read_epoch_;
+  std::vector<LoginsCallback> pending_read_callbacks_;
   base::OneShotTimer change_timer_;
   double revision_ = 0;
   bool applying_ = false;
@@ -492,6 +514,50 @@ void PasswordSync::ReadAll(LoginsCallback callback) {
     std::move(callback).Run(std::nullopt);
     return;
   }
+  if (in_flight_read_epoch_ && *in_flight_read_epoch_ == read_epoch_) {
+    pending_read_callbacks_.push_back(std::move(callback));
+    return;
+  }
+  if (!in_flight_read_epoch_) {
+    in_flight_read_epoch_ = read_epoch_;
+    pending_read_callbacks_.push_back(std::move(callback));
+    auto fan_out = base::BindOnce(
+        [](base::WeakPtr<PasswordSync> self, uint64_t epoch, Logins logins) {
+          if (!self) {
+            return;
+          }
+          std::vector<LoginsCallback> callbacks;
+          if (self->in_flight_read_epoch_ == epoch) {
+            callbacks = std::move(self->pending_read_callbacks_);
+            self->pending_read_callbacks_.clear();
+            self->in_flight_read_epoch_.reset();
+          }
+          if (callbacks.empty()) {
+            return;
+          }
+          for (size_t i = 0; i + 1 < callbacks.size(); ++i) {
+            Logins copy;
+            if (logins) {
+              std::vector<StoredCredential> cloned;
+              cloned.reserve(logins->size());
+              for (const StoredCredential& c : *logins) {
+                cloned.push_back(password_manager::CloneStoredCredential(c));
+              }
+              copy = std::move(cloned);
+            }
+            std::move(callbacks[i]).Run(std::move(copy));
+          }
+          std::move(callbacks.back()).Run(std::move(logins));
+        },
+        GetWeakPtr(), read_epoch_);
+    requests_.push_back(
+        std::make_unique<LoginsRequest>(GetWeakPtr(), std::move(fan_out)));
+    store->GetAllLogins(requests_.back()->GetWeakPtr());
+    return;
+  }
+  // An earlier epoch's coalesced read is still in flight, but the store has
+  // since mutated. Issue a separate read for this callback so neither sees
+  // stale/mismatched data.
   requests_.push_back(
       std::make_unique<LoginsRequest>(GetWeakPtr(), std::move(callback)));
   store->GetAllLogins(requests_.back()->GetWeakPtr());
@@ -631,6 +697,7 @@ void PasswordSync::OnApplyRead(const ReplyTarget& target,
                << " written=" << written << " failed=" << failed_keys.size();
   // Read once more: it runs after the writes, so its answer means they are
   // done, and it is the new baseline for telling changes apart.
+  ++read_epoch_;
   ReadAll(base::BindOnce(&PasswordSync::OnApplyWritten,
                          weak_factory_.GetWeakPtr(), target,
                          std::move(failed_keys), written));

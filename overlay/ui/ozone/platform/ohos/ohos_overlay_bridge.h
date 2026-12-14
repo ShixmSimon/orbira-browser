@@ -89,6 +89,9 @@ OHOS_OVERLAY_EXPORT OhosOverlayResult
 OhosOverlaySubmit(OhosOverlayHost*, const OhosOverlayFrame*);
 OHOS_OVERLAY_EXPORT void OhosOverlayPoll(OhosOverlayHost*, OhosOverlayStatus*);
 OHOS_OVERLAY_EXPORT void OhosOverlayClose(OhosOverlayHost*);
+OHOS_OVERLAY_EXPORT void OhosOverlaySetWakeCallback(OhosOverlayHost*,
+                                                    void (*wake)(void*),
+                                                    void* context);
 // Returns 0 while closing: keep host and poll; never destroy by timeout.
 OHOS_OVERLAY_EXPORT int OhosOverlayDestroy(OhosOverlayHost*);
 

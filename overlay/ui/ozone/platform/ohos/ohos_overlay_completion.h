@@ -6,6 +6,8 @@
 #include <atomic>
 #include <cstdint>
 #include <limits>
+#include <memory>
+#include <mutex>
 
 namespace ui::ohos_overlay {
 // RS keys normal transaction callbacks by the exact (context, timestamp) pair.
@@ -20,9 +22,28 @@ inline uint64_t NextCompletionTimestamp(uint64_t now, uint64_t handler,
   return std::max(now, floor + 1);
 }
 
+struct WakeRelay {
+  std::mutex lock;
+  void (*wake)(void*) = nullptr;
+  void* context = nullptr;
+
+  void Set(void (*fn)(void*), void* ctx) {
+    std::lock_guard<std::mutex> guard(lock);
+    wake = fn;
+    context = ctx;
+  }
+
+  void Notify() {
+    std::lock_guard<std::mutex> guard(lock);
+    if (wake)
+      wake(context);
+  }
+};
+
 struct TransactionCompletion {
   std::atomic<uint64_t> expected{0};
   std::atomic<uint64_t> acknowledged{0};
+  std::shared_ptr<WakeRelay> wake;
   void Acknowledge(uint64_t timestamp) {
     // Late IPC callbacks may outlive a submission or even its backend. They
     // only update this independently owned state, never a node or buffer.
@@ -30,6 +51,8 @@ struct TransactionCompletion {
     while (old < timestamp &&
            !acknowledged.compare_exchange_weak(old, timestamp)) {
     }
+    if (wake)
+      wake->Notify();
   }
   bool Complete() const {
     const auto value = expected.load(std::memory_order_acquire);

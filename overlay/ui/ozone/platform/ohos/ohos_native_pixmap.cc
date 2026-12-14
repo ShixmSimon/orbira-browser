@@ -120,6 +120,9 @@ std::optional<int32_t> OhosFormatFor(viz::SharedImageFormat format) {
   if (format == viz::SinglePlaneFormat::kRGBA_8888) {
     return NATIVEBUFFER_PIXEL_FMT_RGBA_8888;
   }
+  if (format == viz::SinglePlaneFormat::kRGBX_8888) {
+    return NATIVEBUFFER_PIXEL_FMT_RGBX_8888;
+  }
   if (format == viz::SinglePlaneFormat::kBGRA_8888) {
     return NATIVEBUFFER_PIXEL_FMT_BGRA_8888;
   }
@@ -1238,7 +1241,7 @@ gfx::NativePixmapHandle ExportOhosVideoNativePixmap(
     base::ScopedFD release_endpoint) {
   gfx::NativePixmapHandle handle;
   using Writer = int32_t (*)(OH_NativeBuffer*, OHIPCParcel*);
-  auto writer = reinterpret_cast<Writer>(
+  static const Writer writer = reinterpret_cast<Writer>(
       dlsym(RTLD_DEFAULT, "OH_NativeBuffer_WriteToParcel"));
   auto* native = static_cast<OH_NativeBuffer*>(GetOhosNativeBuffer(pixmap));
   if (!native || !writer)
@@ -1322,7 +1325,7 @@ scoped_refptr<gfx::NativePixmap> ImportOhosVideoNativePixmap(
                                   size.height(), native_format, p010 ? 2 : 1))
     return nullptr;
   using Reader = int32_t (*)(OHIPCParcel*, OH_NativeBuffer**);
-  auto reader = reinterpret_cast<Reader>(
+  static const Reader reader = reinterpret_cast<Reader>(
       dlsym(RTLD_DEFAULT, "OH_NativeBuffer_ReadFromParcel"));
   using Parcel = std::unique_ptr<OHIPCParcel, decltype(&OH_IPCParcel_Destroy)>;
   Parcel parcel(OH_IPCParcel_Create(), &OH_IPCParcel_Destroy);

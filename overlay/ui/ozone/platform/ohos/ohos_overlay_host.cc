@@ -80,12 +80,18 @@ struct Host {
     uv_async_t handle{};
     Host* host = nullptr;
   };
+  static void WakeCallback(void* context) {
+    if (context)
+      uv_async_send(&static_cast<WakeHandle*>(context)->handle);
+  }
   PollWatcher* poll_watcher = nullptr;
   WakeHandle* wake = nullptr;
   OhosOverlayHost* session = nullptr;
   HostChannel channel;
   uint64_t owner_token = 0;
   uint64_t parent = 0;
+  int32_t last_node_width = -1;
+  int32_t last_node_height = -1;
   bool detached = false;             // protected by mutex
   bool disconnect_requested = false; // protected by mutex
   bool closing = false;
@@ -166,7 +172,27 @@ struct Host {
     poll_watcher = watcher;
   }
   void UpdateTimerRate(bool active) {
-    uv_timer_set_repeat(&timer, active ? 4 : 50);
+    if (active) {
+      uv_timer_set_repeat(&timer, 4);
+      if (!uv_is_active(reinterpret_cast<const uv_handle_t*>(&timer))) {
+        uv_timer_start(
+            &timer,
+            [](uv_timer_t* t) { static_cast<Host*>(t->data)->Tick(); }, 4, 4);
+      }
+    } else {
+      uv_timer_stop(&timer);
+    }
+  }
+  bool FlushOutgoing() {
+    while (!outgoing.empty()) {
+      if (!SendWireMessage(channel.socket(), *outgoing.front())) {
+        if (errno != EAGAIN && errno != EWOULDBLOCK)
+          Disconnect();
+        return false;
+      }
+      outgoing.pop_front();
+    }
+    return true;
   }
   void Disconnect() {
     ClosePollWatcher();
@@ -294,12 +320,15 @@ struct Host {
       if (result == OHOS_OVERLAY_ACCEPTED) {
         // Parent geometry is viewport-relative, never window-global. ArkUI's
         // ContentSlot owns its position, clip, visibility and shell stacking.
-        OH_ArkUI_RenderNodeUtils_SetSize(
-            render,
-            static_cast<int32_t>(p.primary.destination.x +
-                                 p.primary.destination.width),
-            static_cast<int32_t>(p.primary.destination.y +
-                                 p.primary.destination.height));
+        const int32_t width = static_cast<int32_t>(
+            p.primary.destination.x + p.primary.destination.width);
+        const int32_t height = static_cast<int32_t>(
+            p.primary.destination.y + p.primary.destination.height);
+        if (width != last_node_width || height != last_node_height) {
+          OH_ArkUI_RenderNodeUtils_SetSize(render, width, height);
+          last_node_width = width;
+          last_node_height = height;
+        }
         first.release();
         second.release();
         current[0] = std::move(primary);
@@ -350,6 +379,7 @@ struct Host {
     if (closing && status.state == 3) {
       ClosePollWatcher();
       channel.Disconnect();
+      OhosOverlaySetWakeCallback(session, nullptr, nullptr);
       OhosOverlayDestroy(session);
       session = nullptr;
       {
@@ -360,10 +390,15 @@ struct Host {
           session = OhosOverlayCreate(OHOS_OVERLAY_BRIDGE_VERSION,
                                       owner_token, parent);
           if (session) {
+            OhosOverlaySetWakeCallback(session, &Host::WakeCallback, wake);
             closing = false;
             processed = true;
             sequence = video_token = 0;
             outgoing.clear();
+            channel.Activate();
+            EnsurePollWatcher();
+            if (channel.socket() >= 0 && wake)
+              uv_async_send(&wake->handle);
             UpdateTimerRate(false);
             HostLog("GPU channel drained; overlay host ready to reconnect");
             return;
@@ -400,14 +435,9 @@ struct Host {
       UpdateTimerRate(false);
       return;
     }
-    while (!outgoing.empty()) {
-      if (!SendWireMessage(channel.socket(), *outgoing.front())) {
-        if (errno != EAGAIN && errno != EWOULDBLOCK)
-          Disconnect();
-        UpdateTimerRate(true);
-        return;
-      }
-      outgoing.pop_front();
+    if (!FlushOutgoing()) {
+      UpdateTimerRate(true);
+      return;
     }
     if (!processed) {
       UpdateTimerRate(true);
@@ -441,6 +471,7 @@ struct Host {
       pending = std::move(msg);
     }
     Submit();
+    FlushOutgoing();
     UpdateTimerRate(closing || pending || !processed || !outgoing.empty() ||
                     status.outstanding_allocations > 0);
   }
@@ -576,6 +607,8 @@ extern "C" int OhosOverlayAttachContent(uint32_t version,
   host->owner_token = token;
   host->parent = parent;
   host->session = parent ? OhosOverlayCreate(version, token, parent) : nullptr;
+  if (host->session)
+    OhosOverlaySetWakeCallback(host->session, &Host::WakeCallback, host->wake);
   HostLog("attach parent=%{public}llu session=%{public}d",
           static_cast<unsigned long long>(parent), !!host->session);
   if (!host->session) {

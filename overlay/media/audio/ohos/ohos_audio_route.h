@@ -9,8 +9,10 @@
 #include <ohaudio/native_audiostream_base.h>
 #include <stdint.h>
 
+#include <atomic>
 #include <memory>
 #include <string>
+#include <thread>
 #include <utility>
 
 #include "base/functional/bind.h"
@@ -26,7 +28,9 @@
 namespace media {
 
 // Thread-safe proxy passed as `user_data` to asynchronous OHAudio callbacks so
-// in-flight Binder IPC callbacks cannot dereference a destroyed stream.
+// in-flight Binder IPC callbacks cannot dereference a destroyed stream. Uses
+// an atomic active-reader refcount instead of a mutex so RT audio callbacks
+// never block or hit priority inversion.
 template <typename Stream>
 class OhosAudioCallbackContext {
  public:
@@ -36,18 +40,33 @@ class OhosAudioCallbackContext {
 
   template <typename Fn>
   auto WithStream(Fn&& fn) {
-    base::AutoLock lock(lock_);
-    return fn(stream_.get());
+    uint32_t expected = state_.load(std::memory_order_acquire);
+    while (!(expected & kDetachedBit)) {
+      if (state_.compare_exchange_weak(expected, expected + 1,
+                                        std::memory_order_acquire,
+                                        std::memory_order_relaxed)) {
+        struct ReleaseGuard {
+          std::atomic<uint32_t>& state;
+          ~ReleaseGuard() { state.fetch_sub(1, std::memory_order_release); }
+        } guard{state_};
+        return fn(stream_.get());
+      }
+    }
+    return fn(static_cast<Stream*>(nullptr));
   }
 
   void Detach() {
-    base::AutoLock lock(lock_);
+    state_.fetch_or(kDetachedBit, std::memory_order_acq_rel);
+    while ((state_.load(std::memory_order_acquire) & ~kDetachedBit) != 0) {
+      std::this_thread::yield();
+    }
     stream_ = nullptr;
   }
 
  private:
-  base::Lock lock_;
-  raw_ptr<Stream> stream_ GUARDED_BY(lock_);
+  static constexpr uint32_t kDetachedBit = 1u << 31;
+  std::atomic<uint32_t> state_{0};
+  raw_ptr<Stream> stream_;
 };
 
 template <typename Stream>

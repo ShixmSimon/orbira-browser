@@ -8,6 +8,7 @@
 #include <ohaudio/native_audiocapturer.h>
 #include <stdint.h>
 
+#include <atomic>
 #include <memory>
 #include <optional>
 #include <string>
@@ -73,16 +74,14 @@ class OhosAudioInputStream final : public AudioInputStream {
   bool InitializeCapturer();
   void CaptureData(OH_AudioCapturer* capturer, void* buffer, int32_t length);
   void DeliverFifoBlock(const AudioBus& output_bus, int frame_delay);
-  base::TimeTicks ComputePacketEndTimeLocked(OH_AudioCapturer* capturer,
-                                             int frames)
-      EXCLUSIVE_LOCKS_REQUIRED(lock_);
-  void UpdateOverflowGlitchesLocked(OH_AudioCapturer* capturer)
-      EXCLUSIVE_LOCKS_REQUIRED(lock_);
+  base::TimeTicks ComputePacketEndTime(OH_AudioCapturer* capturer, int frames);
+  void UpdateOverflowGlitches(OH_AudioCapturer* capturer);
   void HandleDeviceChange(uint32_t current_device_id, bool valid_device);
   void HandleInterruptEvent(OH_AudioInterrupt_ForceType type,
                             OH_AudioInterrupt_Hint hint);
   void ResumeFromInterrupt();
   void ReportError(AudioInputCallback::Error error);
+  void NotifyDeviceChangeError();
   void ReleaseCapturer();
 
   SEQUENCE_CHECKER(sequence_checker_);
@@ -93,6 +92,7 @@ class OhosAudioInputStream final : public AudioInputStream {
   OH_AudioCapturer* capturer_ = nullptr;
   std::shared_ptr<CallbackContext> callback_context_;
   std::unique_ptr<AudioBus> scratch_bus_;
+  std::unique_ptr<AudioBus> direct_bus_;
   std::unique_ptr<AudioBus> input_wrapper_;
   std::unique_ptr<AudioPushFifo> audio_fifo_;
   bool opened_ = false;
@@ -101,17 +101,20 @@ class OhosAudioInputStream final : public AudioInputStream {
 
   base::Lock lock_;
   enum class RouteState { kUnselected, kMonitoring, kLost };
-  RouteState route_state_ GUARDED_BY(lock_) = RouteState::kUnselected;
+  std::atomic<bool> streaming_{false};
+  std::atomic<uint32_t> capture_in_flight_{0};
+  std::atomic<RouteState> route_state_{RouteState::kUnselected};
   bool interrupted_pause_ GUARDED_BY(lock_) = false;
   bool interrupted_stop_ GUARDED_BY(lock_) = false;
   raw_ptr<AudioInputCallback> callback_ GUARDED_BY(lock_) = nullptr;
-  base::TimeTicks last_capture_time_ GUARDED_BY(lock_);
-  base::TimeTicks current_block_time_ GUARDED_BY(lock_);
-  int fifo_queued_frames_ GUARDED_BY(lock_) = 0;
-  int64_t last_frame_position_ GUARDED_BY(lock_) = 0;
-  int64_t frame_position_wrap_offset_ GUARDED_BY(lock_) = 0;
-  uint32_t last_overflow_count_ GUARDED_BY(lock_) = 0;
-  AudioGlitchInfo pending_glitch_info_ GUARDED_BY(lock_);
+  raw_ptr<AudioInputCallback> rt_callback_ = nullptr;
+  base::TimeTicks last_capture_time_;
+  base::TimeTicks current_block_time_;
+  int fifo_queued_frames_ = 0;
+  int64_t last_frame_position_ = 0;
+  int64_t frame_position_wrap_offset_ = 0;
+  uint32_t last_overflow_count_ = 0;
+  AudioGlitchInfo pending_glitch_info_;
 
   base::WeakPtr<OhosAudioInputStream> weak_this_;
   base::WeakPtrFactory<OhosAudioInputStream> weak_factory_{this};

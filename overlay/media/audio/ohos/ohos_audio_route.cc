@@ -354,17 +354,20 @@ void PreloadOhosAudioThreadQoS() {
 }
 
 void ApplyOhosAudioThreadQoS() {
-  thread_local bool applied = false;
-  if (applied) {
+  thread_local int attempts = 0;
+  if (attempts >= 3) {
     return;
   }
   auto* set_qos = g_set_qos_fn.load(std::memory_order_acquire);
   if (!set_qos) {
     return;
   }
-  applied = true;
   constexpr int kQosUserInteractive = 5;
-  set_qos(kQosUserInteractive);
+  if (set_qos(kQosUserInteractive) == 0) {
+    attempts = 3;
+  } else {
+    ++attempts;
+  }
 }
 
 }  // namespace media

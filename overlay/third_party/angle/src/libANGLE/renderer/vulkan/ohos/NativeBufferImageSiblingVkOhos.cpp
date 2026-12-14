@@ -17,6 +17,8 @@
 
 #include "libANGLE/Display.h"
 #include "libANGLE/renderer/vulkan/DisplayVk.h"
+#include "libANGLE/renderer/vulkan/vk_format_utils.h"
+#include "libANGLE/renderer/vulkan/vk_helpers.h"
 #include "libANGLE/renderer/vulkan/vk_renderer.h"
 
 namespace rx
@@ -388,8 +390,14 @@ angle::Result NativeBufferImageSiblingVkOhos::initImpl(DisplayVk *displayVk)
         mYUV ? vk::ImageFormatReinterpretability::None
              : vk::ImageFormatReinterpretability::ColorspaceOverrides;
     VkImageCreateFlags imageCreateFlags = vk::kVkImageCreateFlagsNone;
-    if (renderer->getFeatures().supportsMultisampledRenderToSingleSampled.enabled &&
-        (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0)
+    if (!isExternal &&
+        renderer->getFeatures().supportsMultisampledRenderToSingleSampled.enabled &&
+        (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0 &&
+        vk::ImageHelper::FormatSupportsUsage(
+            renderer, vk::GetVkFormatFromFormatID(renderer, actualFormatID),
+            VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, usage,
+            imageCreateFlags | VK_IMAGE_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT,
+            nullptr, nullptr, vk::ImageHelper::FormatSupportCheck::RequireMultisampling))
     {
         imageCreateFlags |= VK_IMAGE_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT;
     }
@@ -404,6 +412,22 @@ angle::Result NativeBufferImageSiblingVkOhos::initImpl(DisplayVk *displayVk)
         imageCreateFlags, vk::ImageAccess::ExternalPreInitialized, imageCreateInfoPNext,
         gl::OwnerLevel(0), 1, 1, false, false, vk::TileMemory::Prohibited, conversionDesc,
         nullptr, formatReinterpretability);
+    if (initResult != angle::Result::Continue &&
+        (imageCreateFlags & VK_IMAGE_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT) != 0)
+    {
+        release(renderer);
+        mImage = new vk::ImageHelper();
+        mImage->setTilingMode(VK_IMAGE_TILING_OPTIMAL);
+        imageCreateFlags &= ~VK_IMAGE_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT;
+        imageCreateInfoPNext = vk::ImageHelper::DeriveCreateInfoPNext(
+            displayVk, intendedFormatID, actualFormatID, &externalMemoryImageCreateInfo,
+            &imageFormatListInfoStorage, &imageFormats, formatReinterpretability, &imageCreateFlags);
+        initResult = mImage->initExternal(
+            displayVk, gl::TextureType::_2D, vkExtents, intendedFormatID, actualFormatID, 1, usage,
+            imageCreateFlags, vk::ImageAccess::ExternalPreInitialized, imageCreateInfoPNext,
+            gl::OwnerLevel(0), 1, 1, false, false, vk::TileMemory::Prohibited, conversionDesc,
+            nullptr, formatReinterpretability);
+    }
     if (initResult != angle::Result::Continue)
     {
         release(renderer);

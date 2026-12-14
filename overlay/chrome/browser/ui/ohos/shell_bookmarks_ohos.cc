@@ -1239,7 +1239,6 @@ class BookmarksWatcher : public bookmarks::BookmarkModelObserver {
     base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
         FROM_HERE, base::BindOnce(&BookmarksWatcher::RunPending,
                                   weak_factory_.GetWeakPtr()));
-    NotifyChanged();
   }
   void BookmarkModelBeingDeleted() override {
     observation_.Reset();

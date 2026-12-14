@@ -88,6 +88,7 @@ class Backend {
   virtual void BeginDrain() = 0;
   virtual bool DrainCommandsProcessed() const = 0;
   virtual void DestroyLayers() = 0;
+  virtual void SetWakeCallback(void (*)(void*), void*) {}
 };
 
 enum class SubmitResult {

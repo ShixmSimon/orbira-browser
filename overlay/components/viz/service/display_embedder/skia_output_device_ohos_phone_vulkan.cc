@@ -5,9 +5,14 @@
 
 #include <native_buffer/native_buffer.h>
 #include <unistd.h>
+#include <algorithm>
+#include <deque>
 #include <map>
+#include <memory>
 #include <utility>
+#include <vector>
 
+#include "base/command_line.h"
 #include "base/files/scoped_file.h"
 #include "base/functional/bind.h"
 #include "base/logging.h"
@@ -98,6 +103,8 @@ struct SkiaOutputDeviceOhosPhoneVulkan::State {
     VkDeviceMemory memory = VK_NULL_HANDLE;
     VkDeviceSize bytes = 0;
     sk_sp<SkSurface> surface;
+    bool ever_rendered = false;
+    uint64_t last_presented_frame = 0;
   };
   raw_ptr<gpu::VulkanContextProvider> provider;
   raw_ptr<gpu::MemoryTypeTracker> tracker;
@@ -131,6 +138,13 @@ struct SkiaOutputDeviceOhosPhoneVulkan::State {
   sk_sp<SkSurface> scratch;
   sk_sp<SkSurface> current;
   uint64_t lease = 0;
+  uint32_t current_key = 0;
+  uint32_t buffer_queue_size = 0;
+  bool partial_swap = false;
+  uint64_t frame_number = 0;
+  uint32_t warmup_full_frames = 0;
+  std::deque<gfx::Rect> recent_damages;
+  bool paint_called = false;
   VkSemaphore begin = VK_NULL_HANDLE, end = VK_NULL_HANDLE;
   bool submitted = false, logged = false;
   ImportTimeout timeout;
@@ -140,21 +154,135 @@ struct SkiaOutputDeviceOhosPhoneVulkan::State {
   PFN_vkImportSemaphoreFdKHR import_fence = nullptr;
   PFN_vkGetSemaphoreFdKHR export_fence = nullptr;
 
+  struct SemaphorePool {
+    explicit SemaphorePool(VkDevice dev) : device(dev) {}
+    VkDevice device = VK_NULL_HANDLE;
+    bool destroyed = false;
+    size_t pending_retire = 0;
+    std::vector<VkSemaphore> free_begin;
+    std::vector<VkSemaphore> free_end;
+
+    VkSemaphore AcquireBegin() {
+      if (!free_begin.empty()) {
+        VkSemaphore sem = free_begin.back();
+        free_begin.pop_back();
+        return sem;
+      }
+      VkSemaphore sem = VK_NULL_HANDLE;
+      VkSemaphoreCreateInfo create{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+      Check(vkCreateSemaphore(device, &create, nullptr, &sem),
+            "acquire semaphore");
+      return sem;
+    }
+
+    VkSemaphore AcquireEnd() {
+      if (!free_end.empty()) {
+        VkSemaphore sem = free_end.back();
+        free_end.pop_back();
+        return sem;
+      }
+      VkSemaphore sem = VK_NULL_HANDLE;
+      VkExportSemaphoreCreateInfo export_info{
+          VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO};
+      export_info.handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
+      VkSemaphoreCreateInfo create{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+      create.pNext = &export_info;
+      Check(vkCreateSemaphore(device, &create, nullptr, &sem),
+            "completion semaphore");
+      return sem;
+    }
+
+    static void Recycle(const std::shared_ptr<SemaphorePool>& pool,
+                        gpu::VulkanFenceHelper* helper,
+                        VkSemaphore begin,
+                        VkSemaphore end) {
+      if (!begin && !end)
+        return;
+      helper->EnqueueCleanupTaskForSubmittedWork(base::BindOnce(
+          [](std::shared_ptr<SemaphorePool> self, VkSemaphore b, VkSemaphore e,
+             gpu::VulkanDeviceQueue*, bool device_lost) {
+            constexpr size_t kMaxPooled = 8;
+            if (self->destroyed || device_lost) {
+              if (b)
+                vkDestroySemaphore(self->device, b, nullptr);
+              if (e)
+                vkDestroySemaphore(self->device, e, nullptr);
+              return;
+            }
+            if (b) {
+              if (self->free_begin.size() < kMaxPooled)
+                self->free_begin.push_back(b);
+              else
+                vkDestroySemaphore(self->device, b, nullptr);
+            }
+            if (e) {
+              if (self->free_end.size() < kMaxPooled)
+                self->free_end.push_back(e);
+              else
+                vkDestroySemaphore(self->device, e, nullptr);
+            }
+          },
+          pool, begin, end));
+      if (++pool->pending_retire >= 4) {
+        pool->pending_retire = 0;
+        helper->GenerateCleanupFence();
+      }
+      helper->ProcessCleanupTasks();
+    }
+
+    void Drain(gpu::VulkanFenceHelper* helper, bool destroy_self) {
+      if (helper) {
+        if (pending_retire > 0) {
+          pending_retire = 0;
+          helper->GenerateCleanupFence();
+        }
+        helper->ProcessCleanupTasks();
+      }
+      if (destroy_self) {
+        destroyed = true;
+      }
+      for (VkSemaphore sem : free_begin)
+        vkDestroySemaphore(device, sem, nullptr);
+      free_begin.clear();
+      for (VkSemaphore sem : free_end)
+        vkDestroySemaphore(device, sem, nullptr);
+      free_end.clear();
+    }
+  };
+  std::shared_ptr<SemaphorePool> semaphore_pool;
+
+  ~State() {
+    if (semaphore_pool)
+      semaphore_pool->Drain(provider ? helper() : nullptr,
+                            /*destroy_self=*/true);
+  }
+
   VkDevice device() { return provider->GetDeviceQueue()->GetVulkanDevice(); }
   gpu::VulkanFenceHelper* helper() {
     return provider->GetDeviceQueue()->GetFenceHelper();
   }
   void RetireSemaphores() {
-    if (begin)
-      helper()->EnqueueSemaphoreCleanupForSubmittedWork(
-          std::exchange(begin, VK_NULL_HANDLE));
-    if (end)
-      helper()->EnqueueSemaphoreCleanupForSubmittedWork(
-          std::exchange(end, VK_NULL_HANDLE));
-    helper()->GenerateCleanupFence();
-    helper()->ProcessCleanupTasks();
+    const VkSemaphore b = std::exchange(begin, VK_NULL_HANDLE);
+    const VkSemaphore e = std::exchange(end, VK_NULL_HANDLE);
+    if (!b && !e)
+      return;
+    SemaphorePool::Recycle(semaphore_pool, helper(), b, e);
+  }
+  void ResetDamageTracking() {
+    warmup_full_frames = buffer_queue_size;
+    recent_damages.clear();
+  }
+  gfx::Rect ComputeNextBufferDamage(const gfx::Rect& bounds) const {
+    if (!partial_swap || warmup_full_frames > 0)
+      return bounds;
+    gfx::Rect damage;
+    for (const auto& rect : recent_damages)
+      damage.Union(rect);
+    return damage;
   }
   void AbandonLease() {
+    paint_called = false;
+    current_key = 0;
     if (!lease && !begin && !end)
       return;
     if (lease)
@@ -166,8 +294,12 @@ struct SkiaOutputDeviceOhosPhoneVulkan::State {
   void Clear() {
     // Only resize/cache eviction/teardown. Normal frames never wait on the CPU.
     provider->GetGrContext()->flushAndSubmit(GrSyncCpu::kYes);
+    if (semaphore_pool)
+      semaphore_pool->Drain(helper(), /*destroy_self=*/false);
     current.reset();
     scratch.reset();
+    current_key = 0;
+    ResetDamageTracking();
     for (auto& [key, item] : imports) {
       item.surface.reset();
       vkDestroyImage(device(), item.image, nullptr);
@@ -299,6 +431,7 @@ SkiaOutputDeviceOhosPhoneVulkan::SkiaOutputDeviceOhosPhoneVulkan(
   s.provider = provider;
   s.tracker = memory_type_tracker_.get();
   s.widget = widget;
+  s.semaphore_pool = std::make_shared<State::SemaphorePool>(s.device());
   s.get_properties = reinterpret_cast<GetNativeProperties>(
       vkGetDeviceProcAddr(s.device(), "vkGetNativeBufferPropertiesOHOS"));
   s.import_fence = reinterpret_cast<PFN_vkImportSemaphoreFdKHR>(
@@ -317,6 +450,8 @@ SkiaOutputDeviceOhosPhoneVulkan::SkiaOutputDeviceOhosPhoneVulkan(
     ui::phone_gpu::SharedMessage probe;
     if (ui::ProbeOhosPhoneOutputColor(s.widget, s.color, &probe)) {
       s.color_generation = probe.packet.color_generation;
+      if (probe.packet.result >= 2 && probe.packet.result <= 8)
+        s.buffer_queue_size = probe.packet.result;
       auto space = s.color.mode == ui::OhosOutputMode::kHdr10
                        ? gfx::ColorSpace::CreateHDR10()
                        : gfx::ColorSpace::CreateSRGB();
@@ -365,6 +500,8 @@ SkiaOutputDeviceOhosPhoneVulkan::SkiaOutputDeviceOhosPhoneVulkan(
     if (ui::ProbeOhosPhoneOutputColor(s.widget, p3, &probe)) {
       s.color = p3;
       s.color_generation = probe.packet.color_generation;
+      if (probe.packet.result >= 2 && probe.packet.result <= 8)
+        s.buffer_queue_size = probe.packet.result;
       s.info = SkImageInfo::Make(probe.packet.width, probe.packet.height,
           s.color_type(), kOpaque_SkAlphaType,
           gfx::ColorSpace::CreateDisplayP3D65().ToSkColorSpace());
@@ -396,12 +533,17 @@ SkiaOutputDeviceOhosPhoneVulkan::SkiaOutputDeviceOhosPhoneVulkan(
   capabilities_.ohos_dynamic_output_luminance =
       s.hdr_capable && ui::OhosDynamicOutputLuminance();
   capabilities_.uses_default_gl_framebuffer = false;
-  capabilities_.pending_swap_params.max_pending_swaps = 1;
+  capabilities_.pending_swap_params.max_pending_swaps = 2;
   capabilities_.output_surface_origin = gfx::SurfaceOrigin::kTopLeft;
   capabilities_.orientation_mode = OutputSurface::OrientationMode::kLogic;
-  // Each lease may be a different buffer: request a full redraw, not preserved
-  // damage. Cache only Vulkan imports, never assume previous pixels survive.
-  capabilities_.supports_post_sub_buffer = false;
+  const bool allow_partial =
+      s.buffer_queue_size >= 2 && s.buffer_queue_size <= 4 &&
+      !base::CommandLine::ForCurrentProcess()->HasSwitch(
+          "disable-ohos-partial-swap");
+  s.partial_swap = allow_partial;
+  s.ResetDamageTracking();
+  capabilities_.supports_post_sub_buffer = allow_partial;
+  capabilities_.damage_area_from_skia_output_device = allow_partial;
   capabilities_.supports_target_damage = false;
   capabilities_.sk_color_type_map[SinglePlaneFormat::kRGBA_8888] =
       kRGBA_8888_SkColorType;
@@ -422,6 +564,8 @@ SkiaOutputDeviceOhosPhoneVulkan::SkiaOutputDeviceOhosPhoneVulkan(
                << " vk_format=" << s.imported_format
                << " sk_color_type=" << s.color_type()
                << " color_generation=" << s.color_generation
+               << " buffer_queue_size=" << s.buffer_queue_size
+               << " partial_swap=" << s.partial_swap
                << " white_millinits=" << s.color.white_millinits
                << " peak_millinits=" << s.color.peak_millinits;
 }
@@ -478,6 +622,7 @@ SkSurface* SkiaOutputDeviceOhosPhoneVulkan::BeginPaint(
     std::vector<GrBackendSemaphore>* semaphores) {
   auto& s = *state_;
   s.AbandonLease();
+  s.paint_called = true;
   if (s.color.mode == ui::OhosOutputMode::kHdr10 && !s.display_guard.Validate())
     s.ColorFailure("HDR display changed or unavailable");
   s.submitted = false;
@@ -486,8 +631,16 @@ SkSurface* SkiaOutputDeviceOhosPhoneVulkan::BeginPaint(
   frame.width = s.info.width();
   frame.height = s.info.height();
   ui::phone_gpu::SharedMessage message;
+  uint32_t cached_keys[ui::phone_gpu::kSharedMaxCachedKeys]{};
+  size_t cached_key_count = 0;
+  for (const auto& [k, _] : s.imports) {
+    if (cached_key_count >= ui::phone_gpu::kSharedMaxCachedKeys)
+      break;
+    cached_keys[cached_key_count++] = k;
+  }
   if (!ui::AcquireOhosPhoneGpuBuffer(frame, &message, s.color,
-                                     s.color_generation)) {
+                                     s.color_generation, cached_keys,
+                                     cached_key_count)) {
     if (message.packet.operation != ui::phone_gpu::SharedOp::kUnavailable ||
         message.packet.result !=
             static_cast<uint32_t>(ui::phone_gpu::Result::kDropped))
@@ -514,22 +667,33 @@ SkSurface* SkiaOutputDeviceOhosPhoneVulkan::BeginPaint(
       s.ColorFailure("stale color generation");
     }
   }
+  if (s.partial_swap && message.packet.result >= 2 &&
+      message.packet.result <= 8 &&
+      message.packet.result != s.buffer_queue_size) {
+    s.buffer_queue_size = message.packet.result;
+    if (s.buffer_queue_size > 4)
+      s.warmup_full_frames = 0xFFFFFFFFu;
+    else
+      s.ResetDamageTracking();
+  }
   s.lease = message.packet.lease;
   s.watchdog.Arm();
   base::ScopedClosureRunner disarm(
       base::BindOnce(&base::Watchdog::Disarm, base::Unretained(&s.watchdog)));
   const uint32_t key = message.packet.prefix[0];
-  if (!s.imports.contains(key)) {
+  if (message.packet.operation == ui::phone_gpu::SharedOp::kCachedBuffer) {
+    if (!s.imports.contains(key))
+      s.ColorFailure("missing cached shared buffer");
+  } else if (!s.imports.contains(key)) {
     if (s.imports.size() >= 8)
       s.Clear();
     s.Import(message, s.imports[key]);
   }
+  s.current_key = key;
   s.current = s.imports.at(key).surface;
   base::ScopedFD fence(message.TakeFence());
   if (fence.is_valid()) {
-    VkSemaphoreCreateInfo create{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-    Check(vkCreateSemaphore(s.device(), &create, nullptr, &s.begin),
-          "acquire semaphore");
+    s.begin = s.semaphore_pool->AcquireBegin();
     VkImportSemaphoreFdInfoKHR import{
         VK_STRUCTURE_TYPE_IMPORT_SEMAPHORE_FD_INFO_KHR};
     import.semaphore = s.begin;
@@ -542,13 +706,7 @@ SkSurface* SkiaOutputDeviceOhosPhoneVulkan::BeginPaint(
     if (!s.current->wait(1, &semaphore, false))
       Fail("Skia acquire fence wait");
   }
-  VkExportSemaphoreCreateInfo export_info{
-      VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO};
-  export_info.handleTypes = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
-  VkSemaphoreCreateInfo create{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-  create.pNext = &export_info;
-  Check(vkCreateSemaphore(s.device(), &create, nullptr, &s.end),
-        "completion semaphore");
+  s.end = s.semaphore_pool->AcquireEnd();
   return s.current.get();
 }
 void SkiaOutputDeviceOhosPhoneVulkan::Submit(
@@ -579,26 +737,75 @@ void SkiaOutputDeviceOhosPhoneVulkan::Present(
     BufferPresentedCallback feedback,
     OutputSurfaceFrame frame) {
   auto& s = *state_;
+  const bool was_paint_called = std::exchange(s.paint_called, false);
+  const uint32_t key = std::exchange(s.current_key, 0);
+  const gfx::Size size(s.info.width(), s.info.height());
+  const gfx::Rect bounds(size);
   auto result = ui::phone_gpu::Result::kDropped;
-  if (s.lease) {
+  if (!was_paint_called && !s.lease && s.partial_swap && update_rect &&
+      update_rect->IsEmpty()) {
+    result = ui::phone_gpu::Result::kPresented;
+  } else if (s.lease) {
     CHECK(s.submitted);
+    const gfx::Rect drawn =
+        update_rect ? gfx::IntersectRects(*update_rect, bounds) : bounds;
+    const bool full_frame = !s.partial_swap || !update_rect || drawn == bounds ||
+                            s.warmup_full_frames > 0;
+    auto it = s.imports.find(key);
+    const bool slot_valid =
+        full_frame ||
+        (it != s.imports.end() && it->second.ever_rendered &&
+         (s.frame_number + 1 - it->second.last_presented_frame) <=
+             s.buffer_queue_size);
     VkSemaphoreGetFdInfoKHR get{VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR};
     get.semaphore = s.end;
     get.handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
     int fd = -1;
     Check(s.export_fence(s.device(), &get, &fd), "completion fence export");
-    // A successful Vulkan export may return -1 for an already signaled fence.
-    result = ui::PresentOhosPhoneGpuBuffer(s.widget, std::exchange(s.lease, 0),
-                                           fd, s.color, s.color_generation);
-    if (result == ui::phone_gpu::Result::kFailed)
-      s.ColorFailure("present shared buffer");
-    if (result == ui::phone_gpu::Result::kPresented &&
-        !std::exchange(s.logged, true))
-      LOG(WARNING) << "OHOS phone Vulkan: first shared NativeBuffer frame "
-                      "presented; active mode="
-                   << static_cast<uint32_t>(s.color.mode)
-                   << " native_format=" << ui::OhosOutputNativeFormat(s.color)
-                   << " color_generation=" << s.color_generation;
+    if (!slot_valid) {
+      if (fd >= 0)
+        close(fd);
+      ui::DiscardOhosPhoneGpuBuffer(s.widget, std::exchange(s.lease, 0));
+    } else {
+      ui::phone_gpu::DamageRect damage{};
+      const ui::phone_gpu::DamageRect* damage_ptr = nullptr;
+      if (s.partial_swap && !drawn.IsEmpty() && drawn != bounds) {
+        damage = {static_cast<uint32_t>(drawn.x()),
+                  static_cast<uint32_t>(drawn.y()),
+                  static_cast<uint32_t>(drawn.width()),
+                  static_cast<uint32_t>(drawn.height())};
+        damage_ptr = &damage;
+      }
+      // A successful Vulkan export may return -1 for an already signaled fence.
+      result = ui::PresentOhosPhoneGpuBuffer(s.widget, std::exchange(s.lease, 0),
+                                             fd, s.color, s.color_generation,
+                                             damage_ptr);
+      if (result == ui::phone_gpu::Result::kFailed)
+        s.ColorFailure("present shared buffer");
+      if (result == ui::phone_gpu::Result::kPresented) {
+        if (s.partial_swap) {
+          ++s.frame_number;
+          if (it != s.imports.end()) {
+            it->second.ever_rendered = true;
+            it->second.last_presented_frame = s.frame_number;
+          }
+          if (s.warmup_full_frames > 0)
+            --s.warmup_full_frames;
+          s.recent_damages.push_back(full_frame ? bounds : drawn);
+          const size_t max_history =
+              std::max<size_t>(1, s.buffer_queue_size) - 1;
+          while (s.recent_damages.size() > max_history)
+            s.recent_damages.pop_front();
+        }
+        if (!std::exchange(s.logged, true)) {
+          LOG(WARNING) << "OHOS phone Vulkan: first shared NativeBuffer frame "
+                          "presented; active mode="
+                       << static_cast<uint32_t>(s.color.mode)
+                       << " native_format=" << ui::OhosOutputNativeFormat(s.color)
+                       << " color_generation=" << s.color_generation;
+        }
+      }
+    }
   }
   s.current.reset();
   s.RetireSemaphores();
@@ -617,23 +824,25 @@ void SkiaOutputDeviceOhosPhoneVulkan::Present(
       presentation = gfx::PresentationFeedback(now, interval, 0);
     }
   }
-  const gfx::Size size(s.info.width(), s.info.height());
-  // A temporary surface/size mismatch rendered only to scratch. An ACK would
-  // consume its damage even though nothing reached the native window. Static
-  // auxiliary windows can then stop drawing after their opening animation,
-  // leaving successful-presentation callbacks pending. Ask Viz for full damage
-  // and another frame; retain failed presentation feedback until a real buffer
-  // is submitted. This also keeps fullscreen's presentation watchdog effective.
   const auto swap_result = result == ui::phone_gpu::Result::kPresented
                                ? gfx::SwapResult::SWAP_ACK
                                : gfx::SwapResult::SWAP_NAK_RECREATE_BUFFERS;
   if (result != ui::phone_gpu::Result::kPresented) {
+    if (s.partial_swap)
+      s.ResetDamageTracking();
     TRACE_EVENT_INSTANT("gpu", "OhosPhoneVulkanPresentationDropped", "widget",
                         s.widget, "width", size.width(), "height", size.height());
   }
+  const std::optional<gfx::Rect> next_damage =
+      s.partial_swap
+          ? std::optional<gfx::Rect>(
+                swap_result == gfx::SwapResult::SWAP_ACK
+                    ? s.ComputeNextBufferDamage(bounds)
+                    : bounds)
+          : std::nullopt;
   StartSwapBuffers({});
   FinishSwapBuffers(gfx::SwapCompletionResult(swap_result), size,
-                    std::move(frame));
+                    std::move(frame), next_damage);
   std::move(feedback).Run(presentation);
 }
 void SkiaOutputDeviceOhosPhoneVulkan::SetPreferredFrameInterval(

@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <ranges>
+#include <thread>
 #include <utility>
 
 #include "base/check.h"
@@ -72,22 +73,17 @@ bool OhosAudioOutputStream::Open() {
 
   {
     base::AutoLock auto_lock(lock_);
-    route_lost_ = false;
+    route_lost_.store(false, std::memory_order_release);
     interrupted_pause_ = false;
     interrupted_stop_ = false;
-    ducking_scale_ = 1.0;
+    ducking_scale_.store(1.0, std::memory_order_release);
+    use_audio_timestamp_info_ = true;
+    fifo_buffered_frames_ = 0;
     frames_written_since_reset_ = 0;
     last_frame_position_ = 0;
     frame_position_wrap_offset_ = 0;
     last_underflow_count_ = 0;
     pending_glitch_info_ = {};
-  }
-
-  OH_AudioStreamBuilder* builder = nullptr;
-  if (!IsSuccess(
-          OH_AudioStreamBuilder_Create(&builder, AUDIOSTREAM_TYPE_RENDERER))) {
-    LOG(ERROR) << "OHAudio failed to create a renderer builder";
-    return false;
   }
 
   callback_context_ = std::make_shared<CallbackContext>(this);
@@ -96,8 +92,6 @@ bool OhosAudioOutputStream::Open() {
   const bool is_playback =
       params_.format() == AudioParameters::AUDIO_PCM_LINEAR ||
       params_.latency_tag() == AudioLatency::Type::kPlayback;
-  const auto latency_mode = is_playback ? AUDIOSTREAM_LATENCY_MODE_NORMAL
-                                        : AUDIOSTREAM_LATENCY_MODE_FAST;
   const bool use_voice_comm = force_communication_ ||
                               params_.latency_tag() == AudioLatency::Type::kRtc ||
                               audio_manager_->IsCommunicationModeEnabled();
@@ -106,37 +100,61 @@ bool OhosAudioOutputStream::Open() {
   const OH_AudioChannelLayout channel_layout =
       ChannelLayoutToOhos(params_.channel_layout());
 
-  const bool configured =
-      IsSuccess(OH_AudioStreamBuilder_SetSamplingRate(builder,
-                                                      params_.sample_rate())) &&
-      IsSuccess(
-          OH_AudioStreamBuilder_SetChannelCount(builder, params_.channels())) &&
-      (channel_layout == CH_LAYOUT_UNKNOWN ||
-       IsSuccess(
-           OH_AudioStreamBuilder_SetChannelLayout(builder, channel_layout))) &&
-      IsSuccess(OH_AudioStreamBuilder_SetSampleFormat(
-          builder, AUDIOSTREAM_SAMPLE_S16LE)) &&
-      IsSuccess(OH_AudioStreamBuilder_SetEncodingType(
-          builder, AUDIOSTREAM_ENCODING_TYPE_RAW)) &&
-      IsSuccess(OH_AudioStreamBuilder_SetLatencyMode(builder, latency_mode)) &&
-      IsSuccess(OH_AudioStreamBuilder_SetRendererInfo(builder, stream_usage)) &&
-      (is_playback || params_.frames_per_buffer() <= 0 ||
-       IsSuccess(OH_AudioStreamBuilder_SetFrameSizeInCallback(
-           builder, params_.frames_per_buffer()))) &&
-      IsSuccess(OH_AudioStreamBuilder_SetRendererWriteDataCallback(
-          builder, &OhosAudioOutputStream::OnWriteData, context_raw)) &&
-      IsSuccess(OH_AudioStreamBuilder_SetRendererOutputDeviceChangeCallback(
-          builder, &OhosAudioOutputStream::OnDeviceChange, context_raw)) &&
-      IsSuccess(OH_AudioStreamBuilder_SetRendererInterruptCallback(
-          builder, &OhosAudioOutputStream::OnInterruptEvent, context_raw)) &&
-      IsSuccess(OH_AudioStreamBuilder_SetRendererErrorCallback(
-          builder, &OhosAudioOutputStream::OnError, context_raw)) &&
-      IsSuccess(OH_AudioStreamBuilder_GenerateRenderer(builder, &renderer_));
+  auto try_generate_renderer = [&](OH_AudioStream_LatencyMode mode,
+                                   bool set_frame_size) {
+    OH_AudioStreamBuilder* builder = nullptr;
+    if (!IsSuccess(
+            OH_AudioStreamBuilder_Create(&builder, AUDIOSTREAM_TYPE_RENDERER))) {
+      LOG(ERROR) << "OHAudio failed to create a renderer builder";
+      return false;
+    }
+    const bool ok =
+        IsSuccess(OH_AudioStreamBuilder_SetSamplingRate(
+            builder, params_.sample_rate())) &&
+        IsSuccess(
+            OH_AudioStreamBuilder_SetChannelCount(builder, params_.channels())) &&
+        (channel_layout == CH_LAYOUT_UNKNOWN ||
+         IsSuccess(
+             OH_AudioStreamBuilder_SetChannelLayout(builder, channel_layout))) &&
+        IsSuccess(OH_AudioStreamBuilder_SetSampleFormat(
+            builder, AUDIOSTREAM_SAMPLE_S16LE)) &&
+        IsSuccess(OH_AudioStreamBuilder_SetEncodingType(
+            builder, AUDIOSTREAM_ENCODING_TYPE_RAW)) &&
+        IsSuccess(OH_AudioStreamBuilder_SetLatencyMode(builder, mode)) &&
+        IsSuccess(
+            OH_AudioStreamBuilder_SetRendererInfo(builder, stream_usage)) &&
+        (!set_frame_size || params_.frames_per_buffer() <= 0 ||
+         IsSuccess(OH_AudioStreamBuilder_SetFrameSizeInCallback(
+             builder, params_.frames_per_buffer()))) &&
+        IsSuccess(OH_AudioStreamBuilder_SetRendererWriteDataCallback(
+            builder, &OhosAudioOutputStream::OnWriteData, context_raw)) &&
+        IsSuccess(OH_AudioStreamBuilder_SetRendererOutputDeviceChangeCallback(
+            builder, &OhosAudioOutputStream::OnDeviceChange, context_raw)) &&
+        IsSuccess(OH_AudioStreamBuilder_SetRendererInterruptCallback(
+            builder, &OhosAudioOutputStream::OnInterruptEvent, context_raw)) &&
+        IsSuccess(OH_AudioStreamBuilder_SetRendererErrorCallback(
+            builder, &OhosAudioOutputStream::OnError, context_raw)) &&
+        IsSuccess(OH_AudioStreamBuilder_GenerateRenderer(builder, &renderer_));
+    const OH_AudioStream_Result destroy_result =
+        OH_AudioStreamBuilder_Destroy(builder);
+    if (!IsSuccess(destroy_result)) {
+      LOG(WARNING) << "OHAudio failed to destroy a renderer builder";
+    }
+    if (!ok && renderer_) {
+      OH_AudioRenderer_Release(renderer_);
+      renderer_ = nullptr;
+    }
+    return ok;
+  };
 
-  const OH_AudioStream_Result destroy_result =
-      OH_AudioStreamBuilder_Destroy(builder);
-  if (!IsSuccess(destroy_result)) {
-    LOG(WARNING) << "OHAudio failed to destroy a renderer builder";
+  bool configured = try_generate_renderer(
+      is_playback ? AUDIOSTREAM_LATENCY_MODE_NORMAL : AUDIOSTREAM_LATENCY_MODE_FAST,
+      !is_playback);
+  if (!configured && !is_playback) {
+    LOG(WARNING)
+        << "OHAudio fast output stream setup failed; falling back to normal";
+    configured =
+        try_generate_renderer(AUDIOSTREAM_LATENCY_MODE_NORMAL, false);
   }
 
   if (!configured) {
@@ -161,15 +179,11 @@ bool OhosAudioOutputStream::Open() {
     return false;
   }
 
-  double current_volume = 1.0;
-  {
-    base::AutoLock auto_lock(lock_);
-    current_volume = volume_;
-    uint32_t initial_underflows = 0;
-    if (IsSuccess(
-            OH_AudioRenderer_GetUnderflowCount(renderer_, &initial_underflows))) {
-      last_underflow_count_ = initial_underflows;
-    }
+  const double current_volume = volume_.load(std::memory_order_acquire);
+  uint32_t initial_underflows = 0;
+  if (IsSuccess(
+          OH_AudioRenderer_GetUnderflowCount(renderer_, &initial_underflows))) {
+    last_underflow_count_ = initial_underflows;
   }
   if (current_volume == 0.0) {
     OH_AudioRenderer_SetSilentModeAndMixWithOthers(renderer_, true);
@@ -190,22 +204,30 @@ void OhosAudioOutputStream::Start(AudioSourceCallback* callback) {
   {
     base::AutoLock auto_lock(lock_);
     CHECK(!callback_);
-    if (route_lost_) {
+    if (route_lost_.load(std::memory_order_acquire)) {
       callback->OnError(AudioSourceCallback::ErrorType::kDeviceChange);
       return;
     }
     interrupted_pause_ = false;
     interrupted_stop_ = false;
-    frames_written_since_reset_ = 0;
-    last_frame_position_ = 0;
-    frame_position_wrap_offset_ = 0;
     callback_ = callback;
   }
+  rt_callback_ = callback;
+  fifo_buffered_frames_ = 0;
+  frames_written_since_reset_ = 0;
+  last_frame_position_ = 0;
+  frame_position_wrap_offset_ = 0;
+  streaming_.store(true, std::memory_order_release);
 
   if (renderer_ && IsSuccess(OH_AudioRenderer_Start(renderer_))) {
     return;
   }
 
+  streaming_.store(false, std::memory_order_release);
+  while (fill_in_flight_.load(std::memory_order_acquire) != 0) {
+    std::this_thread::yield();
+  }
+  rt_callback_ = nullptr;
   {
     base::AutoLock auto_lock(lock_);
     callback_ = nullptr;
@@ -226,22 +248,30 @@ void OhosAudioOutputStream::Stop() {
     callback_ = nullptr;
     interrupted_pause_ = false;
     interrupted_stop_ = false;
-    if (pull_fifo_) {
-      pull_fifo_->Clear();
-    }
   }
 
-  if (!renderer_) {
-    return;
+  // Stop OHAudio and drain any active RT callback BEFORE clearing FIFO/state.
+  streaming_.store(false, std::memory_order_release);
+  bool stop_failed = false;
+  if (renderer_) {
+    OH_AudioStream_State state = AUDIOSTREAM_STATE_INVALID;
+    if (!IsSuccess(OH_AudioRenderer_GetCurrentState(renderer_, &state)) ||
+        (state != AUDIOSTREAM_STATE_STOPPED &&
+         state != AUDIOSTREAM_STATE_RELEASED &&
+         state != AUDIOSTREAM_STATE_PREPARED &&
+         state != AUDIOSTREAM_STATE_NEW)) {
+      stop_failed = !IsSuccess(OH_AudioRenderer_Stop(renderer_));
+    }
   }
-  OH_AudioStream_State state = AUDIOSTREAM_STATE_INVALID;
-  if (IsSuccess(OH_AudioRenderer_GetCurrentState(renderer_, &state)) &&
-      (state == AUDIOSTREAM_STATE_STOPPED ||
-       state == AUDIOSTREAM_STATE_RELEASED ||
-       state == AUDIOSTREAM_STATE_PREPARED || state == AUDIOSTREAM_STATE_NEW)) {
-    return;
+  while (fill_in_flight_.load(std::memory_order_acquire) != 0) {
+    std::this_thread::yield();
   }
-  if (!IsSuccess(OH_AudioRenderer_Stop(renderer_))) {
+  rt_callback_ = nullptr;
+  if (pull_fifo_) {
+    pull_fifo_->Clear();
+  }
+  fifo_buffered_frames_ = 0;
+  if (stop_failed && error_callback) {
     error_callback->OnError(AudioSourceCallback::ErrorType::kUnknown);
   }
 }
@@ -251,12 +281,8 @@ void OhosAudioOutputStream::SetVolume(double volume) {
   if (volume < 0.0 || volume > 1.0) {
     return;
   }
-  bool mute_toggled = false;
-  {
-    base::AutoLock auto_lock(lock_);
-    mute_toggled = (volume_ == 0.0) != (volume == 0.0);
-    volume_ = volume;
-  }
+  const double prev = volume_.exchange(volume, std::memory_order_release);
+  const bool mute_toggled = (prev == 0.0) != (volume == 0.0);
   if (renderer_ && mute_toggled) {
     OH_AudioRenderer_SetSilentModeAndMixWithOthers(renderer_, volume == 0.0);
   }
@@ -265,8 +291,7 @@ void OhosAudioOutputStream::SetVolume(double volume) {
 void OhosAudioOutputStream::GetVolume(double* volume) {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   CHECK(volume);
-  base::AutoLock auto_lock(lock_);
-  *volume = volume_;
+  *volume = volume_.load(std::memory_order_acquire);
 }
 
 void OhosAudioOutputStream::Close() {
@@ -290,11 +315,11 @@ void OhosAudioOutputStream::Close() {
 
 void OhosAudioOutputStream::Flush() {
   DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
-  {
-    base::AutoLock auto_lock(lock_);
+  if (!streaming_.load(std::memory_order_acquire)) {
     if (pull_fifo_) {
       pull_fifo_->Clear();
     }
+    fifo_buffered_frames_ = 0;
     frames_written_since_reset_ = 0;
     last_frame_position_ = 0;
     frame_position_wrap_offset_ = 0;
@@ -390,16 +415,13 @@ void OhosAudioOutputStream::HandleDeviceChange(
   if (!explicit_lost && !default_lost) {
     return;
   }
-  base::AutoLock auto_lock(lock_);
-  if (explicit_lost) {
-    if (route_lost_) {
-      return;
-    }
-    route_lost_ = true;
+  if (explicit_lost && route_lost_.exchange(true, std::memory_order_acq_rel)) {
+    return;
   }
-  if (callback_) {
-    callback_->OnError(AudioSourceCallback::ErrorType::kDeviceChange);
-  }
+  audio_manager_->GetTaskRunner()->PostTask(
+      FROM_HERE,
+      base::BindOnce(&OhosAudioOutputStream::NotifyDeviceChange, weak_this_,
+                     explicit_lost));
 }
 
 void OhosAudioOutputStream::HandleInterruptEvent(
@@ -414,17 +436,18 @@ void OhosAudioOutputStream::HandleInterruptEvent(
       } else if (hint == AUDIOSTREAM_INTERRUPT_HINT_STOP) {
         interrupted_stop_ = true;
       } else if (hint == AUDIOSTREAM_INTERRUPT_HINT_DUCK) {
-        ducking_scale_ = 0.2;
+        ducking_scale_.store(0.2, std::memory_order_release);
       } else if (hint == AUDIOSTREAM_INTERRUPT_HINT_UNDUCK) {
-        ducking_scale_ = 1.0;
+        ducking_scale_.store(1.0, std::memory_order_release);
       }
     } else if (type == AUDIOSTREAM_INTERRUPT_SHARE) {
       if (hint == AUDIOSTREAM_INTERRUPT_HINT_RESUME) {
-        should_resume = callback_ != nullptr && !route_lost_;
+        should_resume = callback_ != nullptr &&
+                        !route_lost_.load(std::memory_order_acquire);
       } else if (hint == AUDIOSTREAM_INTERRUPT_HINT_DUCK) {
-        ducking_scale_ = 0.2;
+        ducking_scale_.store(0.2, std::memory_order_release);
       } else if (hint == AUDIOSTREAM_INTERRUPT_HINT_UNDUCK) {
-        ducking_scale_ = 1.0;
+        ducking_scale_.store(1.0, std::memory_order_release);
       }
     }
   }
@@ -443,23 +466,25 @@ void OhosAudioOutputStream::ResumeFromInterrupt() {
   bool should_start = false;
   {
     base::AutoLock auto_lock(lock_);
-    should_start = callback_ != nullptr && !route_lost_ &&
+    should_start = callback_ != nullptr &&
+                   !route_lost_.load(std::memory_order_acquire) &&
                    (interrupted_pause_ || interrupted_stop_);
   }
   if (!should_start) {
     return;
   }
+  streaming_.store(true, std::memory_order_release);
   if (IsSuccess(OH_AudioRenderer_Start(renderer_))) {
     base::AutoLock auto_lock(lock_);
     interrupted_pause_ = false;
     interrupted_stop_ = false;
   } else {
+    streaming_.store(false, std::memory_order_release);
     ReportError(AudioSourceCallback::ErrorType::kUnknown);
   }
 }
 
-base::TimeDelta OhosAudioOutputStream::ComputeOutputDelayLocked() {
-  lock_.AssertAcquired();
+base::TimeDelta OhosAudioOutputStream::ComputeOutputDelay() {
   const base::TimeDelta fallback_delay = AudioOutputStream::BoundedDelay(
       AudioTimestampHelper::FramesToTime(params_.frames_per_buffer(),
                                          params_.sample_rate()));
@@ -469,11 +494,18 @@ base::TimeDelta OhosAudioOutputStream::ComputeOutputDelayLocked() {
 
   int64_t frame_position = 0;
   int64_t timestamp_ns = 0;
-  const bool got_ts =
-      IsSuccess(OH_AudioRenderer_GetAudioTimestampInfo(
-          renderer_, &frame_position, &timestamp_ns)) ||
-      IsSuccess(OH_AudioRenderer_GetTimestamp(
-          renderer_, CLOCK_MONOTONIC, &frame_position, &timestamp_ns));
+  bool got_ts = false;
+  if (use_audio_timestamp_info_) {
+    got_ts = IsSuccess(OH_AudioRenderer_GetAudioTimestampInfo(
+        renderer_, &frame_position, &timestamp_ns));
+    if (!got_ts) {
+      use_audio_timestamp_info_ = false;
+    }
+  }
+  if (!got_ts) {
+    got_ts = IsSuccess(OH_AudioRenderer_GetTimestamp(
+        renderer_, CLOCK_MONOTONIC, &frame_position, &timestamp_ns));
+  }
   if (!got_ts || timestamp_ns <= 0) {
     return fallback_delay;
   }
@@ -513,8 +545,7 @@ base::TimeDelta OhosAudioOutputStream::ComputeOutputDelayLocked() {
   return AudioOutputStream::BoundedDelay(raw_delay);
 }
 
-void OhosAudioOutputStream::UpdateUnderflowGlitchesLocked() {
-  lock_.AssertAcquired();
+void OhosAudioOutputStream::UpdateUnderflowGlitches() {
   if (!renderer_) {
     return;
   }
@@ -543,18 +574,36 @@ OH_AudioData_Callback_Result OhosAudioOutputStream::FillBuffer(void* buffer,
   auto samples =
       UNSAFE_BUFFERS(base::span(static_cast<int16_t*>(buffer), sample_count));
 
-  base::AutoLock auto_lock(lock_);
-  if (!callback_ || route_lost_ || !audio_bus_ || !pull_fifo_ ||
-      sample_count % params_.channels() != 0) {
+  fill_in_flight_.fetch_add(1, std::memory_order_acq_rel);
+  struct InFlightGuard {
+    std::atomic<uint32_t>& count;
+    ~InFlightGuard() { count.fetch_sub(1, std::memory_order_release); }
+  } guard{fill_in_flight_};
+
+  if (!streaming_.load(std::memory_order_acquire) || !rt_callback_ ||
+      route_lost_.load(std::memory_order_acquire) || !audio_bus_ ||
+      !pull_fifo_ || sample_count % params_.channels() != 0) {
     std::ranges::fill(samples, 0);
     return AUDIO_DATA_CALLBACK_RESULT_VALID;
   }
 
-  UpdateUnderflowGlitchesLocked();
-  current_callback_delay_ = ComputeOutputDelayLocked();
+  UpdateUnderflowGlitches();
+  current_callback_delay_ = ComputeOutputDelay();
   current_callback_frames_ = 0;
 
+  const double effective_volume =
+      volume_.load(std::memory_order_relaxed) *
+      ducking_scale_.load(std::memory_order_relaxed);
   const size_t total_frames = sample_count / params_.channels();
+  if (fifo_buffered_frames_ == 0 &&
+      total_frames == static_cast<size_t>(audio_bus_->frames())) {
+    PullAudioData(0, audio_bus_.get());
+    audio_bus_->Scale(effective_volume);
+    audio_bus_->ToInterleavedPartial<SignedInt16SampleTypeTraits>(0u, samples);
+    frames_written_since_reset_ += total_frames;
+    return AUDIO_DATA_CALLBACK_RESULT_VALID;
+  }
+
   while (!samples.empty()) {
     const size_t frames_to_pull =
         std::min(samples.size() / params_.channels(),
@@ -565,8 +614,11 @@ OH_AudioData_Callback_Result OhosAudioOutputStream::FillBuffer(void* buffer,
     }
 
     pull_fifo_->Consume(audio_bus_.get(), frames_to_pull);
+    fifo_buffered_frames_ = fifo_buffered_frames_ >= frames_to_pull
+                                ? fifo_buffered_frames_ - frames_to_pull
+                                : 0;
     current_callback_frames_ += static_cast<int64_t>(frames_to_pull);
-    audio_bus_->Scale(volume_ * ducking_scale_);
+    audio_bus_->Scale(effective_volume);
 
     const size_t samples_to_write = frames_to_pull * params_.channels();
     audio_bus_->ToInterleavedPartial<SignedInt16SampleTypeTraits>(
@@ -578,16 +630,21 @@ OH_AudioData_Callback_Result OhosAudioOutputStream::FillBuffer(void* buffer,
 }
 
 void OhosAudioOutputStream::RefillFifo(int frame_delay, AudioBus* destination) {
-  lock_.AssertAcquired();
-  CHECK(callback_);
+  fifo_buffered_frames_ += static_cast<size_t>(destination->frames());
+  PullAudioData(frame_delay, destination);
+}
+
+void OhosAudioOutputStream::PullAudioData(int frame_delay,
+                                          AudioBus* destination) {
+  CHECK(rt_callback_);
 
   const base::TimeDelta delay = AudioOutputStream::BoundedDelay(
       current_callback_delay_ +
       AudioTimestampHelper::FramesToTime(current_callback_frames_ + frame_delay,
                                          params_.sample_rate()));
   const AudioGlitchInfo glitch_info = std::exchange(pending_glitch_info_, {});
-  const int frames_filled =
-      callback_->OnMoreData(delay, base::TimeTicks::Now(), glitch_info, destination);
+  const int frames_filled = rt_callback_->OnMoreData(
+      delay, base::TimeTicks::Now(), glitch_info, destination);
   if (frames_filled <= 0) {
     destination->Zero();
     return;
@@ -599,7 +656,25 @@ void OhosAudioOutputStream::RefillFifo(int frame_delay, AudioBus* destination) {
   }
 }
 
+void OhosAudioOutputStream::NotifyDeviceChange(bool mark_route_lost) {
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
+  if (mark_route_lost) {
+    route_lost_.store(true, std::memory_order_release);
+  }
+  base::AutoLock auto_lock(lock_);
+  if (callback_) {
+    callback_->OnError(AudioSourceCallback::ErrorType::kDeviceChange);
+  }
+}
+
 void OhosAudioOutputStream::ReportError(AudioSourceCallback::ErrorType type) {
+  if (!audio_manager_->GetTaskRunner()->BelongsToCurrentThread()) {
+    audio_manager_->GetTaskRunner()->PostTask(
+        FROM_HERE, base::BindOnce(&OhosAudioOutputStream::ReportError,
+                                  weak_this_, type));
+    return;
+  }
+  DCHECK_CALLED_ON_VALID_SEQUENCE(sequence_checker_);
   base::AutoLock auto_lock(lock_);
   if (callback_) {
     callback_->OnError(type);

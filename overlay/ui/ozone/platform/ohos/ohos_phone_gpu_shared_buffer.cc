@@ -16,6 +16,7 @@
 #include "ui/ozone/platform/ohos/ohos_output_color_config.h"
 
 namespace ui::phone_gpu {
+static_assert(kSharedImageRgbx8888 == NATIVEBUFFER_PIXEL_FMT_RGBX_8888);
 static_assert(kSharedImageRgba8888 == NATIVEBUFFER_PIXEL_FMT_RGBA_8888);
 static_assert(kSharedImageBgra8888 == NATIVEBUFFER_PIXEL_FMT_BGRA_8888);
 static_assert(kSharedImageRgba1010102 == NATIVEBUFFER_PIXEL_FMT_RGBA_1010102);
@@ -29,12 +30,14 @@ bool IsDisconnectedConsumerError(int result) {
 using WriteBuffer = int32_t (*)(OH_NativeBuffer*, OHIPCParcel*);
 using ReadBuffer = int32_t (*)(OHIPCParcel*, OH_NativeBuffer**);
 WriteBuffer Writer() {
-  return reinterpret_cast<WriteBuffer>(
+  static const WriteBuffer writer = reinterpret_cast<WriteBuffer>(
       dlsym(RTLD_DEFAULT, "OH_NativeBuffer_WriteToParcel"));
+  return writer;
 }
 ReadBuffer Reader() {
-  return reinterpret_cast<ReadBuffer>(
+  static const ReadBuffer reader = reinterpret_cast<ReadBuffer>(
       dlsym(RTLD_DEFAULT, "OH_NativeBuffer_ReadFromParcel"));
+  return reader;
 }
 using Parcel = std::unique_ptr<OHIPCParcel, decltype(&OH_IPCParcel_Destroy)>;
 
@@ -214,13 +217,113 @@ bool ExportSharedImage(OH_NativeBuffer* native, SharedMessage* message) {
   message->CloseFds();
   return false;
 }
+SharedBufferWindowCache::~SharedBufferWindowCache() {
+  Reset();
+}
+bool SharedBufferWindowCache::MatchesConfig(void* window,
+                                            int32_t format,
+                                            uint64_t usage,
+                                            uint32_t width,
+                                            uint32_t height) const {
+  auto it = windows_.find(window);
+  return it != windows_.end() && it->second.configured &&
+         it->second.format == format && it->second.usage == usage &&
+         it->second.width == width && it->second.height == height;
+}
+void SharedBufferWindowCache::RecordConfig(void* window,
+                                           uint64_t widget,
+                                           int32_t format,
+                                           uint64_t usage,
+                                           uint32_t width,
+                                           uint32_t height,
+                                           uint32_t queue_size) {
+  auto* native_window = static_cast<OHNativeWindow*>(window);
+  if (!native_window)
+    return;
+  auto it = windows_.find(window);
+  if (it == windows_.end()) {
+    Prune();
+    OH_NativeWindow_NativeObjectReference(native_window);
+    it = windows_.try_emplace(window, Entry{}).first;
+  }
+  it->second.widget = widget;
+  it->second.configured = true;
+  it->second.format = format;
+  it->second.usage = usage;
+  it->second.width = width;
+  it->second.height = height;
+  it->second.queue_size = queue_size;
+  it->second.colors.clear();
+  it->second.exported.clear();
+}
+uint32_t SharedBufferWindowCache::QueueSize(void* window) const {
+  auto it = windows_.find(window);
+  return it != windows_.end() ? it->second.queue_size : 0;
+}
+bool SharedBufferWindowCache::HasColor(void* window,
+                                       uint32_t seq,
+                                       const OhosOutputColor& color) const {
+  auto it = windows_.find(window);
+  if (it == windows_.end())
+    return false;
+  auto color_it = it->second.colors.find(seq);
+  return color_it != it->second.colors.end() && color_it->second == color;
+}
+void SharedBufferWindowCache::RecordColor(void* window,
+                                          uint32_t seq,
+                                          const OhosOutputColor& color) {
+  auto it = windows_.find(window);
+  if (it != windows_.end())
+    it->second.colors.insert_or_assign(seq, color);
+}
+bool SharedBufferWindowCache::IsExported(void* window, uint32_t seq) const {
+  auto it = windows_.find(window);
+  return it != windows_.end() && it->second.exported.contains(seq);
+}
+void SharedBufferWindowCache::MarkExported(void* window, uint32_t seq) {
+  auto it = windows_.find(window);
+  if (it != windows_.end())
+    it->second.exported.insert(seq);
+}
+void SharedBufferWindowCache::InvalidateWindow(void* window) {
+  auto it = windows_.find(window);
+  if (it == windows_.end())
+    return;
+  OH_NativeWindow_NativeObjectUnreference(static_cast<OHNativeWindow*>(window));
+  windows_.erase(it);
+}
+void SharedBufferWindowCache::Prune() {
+  for (auto it = windows_.begin(); it != windows_.end();) {
+    auto surface = AcquireOhosNativeSurfaceForPhoneGpu(it->second.widget);
+    const bool current = surface && surface->window == it->first;
+    if (surface && surface->window)
+      OH_NativeWindow_NativeObjectUnreference(surface->window);
+    if (current) {
+      ++it;
+    } else {
+      OH_NativeWindow_NativeObjectUnreference(
+          static_cast<OHNativeWindow*>(it->first));
+      it = windows_.erase(it);
+    }
+  }
+}
+void SharedBufferWindowCache::Reset() {
+  for (auto& [target, entry] : windows_) {
+    OH_NativeWindow_NativeObjectUnreference(
+        static_cast<OHNativeWindow*>(target));
+  }
+  windows_.clear();
+}
 SharedBufferColorState::~SharedBufferColorState() {
   Reset();
 }
 bool SharedBufferColorState::Prepare(void* target,
                                      uint64_t widget,
                                      const OhosOutputColor& color,
-                                     bool idle) {
+                                     bool idle,
+                                     bool* cleaned_cache) {
+  if (cleaned_cache)
+    *cleaned_cache = false;
   auto* window = static_cast<OHNativeWindow*>(target);
   if (!window)
     return false;
@@ -232,14 +335,20 @@ bool SharedBufferColorState::Prepare(void* target,
     OH_NativeWindow_NativeObjectReference(window);
     found = windows_.try_emplace(target, WindowState{widget, {}}).first;
   }
-  const bool prepared = found->second.color.Prepare(color, idle, [window] {
-    const int result = OH_NativeWindow_CleanCache(window);
-    LOG(WARNING) << "OHOS phone output: retire HDR buffers before SDR, result="
-                 << result;
-    if (result && !IsDisconnectedConsumerError(result))
-      ready.store(false);
-    return result == 0 || IsDisconnectedConsumerError(result);
-  });
+  bool cleaned = false;
+  const bool prepared =
+      found->second.color.Prepare(color, idle, [window, &cleaned] {
+        cleaned = true;
+        const int result = OH_NativeWindow_CleanCache(window);
+        LOG(WARNING)
+            << "OHOS phone output: retire HDR buffers before SDR, result="
+            << result;
+        if (result && !IsDisconnectedConsumerError(result))
+          ready.store(false);
+        return result == 0 || IsDisconnectedConsumerError(result);
+      });
+  if (cleaned_cache)
+    *cleaned_cache = cleaned;
   if (prepared && !found->second.color.dirty()) {
     OH_NativeWindow_NativeObjectUnreference(window);
     windows_.erase(found);
@@ -321,7 +430,13 @@ SharedBufferLease::~SharedBufferLease() {
   if (window)
     OH_NativeWindow_NativeObjectUnreference(window);
 }
-SharedBufferLease::AcquireResult SharedBufferLease::Acquire(void* target, SharedMessage* m) {
+SharedBufferLease::AcquireResult SharedBufferLease::Acquire(
+    void* target,
+    SharedMessage* m,
+    SharedBufferWindowCache* cache,
+    const uint32_t* client_cached_keys,
+    size_t client_cached_key_count,
+    bool allow_cached_reply) {
   if (!target || window_ || !ready.load()) {
     LOG(ERROR) << "OHOS shared buffer: step=acquire-state target="
                << (target != nullptr)
@@ -331,25 +446,43 @@ SharedBufferLease::AcquireResult SharedBufferLease::Acquire(void* target, Shared
   }
   auto* window = static_cast<OHNativeWindow*>(target);
   const auto& p = m->packet;
+  const int32_t native_format =
+      static_cast<int32_t>(OhosOutputNativeFormat(p.color));
   const uint64_t usage = NATIVEBUFFER_USAGE_MEM_DMA |
                          NATIVEBUFFER_USAGE_HW_RENDER |
                          NATIVEBUFFER_USAGE_HW_TEXTURE;
-  if (!BufferStep(p, "set-format",
-                  OH_NativeWindow_NativeWindowHandleOpt(
-                      window, SET_FORMAT,
-                      static_cast<int32_t>(OhosOutputNativeFormat(p.color)))) ||
-      !BufferStep(
-          p, "set-usage",
-          OH_NativeWindow_NativeWindowHandleOpt(window, SET_USAGE, usage)) ||
-      !BufferStep(
-          p, "set-geometry",
-          OH_NativeWindow_NativeWindowHandleOpt(
-              window, SET_BUFFER_GEOMETRY, static_cast<int32_t>(p.width),
-              static_cast<int32_t>(p.height))) ||
-      !BufferStep(p, "set-timeout",
-                  OH_NativeWindow_NativeWindowHandleOpt(window, SET_TIMEOUT,
-                                                        int32_t{200})))
-    return AcquireResult::kFailed;
+  uint32_t queue_size = cache ? cache->QueueSize(window) : 0;
+  if (!cache ||
+      !cache->MatchesConfig(window, native_format, usage, p.width, p.height)) {
+    if (!BufferStep(p, "set-format",
+                    OH_NativeWindow_NativeWindowHandleOpt(window, SET_FORMAT,
+                                                          native_format)) ||
+        !BufferStep(p, "set-usage",
+                    OH_NativeWindow_NativeWindowHandleOpt(window, SET_USAGE,
+                                                          usage)) ||
+        !BufferStep(p, "set-geometry",
+                    OH_NativeWindow_NativeWindowHandleOpt(
+                        window, SET_BUFFER_GEOMETRY,
+                        static_cast<int32_t>(p.width),
+                        static_cast<int32_t>(p.height))) ||
+        !BufferStep(p, "set-timeout",
+                    OH_NativeWindow_NativeWindowHandleOpt(window, SET_TIMEOUT,
+                                                          int32_t{200}))) {
+      if (cache)
+        cache->InvalidateWindow(window);
+      return AcquireResult::kFailed;
+    }
+    int32_t reported_queue_size = 0;
+    queue_size =
+        (OH_NativeWindow_NativeWindowHandleOpt(window, GET_BUFFERQUEUE_SIZE,
+                                               &reported_queue_size) == 0 &&
+         reported_queue_size >= 2 && reported_queue_size <= 8)
+            ? static_cast<uint32_t>(reported_queue_size)
+            : 0;
+    if (cache)
+      cache->RecordConfig(window, p.widget, native_format, usage, p.width,
+                          p.height, queue_size);
+  }
   OHNativeWindowBuffer* buffer = nullptr;
   int fence = -1;
   const int request_result =
@@ -360,6 +493,8 @@ SharedBufferLease::AcquireResult SharedBufferLease::Acquire(void* target, Shared
     // process-global shared allocator.
     if (fence >= 0)
       close(fence);
+    if (cache && IsDisconnectedConsumerError(request_result))
+      cache->InvalidateWindow(window);
     LOG(WARNING) << "OHOS shared buffer: queue temporarily unavailable widget="
                  << p.widget << " sequence=" << p.sequence
                  << " err=" << request_result
@@ -369,10 +504,15 @@ SharedBufferLease::AcquireResult SharedBufferLease::Acquire(void* target, Shared
   if (!BufferStep(p, "request-buffer", request_result)) {
     if (fence >= 0)
       close(fence);
+    if (cache)
+      cache->InvalidateWindow(window);
     return AcquireResult::kFailed;
   }
   window_ = window;
   buffer_ = buffer;
+  width_ = p.width;
+  height_ = p.height;
+  m->packet.result = queue_size;
   OH_NativeWindow_NativeObjectReference(window);
   OH_NativeWindow_NativeObjectReference(buffer);
   OH_NativeBuffer* native = nullptr;
@@ -383,17 +523,55 @@ SharedBufferLease::AcquireResult SharedBufferLease::Acquire(void* target, Shared
     LOG(ERROR) << "OHOS shared buffer: step=from-window-buffer null";
     encoded = false;
   }
-  if (encoded)
+  uint32_t seq = 0;
+  bool client_has_seq = false;
+  if (encoded) {
+    seq = OH_NativeBuffer_GetSeqNum(native);
+    if (allow_cached_reply && cache && cache->IsExported(window, seq) &&
+        client_cached_keys) {
+      for (size_t i = 0; i < client_cached_key_count; ++i) {
+        if (client_cached_keys[i] == seq) {
+          client_has_seq = true;
+          break;
+        }
+      }
+    }
+  }
+  bool fast_hit = false;
+  if (encoded && client_has_seq) {
+    OH_NativeBuffer_Config config{};
+    OH_NativeBuffer_GetConfig(native, &config);
+    if (config.width == static_cast<int32_t>(p.width) &&
+        config.height == static_cast<int32_t>(p.height) &&
+        config.format == native_format) {
+      m->packet.operation = SharedOp::kCachedBuffer;
+      m->packet.prefix.fill(0);
+      m->packet.prefix[0] = seq;
+      m->packet.fd_count = 0;
+      m->packet.tail_bytes = 0;
+      fast_hit = true;
+    }
+  }
+  if (encoded && !fast_hit) {
     encoded = Encode(native, m);
+    if (encoded && cache && seq && m->packet.prefix[0] == seq)
+      cache->MarkExported(window, seq);
+  }
   // Per-buffer tags travel with this lease. Never relabel an entire window
   // while its consumer may still hold older SDR/PQ frames.
   if (encoded) {
-    encoded = SetOhosBufferOutputColor(native, m->packet.color);
+    if (!cache || !seq || !cache->HasColor(window, seq, m->packet.color)) {
+      encoded = SetOhosBufferOutputColor(native, m->packet.color);
+      if (encoded && cache && seq)
+        cache->RecordColor(window, seq, m->packet.color);
+    }
   }
   if (!encoded) {
     if (fence >= 0)
       close(fence);
     m->CloseFds();
+    if (cache)
+      cache->InvalidateWindow(window);
     CancelBeforeDrawing();
     // Rejecting a 10-bit allocation must not disable the proven SDR allocator.
     if (m->packet.color.mode == OhosOutputMode::kSdr8)
@@ -406,7 +584,142 @@ SharedBufferLease::AcquireResult SharedBufferLease::Acquire(void* target, Shared
   }
   return AcquireResult::kAcquired;
 }
-bool SharedBufferLease::Present(int completion_fd, bool* disconnected) {
+SharedBufferLease::AcquireResult SharedBufferLease::AcquireLocal(
+    void* target,
+    SharedMessage* m,
+    SharedBufferWindowCache* cache,
+    OH_NativeBuffer** out_native,
+    uint64_t* out_allocation_bytes) {
+  if (out_native)
+    *out_native = nullptr;
+  if (out_allocation_bytes)
+    *out_allocation_bytes = 0;
+  if (!target || window_ || !ready.load()) {
+    return AcquireResult::kFailed;
+  }
+  auto* window = static_cast<OHNativeWindow*>(target);
+  const auto& p = m->packet;
+  const int32_t native_format =
+      static_cast<int32_t>(OhosOutputNativeFormat(p.color));
+  const uint64_t usage = NATIVEBUFFER_USAGE_MEM_DMA |
+                         NATIVEBUFFER_USAGE_HW_RENDER |
+                         NATIVEBUFFER_USAGE_HW_TEXTURE;
+  uint32_t queue_size = cache ? cache->QueueSize(window) : 0;
+  if (!cache ||
+      !cache->MatchesConfig(window, native_format, usage, p.width, p.height)) {
+    if (!BufferStep(p, "set-format",
+                    OH_NativeWindow_NativeWindowHandleOpt(window, SET_FORMAT,
+                                                          native_format)) ||
+        !BufferStep(p, "set-usage",
+                    OH_NativeWindow_NativeWindowHandleOpt(window, SET_USAGE,
+                                                          usage)) ||
+        !BufferStep(p, "set-geometry",
+                    OH_NativeWindow_NativeWindowHandleOpt(
+                        window, SET_BUFFER_GEOMETRY,
+                        static_cast<int32_t>(p.width),
+                        static_cast<int32_t>(p.height))) ||
+        !BufferStep(p, "set-timeout",
+                    OH_NativeWindow_NativeWindowHandleOpt(window, SET_TIMEOUT,
+                                                          int32_t{200}))) {
+      if (cache)
+        cache->InvalidateWindow(window);
+      return AcquireResult::kFailed;
+    }
+    int32_t reported_queue_size = 0;
+    queue_size =
+        (OH_NativeWindow_NativeWindowHandleOpt(window, GET_BUFFERQUEUE_SIZE,
+                                               &reported_queue_size) == 0 &&
+         reported_queue_size >= 2 && reported_queue_size <= 8)
+            ? static_cast<uint32_t>(reported_queue_size)
+            : 0;
+    if (cache)
+      cache->RecordConfig(window, p.widget, native_format, usage, p.width,
+                          p.height, queue_size);
+  }
+  OHNativeWindowBuffer* buffer = nullptr;
+  int fence = -1;
+  const int request_result =
+      OH_NativeWindow_NativeWindowRequestBuffer(window, &buffer, &fence);
+  if (request_result == NATIVE_ERROR_NO_BUFFER ||
+      IsDisconnectedConsumerError(request_result)) {
+    if (fence >= 0)
+      close(fence);
+    if (cache && IsDisconnectedConsumerError(request_result))
+      cache->InvalidateWindow(window);
+    return AcquireResult::kUnavailable;
+  }
+  if (!BufferStep(p, "request-buffer", request_result)) {
+    if (fence >= 0)
+      close(fence);
+    if (cache)
+      cache->InvalidateWindow(window);
+    return AcquireResult::kFailed;
+  }
+  window_ = window;
+  buffer_ = buffer;
+  width_ = p.width;
+  height_ = p.height;
+  m->packet.result = queue_size;
+  OH_NativeWindow_NativeObjectReference(window);
+  OH_NativeWindow_NativeObjectReference(buffer);
+  OH_NativeBuffer* native = nullptr;
+  bool ok =
+      BufferStep(p, "from-window-buffer",
+                 OH_NativeBuffer_FromNativeWindowBuffer(buffer, &native)) &&
+      native != nullptr;
+  OH_NativeBuffer_Config config{};
+  if (ok) {
+    OH_NativeBuffer_GetConfig(native, &config);
+    if (config.width != static_cast<int32_t>(p.width) ||
+        config.height != static_cast<int32_t>(p.height) ||
+        config.format != native_format) {
+      ok = false;
+    }
+  }
+  const uint32_t seq = ok ? OH_NativeBuffer_GetSeqNum(native) : 0;
+  if (ok) {
+    if (!cache || !seq || !cache->HasColor(window, seq, m->packet.color)) {
+      ok = SetOhosBufferOutputColor(native, m->packet.color);
+      if (ok && cache && seq)
+        cache->RecordColor(window, seq, m->packet.color);
+    }
+  }
+  if (!ok) {
+    if (fence >= 0)
+      close(fence);
+    if (cache)
+      cache->InvalidateWindow(window);
+    CancelBeforeDrawing();
+    if (m->packet.color.mode == OhosOutputMode::kSdr8)
+      ready.store(false);
+    return AcquireResult::kFailed;
+  }
+  m->packet.operation = SharedOp::kCachedBuffer;
+  m->packet.prefix.fill(0);
+  m->packet.prefix[0] = seq;
+  m->packet.fd_count = 0;
+  m->packet.tail_bytes = 0;
+  if (fence >= 0) {
+    m->packet.has_fence = 1;
+    m->fds.push_back(fence);
+  }
+  if (out_allocation_bytes) {
+    const BufferHandle* handle =
+        OH_NativeWindow_GetBufferHandleFromNative(buffer);
+    *out_allocation_bytes =
+        (handle && handle->size > 0)
+            ? static_cast<uint64_t>(handle->size)
+            : uint64_t{static_cast<uint32_t>(config.stride)} * config.height;
+  }
+  if (out_native) {
+    OH_NativeBuffer_Reference(native);
+    *out_native = native;
+  }
+  return AcquireResult::kAcquired;
+}
+bool SharedBufferLease::Present(int completion_fd,
+                                bool* disconnected,
+                                const DamageRect* damage) {
   if (disconnected)
     *disconnected = false;
   if (!window_ || !buffer_ || resolved_ || completion_fd < -1) {
@@ -414,10 +727,23 @@ bool SharedBufferLease::Present(int completion_fd, bool* disconnected) {
       close(completion_fd);
     return false;
   }
+  Region::Rect rect{};
+  Region region{nullptr, 0};
+  if (damage && damage->width > 0 && damage->height > 0 &&
+      uint64_t{damage->x} + damage->width <= width_ &&
+      uint64_t{damage->y} + damage->height <= height_ &&
+      !(damage->x == 0 && damage->y == 0 && damage->width == width_ &&
+        damage->height == height_)) {
+    rect.x = static_cast<int32_t>(damage->x);
+    rect.y = static_cast<int32_t>(damage->y);
+    rect.w = damage->width;
+    rect.h = damage->height;
+    region.rects = &rect;
+    region.rectNumber = 1;
+  }
   int result = OH_NativeWindow_NativeWindowFlushBuffer(
       static_cast<OHNativeWindow*>(window_),
-      static_cast<OHNativeWindowBuffer*>(buffer_), completion_fd,
-      Region{nullptr, 0});
+      static_cast<OHNativeWindowBuffer*>(buffer_), completion_fd, region);
   if (disconnected && IsDisconnectedConsumerError(result))
     *disconnected = true;
   // Flush consumes the fence, including on error (SDK contract).

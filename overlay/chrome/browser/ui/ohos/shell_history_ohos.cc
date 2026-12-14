@@ -243,7 +243,7 @@ void SendQueryResults(ShellCommandContext context,
   event.Set("event", kHistoryResultsEvent);
   event.Set("requestId", request_id);
   event.Set("items", std::move(items));
-  event.Set("reachedEnd", results.reached_beginning());
+  event.Set("reachedEnd", !results.has_more_results());
   ReplyToShell(context, std::move(event));
 }
 

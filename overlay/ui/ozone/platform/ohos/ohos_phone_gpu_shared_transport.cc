@@ -88,9 +88,26 @@ bool ValidSharedPacket(const SharedPacket& p, size_t count) {
              p.color.mode == OhosOutputMode::kSdr8 && !p.color_generation &&
              p.result <= 2;
     case SharedOp::kAcquire:
-      return !count && !p.lease && !p.tail_bytes && p.width && p.height &&
-             p.width <= 8192 && p.height <= 8192 &&
-             uint64_t{p.width} * p.height * 4 <= kMaxFrameBytes;
+      if (count || p.lease || p.tail_bytes || !p.width || !p.height ||
+          p.width > 8192 || p.height > 8192 ||
+          uint64_t{p.width} * p.height * 4 > kMaxFrameBytes ||
+          p.prefix[0] > kSharedMaxCachedKeys)
+        return false;
+      for (size_t i = 1 + p.prefix[0]; i < p.prefix.size(); ++i) {
+        if (p.prefix[i])
+          return false;
+      }
+      return true;
+    case SharedOp::kCachedBuffer:
+      if (!p.lease || p.fd_count || p.tail_bytes || !p.width || !p.height ||
+          p.width > 8192 || p.height > 8192 || p.result > 8 ||
+          uint64_t{p.width} * p.height * 4 > kMaxFrameBytes)
+        return false;
+      for (size_t i = 1; i < p.prefix.size(); ++i) {
+        if (p.prefix[i])
+          return false;
+      }
+      return true;
     case SharedOp::kImage:
     case SharedOp::kBuffer: {
       const auto& v = p.prefix;
@@ -98,6 +115,8 @@ bool ValidSharedPacket(const SharedPacket& p, size_t count) {
       if (image && (p.lease || p.has_fence ||
                     p.color.mode != OhosOutputMode::kSdr8 ||
                     p.color_generation || !IsSharedImageFormat(v[8])))
+        return false;
+      if (!image && p.result > 8)
         return false;
       const uint32_t bytes_per_pixel =
           image ? SharedImageBytesPerPixel(v[8]) : 4;
@@ -123,8 +142,29 @@ bool ValidSharedPacket(const SharedPacket& p, size_t count) {
       return !count && !p.lease && !p.tail_bytes && !p.width && !p.height &&
              p.color_generation && (p.color.mode == OhosOutputMode::kHdr10 ||
                                     p.color.mode == OhosOutputMode::kP3Sdr10);
-    case SharedOp::kPresent:
-      return p.lease && !p.fd_count && !p.tail_bytes;
+    case SharedOp::kPresent: {
+      if (!p.lease || p.fd_count || p.tail_bytes)
+        return false;
+      if (p.prefix[0] == 0) {
+        for (size_t i = 1; i < p.prefix.size(); ++i) {
+          if (p.prefix[i])
+            return false;
+        }
+        return true;
+      }
+      if (p.prefix[0] == 1) {
+        if (!p.prefix[3] || !p.prefix[4] ||
+            uint64_t{p.prefix[1]} + p.prefix[3] > 8192 ||
+            uint64_t{p.prefix[2]} + p.prefix[4] > 8192)
+          return false;
+        for (size_t i = 5; i < p.prefix.size(); ++i) {
+          if (p.prefix[i])
+            return false;
+        }
+        return true;
+      }
+      return false;
+    }
     case SharedOp::kDiscard:
     case SharedOp::kCancel:
       return p.lease && !count && !p.tail_bytes;
