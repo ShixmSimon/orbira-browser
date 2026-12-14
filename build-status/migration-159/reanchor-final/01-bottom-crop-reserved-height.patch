@@ -1,0 +1,13 @@
+diff --git a/content/browser/renderer_host/render_widget_host_view_aura.cc b/content/browser/renderer_host/render_widget_host_view_aura.cc
+index fb935aa2..2b0870e1 100644
+--- a/content/browser/renderer_host/render_widget_host_view_aura.cc
++++ b/content/browser/renderer_host/render_widget_host_view_aura.cc
+@@ -1105,7 +1105,7 @@ OhosReservedHeight GetOhosReservedHeight(RenderWidgetHostImpl* host) {
+   // (DoBrowserControlsShrinkRendererSize turns false, as on Android), so a
+   // fixed element sized to the viewport reaches the bottom of the screen
+   // and not where the controls' edge was. What stays covered stays off.
+-  return {view->DoBrowserControlsShrinkRendererSize() ? controls : 0, true};
++  return {0, true};  // [local port] keep renderer full height, no bottom reserved strip
+ }
+ 
+ }  // namespace

@@ -56,6 +56,24 @@ for link in ohos_nweb:arkweb/ohos_nweb ohos_build:arkweb/build ohos_glue:arkweb/
   fi
 done
 
+# Bottom-crop engine fix (carried from 155/158). Upstream's
+# GetOhosReservedHeight() returns { DoBrowserControlsShrinkRendererSize() ?
+# controls : 0, true }: while browser controls are shown the renderer still
+# shrinks, so the page jumps and a bottom strip appears/disappears. We force
+# {0, true} so the page always lays out at full height. prepare-local-159.sh
+# and any re-anchor restore the upstream version, so reapply idempotently
+# before EVERY build (same as build-158-now.sh).
+RWHV=content/browser/renderer_host/render_widget_host_view_aura.cc
+UPSTREAM_RET='return {view->DoBrowserControlsShrinkRendererSize() ? controls : 0, true};'
+FIXED_RET='return {0, true};  // [155 port] keep renderer full height, no bottom reserved strip'
+if [[ -f "$RWHV" ]] && grep -qF "$UPSTREAM_RET" "$RWHV"; then
+  echo "=== [build-159-now] apply bottom-crop reserved-height fix ==="
+  sed -i "s|$UPSTREAM_RET|$FIXED_RET|" "$RWHV" || exit 8
+  grep -qF "$FIXED_RET" "$RWHV" || { echo "bottom-crop fix did not apply" >&2; exit 8; }
+elif [[ -f "$RWHV" ]] && ! grep -qF "$FIXED_RET" "$RWHV"; then
+  echo "WARNING: $RWHV has an unexpected GetOhosReservedHeight; check manually" >&2
+fi
+
 # Use in-tree ELF binaries directly, bypassing depot_tools wrappers (same as
 # 158: this depot_tools was never bootstrapped, wrappers fail immediately).
 GN_BIN=buildtools/linux64/gn
