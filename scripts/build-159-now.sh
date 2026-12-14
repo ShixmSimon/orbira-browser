@@ -89,6 +89,35 @@ done
 out=out/plan_kirin_pc
 [[ -f "$out/args.gn" ]] || { echo "ERROR: no $out/args.gn" >&2; exit 4; }
 
+# v8 builtins PGO profile. Upstream enables v8_enable_builtins_optimization,
+# whose gen/v8/embedded.S needs v8/tools/builtins-pgo/profiles/x64.profile.
+# prepare-local-159.sh runs gclient with --nohooks, so that file was never
+# downloaded and ninja fails with "x64.profile missing and no known rule".
+# Fetch it on demand (through the local proxy if present); if that fails,
+# fall back to disabling the optimization instead of dying.
+PGO_PROFILE=v8/tools/builtins-pgo/profiles/x64.profile
+if [[ ! -s "$PGO_PROFILE" ]] && grep -q '^v8_enable_builtins_optimization = true' "$out/args.gn" 2>/dev/null; then
+  if [[ -z "${http_proxy:-}" && -z "${https_proxy:-}" ]]; then
+    if (exec 3<>/dev/tcp/127.0.0.1/7890) 2>/dev/null; then
+      exec 3>&- 2>/dev/null || true
+      export http_proxy=http://127.0.0.1:7890 https_proxy=http://127.0.0.1:7890
+    fi
+  fi
+  v8_ver=$(sed -n 's/^#define V8_MAJOR_VERSION //p;s/^#define V8_MINOR_VERSION //p;s/^#define V8_BUILD_NUMBER //p;s/^#define V8_PATCH_LEVEL //p' v8/include/v8-version.h 2>/dev/null | paste -sd.)
+  echo "=== [build-159-now] v8 builtins PGO profile missing; fetching $v8_ver ==="
+  if command -v curl >/dev/null 2>&1 && [[ -n "$v8_ver" ]]; then
+    curl -sS --max-time 120 -o "$PGO_PROFILE" \
+      "https://storage.googleapis.com/chromium-v8-builtins-pgo/by-version/$v8_ver/x64.profile" || true
+  fi
+  if [[ ! -s "$PGO_PROFILE" ]]; then
+    rm -f "$PGO_PROFILE"
+    echo "WARNING: could not fetch PGO profile; disabling v8_enable_builtins_optimization" >&2
+    sed -i 's/^v8_enable_builtins_optimization = true/v8_enable_builtins_optimization = false/' "$out/args.gn"
+  else
+    echo "=== [build-159-now] PGO profile fetched ($(wc -c < "$PGO_PROFILE") bytes) ==="
+  fi
+fi
+
 # gn gen when build.ninja is absent or args.gn changed.
 if [[ ! -f "$out/build.ninja" || "$out/args.gn" -nt "$out/build.ninja" ]]; then
   if [[ -f "$out/build.ninja" ]]; then
