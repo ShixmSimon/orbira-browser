@@ -53,6 +53,7 @@
 #include "media/capture/video/blob_utils.h"
 #include "media/capture/video/ohos/camera_frame_layout_ohos.h"
 #include "media/capture/video/video_capture_buffer_handle.h"
+#include "third_party/libyuv/include/libyuv/planar_functions.h"
 #include "third_party/libyuv/include/libyuv/rotate.h"
 #include "ui/gfx/color_space.h"
 #include "ui/gfx/geometry/rect.h"
@@ -266,7 +267,7 @@ class DisplayChangeRegistry {
     return *instance;
   }
 
-  void Register(scoped_refptr<FrameSignal> signal);
+  bool Register(scoped_refptr<FrameSignal> signal);
   void Unregister(const FrameSignal* signal);
 
  private:
@@ -361,6 +362,7 @@ class CaptureDelegateOhos {
 
   void GetPhotoState(VideoCaptureDevice::GetPhotoStateCallback callback) {
     if (!session_ || !started_) {
+      std::move(callback).Run(mojo::CreateEmptyPhotoState());
       return;
     }
     mojom::PhotoStatePtr photo_state = mojo::CreateEmptyPhotoState();
@@ -469,6 +471,7 @@ class CaptureDelegateOhos {
   void SetPhotoOptions(mojom::PhotoSettingsPtr settings,
                        VideoCaptureDevice::SetPhotoOptionsCallback callback) {
     if (!session_ || !started_ || !settings) {
+      std::move(callback).Run(false);
       return;
     }
     if (settings->has_zoom) {
@@ -622,7 +625,14 @@ class CaptureDelegateOhos {
       capture_time = last_reference_time_;
     }
 
-    UpdateRotation();
+    if (!display_listener_registered_) {
+      const base::TimeTicks now = base::TimeTicks::Now();
+      if (last_rotation_poll_.is_null() ||
+          now - last_rotation_poll_ >= base::Milliseconds(500)) {
+        last_rotation_poll_ = now;
+        UpdateRotation();
+      }
+    }
 
     if (!WaitForFence(latest_fence, stop_requested_)) {
       release_window_buffer(latest_buffer);
@@ -776,8 +786,7 @@ class CaptureDelegateOhos {
     if (!pending_take_photo_callbacks_.empty() &&
         (pixel_format == PIXEL_FORMAT_I420 ||
          pixel_format == PIXEL_FORMAT_NV12)) {
-      DeliverPhotoCallbacks(copy_scratch_.data(),
-                            static_cast<uint32_t>(frame_size), format);
+      DeliverPhotoCallbacks(copy_scratch_, format, rotation_);
     }
     client_->OnIncomingCapturedData(
         copy_scratch_, format, color_space, rotation_, false, capture_time,
@@ -793,24 +802,24 @@ class CaptureDelegateOhos {
     }
   }
 
-  void DeliverPhotoCallbacks(const uint8_t* data,
-                             uint32_t size,
-                             const VideoCaptureFormat& format) {
+  void DeliverPhotoCallbacks(base::span<const uint8_t> data,
+                             const VideoCaptureFormat& format,
+                             int rotation) {
     std::vector<VideoCaptureDevice::TakePhotoCallback> callbacks;
     callbacks.swap(pending_take_photo_callbacks_);
     for (auto& cb : callbacks) {
-      if (mojom::BlobPtr blob = RotateAndBlobify(data, size, format, 0)) {
+      if (mojom::BlobPtr blob = RotateAndBlobify(data, format, rotation)) {
         std::move(cb).Run(std::move(blob));
       }
     }
   }
 
   void UpdateRotation() {
+    const int display_degrees = DisplayRotationDegrees();
     if (preview_output_) {
       Camera_ImageRotation image_rotation = IAMGE_ROTATION_0;
       if (OH_PreviewOutput_GetPreviewRotation(
-              preview_output_, DisplayRotationDegrees(), &image_rotation) ==
-          CAMERA_OK) {
+              preview_output_, display_degrees, &image_rotation) == CAMERA_OK) {
         const int angle = static_cast<int>(image_rotation) % 360;
         if (angle == 0 || angle == 90 || angle == 180 || angle == 270) {
           rotation_ = angle;
@@ -819,7 +828,7 @@ class CaptureDelegateOhos {
       }
     }
     rotation_ = ComputeFallbackRotation(sensor_orientation_, camera_position_,
-                                        DisplayRotationDegrees());
+                                        display_degrees);
   }
 
   bool DeliverConverted(void* mapped_address,
@@ -852,6 +861,59 @@ class CaptureDelegateOhos {
     if (rotation_ == 90 || rotation_ == 270) {
       dimensions = gfx::Size(height, width);
     }
+    // Zero-deinterleave NV12 fast path when sensor frame orientation is already 0
+    // and CameraKit supplied interleaved Y + UV planes (U immediately precedes V).
+    const bool nv12_fast_path =
+        rotation_ == 0 && !IsCrCbFormat(config.format) &&
+        layout->u.column_stride == 2 &&
+        layout->v.offset == layout->u.offset + 1 &&
+        layout->u.row_stride == layout->v.row_stride;
+    if (nv12_fast_path) {
+      VideoCaptureDevice::Client::Buffer nv12_buffer;
+      const VideoCaptureDevice::Client::ReserveResult nv12_reserved =
+          client_->ReserveOutputBuffer(dimensions, PIXEL_FORMAT_NV12,
+                                       /*frame_feedback_id=*/0, &nv12_buffer,
+                                       /*require_new_buffer_id=*/nullptr,
+                                       /*retire_old_buffer_id=*/nullptr);
+      if (nv12_reserved == VideoCaptureDevice::Client::ReserveResult::kSucceeded) {
+        const size_t nv12_y_size = dimensions.GetArea();
+        const size_t nv12_uv_size =
+            static_cast<size_t>(dimensions.width()) * (dimensions.height() / 2);
+        const size_t nv12_frame_size = nv12_y_size + nv12_uv_size;
+        int copied_nv12 = -1;
+        {
+          std::unique_ptr<VideoCaptureBufferHandle> access =
+              nv12_buffer.handle_provider->GetHandleForInProcessAccess();
+          base::span<uint8_t> destination = access->data();
+          if (destination.size() >= nv12_frame_size) {
+            const uint8_t* mapped = static_cast<const uint8_t*>(mapped_address);
+            uint8_t* dst_y = destination.data();
+            libyuv::NV12Copy(
+                mapped + layout->y.offset, static_cast<int>(layout->y.row_stride),
+                mapped + layout->u.offset, static_cast<int>(layout->u.row_stride),
+                dst_y, dimensions.width(), dst_y + nv12_y_size,
+                dimensions.width(), width, height);
+            copied_nv12 = 0;
+            if (!pending_take_photo_callbacks_.empty()) {
+              DeliverPhotoCallbacks(
+                  destination.first(nv12_frame_size),
+                  VideoCaptureFormat(dimensions, frame_rate_, PIXEL_FORMAT_NV12),
+                  0);
+            }
+          }
+        }
+        if (copied_nv12 == 0) {
+          client_->OnIncomingCapturedBufferExt(
+              std::move(nv12_buffer),
+              VideoCaptureFormat(dimensions, frame_rate_, PIXEL_FORMAT_NV12),
+              color_space, capture_time, capture_time - first_reference_time_,
+              capture_time, gfx::Rect(dimensions),
+              /*additional_metadata=*/std::nullopt);
+          LogFirstFrame("pool nv12 fast path");
+          return true;
+        }
+      }
+    }
     VideoCaptureDevice::Client::Buffer buffer;
     const VideoCaptureDevice::Client::ReserveResult reserved =
         client_->ReserveOutputBuffer(dimensions, PIXEL_FORMAT_I420,
@@ -875,7 +937,8 @@ class CaptureDelegateOhos {
       std::unique_ptr<VideoCaptureBufferHandle> access =
           buffer.handle_provider->GetHandleForInProcessAccess();
       base::span<uint8_t> destination = access->data();
-      if (destination.size() >= y_size + 2 * uv_size) {
+      const size_t frame_size = y_size + 2 * uv_size;
+      if (destination.size() >= frame_size) {
         const uint8_t* mapped = static_cast<const uint8_t*>(mapped_address);
         uint8_t* y = destination.data();
         converted = libyuv::Android420ToI420Rotate(
@@ -887,8 +950,9 @@ class CaptureDelegateOhos {
             dimensions.width() / 2, width, height, RotationModeFor(rotation_));
         if (converted == 0 && !pending_take_photo_callbacks_.empty()) {
           DeliverPhotoCallbacks(
-              y, static_cast<uint32_t>(y_size + 2 * uv_size),
-              VideoCaptureFormat(dimensions, frame_rate_, PIXEL_FORMAT_I420));
+              destination.first(frame_size),
+              VideoCaptureFormat(dimensions, frame_rate_, PIXEL_FORMAT_I420),
+              0);
         }
       }
     }
@@ -1148,7 +1212,8 @@ class CaptureDelegateOhos {
                                                      frame_signal_);
               OH_PreviewOutput_RegisterCallback(preview_output_,
                                                 &preview_callbacks_);
-              DisplayChangeRegistry::Get().Register(frame_signal_);
+              display_listener_registered_ =
+                  DisplayChangeRegistry::Get().Register(frame_signal_);
               UpdateRotation();
 
               if (OH_CaptureSession_Start(session_) == CAMERA_OK) {
@@ -1251,6 +1316,8 @@ class CaptureDelegateOhos {
   float frame_rate_ = kDefaultFrameRate;
   int rotation_ = 0;
   bool started_ = false;
+  bool display_listener_registered_ = false;
+  base::TimeTicks last_rotation_poll_;
   bool logged_stride_correction_ = false;
   bool logged_copy_fallback_ = false;
   bool logged_first_frame_ = false;
@@ -1259,7 +1326,7 @@ class CaptureDelegateOhos {
 
 namespace {
 
-void DisplayChangeRegistry::Register(scoped_refptr<FrameSignal> signal) {
+bool DisplayChangeRegistry::Register(scoped_refptr<FrameSignal> signal) {
   base::AutoLock lock(lock_);
   listeners_.push_back(std::move(signal));
   if (!registered_) {
@@ -1271,6 +1338,7 @@ void DisplayChangeRegistry::Register(scoped_refptr<FrameSignal> signal) {
       registered_ = true;
     }
   }
+  return registered_;
 }
 
 void DisplayChangeRegistry::Unregister(const FrameSignal* signal) {
