@@ -37,12 +37,16 @@ die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 [[ -f "$ninja" ]]        || die "ninja missing: $ninja"
 [[ -f "$stage_script" ]] || die "stage script missing: $stage_script"
 [[ -d "$project" ]]      || die "HAP project missing: $project"
-# Line guard: three lines share one bundleName, so staging into a 154/155 site
-# would quietly pair a 159 engine with the wrong resources (startup crash).
+# Line guard: the lines share one bundleName, so staging into another line's
+# site would quietly pair a 159 engine with the wrong resources (startup
+# crash). The 159 version number is not decided yet, so identify the site by
+# its build-line marker (ENGINE 159) instead of versionName.
 app_json="$project/AppScope/app.json5"
 [[ -f "$app_json" ]] || die "app.json5 missing in project: $app_json"
-grep -Eq '"versionName"[[:space:]]*:[[:space:]]*"1\.4\.' "$app_json" \
-  || die "not a 159-line project (versionName != 1.4.x): $app_json"
+build_line="$project/_BUILD_LINE.txt"
+[[ -f "$build_line" ]] || die "missing build-line marker: $build_line"
+grep -q 'ENGINE 159' "$build_line" \
+  || die "not a 159-line project (no ENGINE 159 marker): $build_line"
 [[ -x "$ninja" ]] || chmod +x "$ninja"
 
 echo "=== [stage] building missing resource targets (packed_resources) ==="

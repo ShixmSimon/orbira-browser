@@ -85,11 +85,17 @@ if not exist "%NODE%"       ( echo [ERROR] node.exe not found: %NODE% & exit /b 
 if not exist "%HVIGOR%"     ( echo [ERROR] hvigorw.js not found: %HVIGOR% & exit /b 1 )
 
 rem --- line guard: refuse to build anything that is not the 159 site ---------
-rem     The three lines share one bundleName, so pointing this script at a
-rem     154/155 site would silently produce a package labelled 159.
-findstr /r /c:"\"versionName\"[ ]*:[ ]*\"1\.4\." "%APPJSON%" >nul
+rem     The lines share one bundleName, so pointing this script at another
+rem     line's site would silently produce a package labelled 159. The 159
+rem     version number is not decided yet: identify the site by its build-line
+rem     marker (ENGINE 159) instead of versionName.
+if not exist "%PROJ%\_BUILD_LINE.txt" (
+  echo [ERROR] missing build-line marker: %PROJ%\_BUILD_LINE.txt
+  exit /b 2
+)
+findstr /c:"ENGINE 159" "%PROJ%\_BUILD_LINE.txt" >nul
 if errorlevel 1 (
-  echo [ERROR] not a 159-line project: %APPJSON% has no versionName 1.4.x
+  echo [ERROR] not a 159-line project: _BUILD_LINE.txt has no ENGINE 159 marker
   echo         expected PROJ = D:\hmos-build-159\chromium-ui
   exit /b 2
 )
