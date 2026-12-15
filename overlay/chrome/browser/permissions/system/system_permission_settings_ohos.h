@@ -25,6 +25,8 @@ namespace system_permission_settings {
 // The app's permission for `type`, as last reported by the shell. Defaults to
 // kNotDetermined, which reads as "may prompt" rather than as a denial.
 SystemPermission GetOhosSystemPermission(ContentSettingsType type);
+// Gate the permission while waiting for the shell's first report.
+void RegisterOhosManagedPermission(ContentSettingsType type);
 void SetOhosSystemPermission(ContentSettingsType type, SystemPermission state);
 
 // Asks the shell to run a permission request and to invoke the closure once
@@ -36,6 +38,7 @@ void SetOhosPermissionRequester(OhosPermissionRequester requester);
 
 // Asks the shell to open the app's own settings page.
 void SetOhosSettingsOpener(base::RepeatingClosure opener);
+void OpenOhosSystemSettings();
 
 }  // namespace system_permission_settings
 

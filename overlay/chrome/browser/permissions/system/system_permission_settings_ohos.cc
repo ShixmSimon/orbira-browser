@@ -6,9 +6,12 @@
 
 #include <map>
 #include <memory>
+#include <optional>
 #include <utility>
 
+#include "base/functional/bind.h"
 #include "base/no_destructor.h"
+#include "base/observer_list.h"
 #include "chrome/browser/permissions/system/geolocation_observation.h"
 #include "chrome/browser/permissions/system/platform_handle.h"
 #include "chrome/browser/permissions/system/system_permission_settings.h"
@@ -25,9 +28,11 @@ namespace {
 // enforces it -- a DCHECK would, but this build compiles those out, so a
 // future caller from another thread would produce stale reads rather than a
 // crash.
-std::map<ContentSettingsType, SystemPermission>& PermissionStates() {
-  static base::NoDestructor<std::map<ContentSettingsType, SystemPermission>>
-      states;
+using PermissionStateMap =
+    std::map<ContentSettingsType, std::optional<SystemPermission>>;
+
+PermissionStateMap& PermissionStates() {
+  static base::NoDestructor<PermissionStateMap> states;
   return *states;
 }
 
@@ -40,6 +45,43 @@ base::RepeatingClosure& SettingsOpener() {
   static base::NoDestructor<base::RepeatingClosure> opener;
   return *opener;
 }
+
+class OhosPermissionObserver : public base::CheckedObserver {
+ public:
+  virtual void OnOhosPermissionChanged(ContentSettingsType type,
+                                       bool is_denied) = 0;
+};
+
+base::ObserverList<OhosPermissionObserver>& PermissionObservers() {
+  static base::NoDestructor<base::ObserverList<OhosPermissionObserver>>
+      observers;
+  return *observers;
+}
+
+class OhosCombinedObservation final : public ScopedObservation,
+                                      public OhosPermissionObserver {
+ public:
+  explicit OhosCombinedObservation(SystemPermissionChangedCallback observer)
+      : observer_(observer),
+        geo_observation_(std::make_unique<GeolocationObservation>(observer)) {
+    PermissionObservers().AddObserver(this);
+  }
+
+  ~OhosCombinedObservation() override {
+    PermissionObservers().RemoveObserver(this);
+  }
+
+  void OnOhosPermissionChanged(ContentSettingsType type,
+                               bool is_denied) override {
+    if (type != ContentSettingsType::GEOLOCATION) {
+      observer_.Run(type, is_denied);
+    }
+  }
+
+ private:
+  SystemPermissionChangedCallback observer_;
+  std::unique_ptr<GeolocationObservation> geo_observation_;
+};
 
 // Only the permissions the shell knows how to ask for are gated here. For
 // anything else the honest answer is the one the default implementation gives:
@@ -62,6 +104,20 @@ class PlatformHandleImpl : public PlatformHandle {
   bool IsAllowed(ContentSettingsType type) override {
     return !IsManaged(type) ||
            IsSystemPermissionAllowed(GetOhosSystemPermission(type));
+  }
+
+  bool HasInitializedPermissionState(ContentSettingsType type) const override {
+    // The shell's systemPermissionState snapshot reports these three types.
+    switch (type) {
+      case ContentSettingsType::MEDIASTREAM_CAMERA:
+      case ContentSettingsType::MEDIASTREAM_MIC:
+      case ContentSettingsType::GEOLOCATION: {
+        const auto it = PermissionStates().find(type);
+        return it != PermissionStates().end() && it->second.has_value();
+      }
+      default:
+        return true;
+    }
   }
 
   void IsDeniedFresh(ContentSettingsType type,
@@ -97,10 +153,10 @@ class PlatformHandleImpl : public PlatformHandle {
 
   std::unique_ptr<ScopedObservation> Observe(
       SystemPermissionChangedCallback observer) override {
-    // GeolocationObservation is compiled in because OHOS now sets
-    // os_level_geolocation_permission_supported, and it already forwards
-    // GeolocationSystemPermissionManager updates in this exact shape.
-    return std::make_unique<GeolocationObservation>(std::move(observer));
+    // GeolocationObservation forwards GeolocationSystemPermissionManager
+    // updates, while OhosCombinedObservation also forwards camera/mic changes
+    // pushed via SetOhosSystemPermission().
+    return std::make_unique<OhosCombinedObservation>(std::move(observer));
   }
 };
 
@@ -108,12 +164,29 @@ class PlatformHandleImpl : public PlatformHandle {
 
 SystemPermission GetOhosSystemPermission(ContentSettingsType type) {
   const auto it = PermissionStates().find(type);
-  return it == PermissionStates().end() ? SystemPermission::kNotDetermined
-                                        : it->second;
+  return it == PermissionStates().end()
+      ? SystemPermission::kNotDetermined
+      : it->second.value_or(SystemPermission::kNotDetermined);
+}
+
+void RegisterOhosManagedPermission(ContentSettingsType type) {
+  if (PermissionStates().try_emplace(type, std::nullopt).second) {
+    for (auto& observer : PermissionObservers()) {
+      observer.OnOhosPermissionChanged(type, /*is_denied=*/false);
+    }
+  }
 }
 
 void SetOhosSystemPermission(ContentSettingsType type, SystemPermission state) {
+  auto it = PermissionStates().find(type);
+  const bool changed = it == PermissionStates().end() || it->second != state;
   PermissionStates()[type] = state;
+  if (changed) {
+    const bool is_denied = IsSystemPermissionDenied(state);
+    for (auto& observer : PermissionObservers()) {
+      observer.OnOhosPermissionChanged(type, is_denied);
+    }
+  }
 }
 
 void SetOhosPermissionRequester(OhosPermissionRequester requester) {
@@ -122,6 +195,12 @@ void SetOhosPermissionRequester(OhosPermissionRequester requester) {
 
 void SetOhosSettingsOpener(base::RepeatingClosure opener) {
   SettingsOpener() = std::move(opener);
+}
+
+void OpenOhosSystemSettings() {
+  if (SettingsOpener()) {
+    SettingsOpener().Run();
+  }
 }
 
 std::unique_ptr<PlatformHandle> PlatformHandle::Create() {
