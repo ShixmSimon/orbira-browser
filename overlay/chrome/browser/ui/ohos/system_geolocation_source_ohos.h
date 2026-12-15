@@ -6,6 +6,7 @@
 #define CHROME_BROWSER_UI_OHOS_SYSTEM_GEOLOCATION_SOURCE_OHOS_H_
 
 #include <memory>
+#include <optional>
 
 #include "services/device/public/cpp/geolocation/location_system_permission_status.h"
 #include "services/device/public/cpp/geolocation/system_geolocation_source.h"
@@ -48,11 +49,14 @@ class SystemGeolocationSourceOhos : public device::SystemGeolocationSource {
   // device::SystemGeolocationSource:
   void RegisterPermissionUpdateCallback(
       PermissionUpdateCallback callback) override;
+  void OpenSystemPermissionSetting() override;
+  void RequestPermission() override;
 
  private:
-  void NotifyCurrentStatus();
+  void NotifyCurrentStatus(bool force = false);
 
   PermissionUpdateCallback callback_;
+  std::optional<device::LocationSystemPermissionStatus> last_notified_status_;
 };
 
 }  // namespace chrome::ohos

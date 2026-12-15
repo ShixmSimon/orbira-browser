@@ -6,7 +6,10 @@
 
 #include <utility>
 
+#include "base/functional/bind.h"
+#include "base/functional/callback_helpers.h"
 #include "base/no_destructor.h"
+#include "chrome/browser/permissions/system/system_permission_settings.h"
 #include "chrome/browser/permissions/system/system_permission_settings_ohos.h"
 #include "components/content_settings/core/common/content_settings_types.h"
 #include "services/device/public/cpp/geolocation/geolocation_system_permission_manager.h"
@@ -58,7 +61,7 @@ SystemGeolocationSourceOhos::CreateGeolocationSystemPermissionManager() {
 // static
 void SystemGeolocationSourceOhos::NotifyPermissionChanged() {
   if (SystemGeolocationSourceOhos* source = LiveSource()) {
-    source->NotifyCurrentStatus();
+    source->NotifyCurrentStatus(/*force=*/false);
   }
 }
 
@@ -67,13 +70,28 @@ void SystemGeolocationSourceOhos::RegisterPermissionUpdateCallback(
   callback_ = std::move(callback);
   // The contract is that the callback receives the current value once on
   // registration, then again on every change.
-  NotifyCurrentStatus();
+  NotifyCurrentStatus(/*force=*/true);
 }
 
-void SystemGeolocationSourceOhos::NotifyCurrentStatus() {
-  if (callback_) {
-    callback_.Run(CurrentStatus());
+void SystemGeolocationSourceOhos::OpenSystemPermissionSetting() {
+  ::system_permission_settings::OpenOhosSystemSettings();
+}
+
+void SystemGeolocationSourceOhos::RequestPermission() {
+  ::system_permission_settings::Request(ContentSettingsType::GEOLOCATION,
+                                        base::DoNothing());
+}
+
+void SystemGeolocationSourceOhos::NotifyCurrentStatus(bool force) {
+  if (!callback_) {
+    return;
   }
+  const device::LocationSystemPermissionStatus status = CurrentStatus();
+  if (!force && last_notified_status_ && *last_notified_status_ == status) {
+    return;
+  }
+  last_notified_status_ = status;
+  callback_.Run(status);
 }
 
 }  // namespace chrome::ohos
