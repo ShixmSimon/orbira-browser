@@ -2107,11 +2107,13 @@ ExtensionPopupAnchor ExtensionPopupAnchorFor(BrowserWindowInterface* browser,
   }
 
   // Nothing reported -- a phone, with no toolbar to point at: a point at
-  // the middle of the window's width, just above whatever the shell draws
-  // over the bottom of the page (setViewportInsets), so the popup opens
-  // upward from there, centred. It used to hang from a strip across the
-  // bottom edge, which put it against the left side and under the shell's
-  // bottom bar.
+  // the middle of the window's width, clear of the shell's dock, so the popup
+  // opens upward from there, centred. The dock hides with the page and is
+  // therefore not always in the page's bottom inset; it is showing whenever
+  // an extension button is tapped. Clear its largest footprint: dock extent
+  // (60vp classic, 48vp chrome) + float margin (16vp) + bottom safe area
+  // (28vp) = 92vp. A constant floor keeps the popup's bottom from moving with
+  // the dock's visibility or the page's viewport inset.
   int bottom_inset = 0;
   {
     RuntimeBridgeState& state = GetState();
@@ -2120,14 +2122,18 @@ ExtensionPopupAnchor ExtensionPopupAnchorFor(BrowserWindowInterface* browser,
     if (inset != state.viewport_bottom_inset.end()) {
       bottom_inset = inset->second;
     }
-    // A dock that hides with the page is not in the inset; it is showing
-    // when an extension button on it is tapped, so open above it.
     if (!IsWebAppBrowser(browser)) {
       bottom_inset += state.GetControlsLocked(widget).bottom_height;
     }
   }
-  return {gfx::Rect(window.CenterPoint().x(), window.bottom() - bottom_inset,
-                    0, 0),
+  constexpr int kDockCover = 92;
+  const int reserved = std::max(bottom_inset, kDockCover);
+  const gfx::Rect screen_bounds =
+      display::Screen::Get()
+          ->GetDisplayNearestPoint(window.CenterPoint())
+          .bounds();
+  return {gfx::Rect(window.CenterPoint().x(),
+                    screen_bounds.bottom() - reserved, 0, 0),
           views::BubbleBorder::BOTTOM_CENTER};
 }
 
