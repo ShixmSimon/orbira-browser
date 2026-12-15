@@ -301,7 +301,12 @@ void ReportPosition(content::WebContents* contents,
   }
   auto* frame = contents->GetPrimaryMainFrame();
   const GURL url = contents->GetLastCommittedURL();
-  if (!frame || !frame->IsRenderFrameLive() || !url.SchemeIsHTTPOrHTTPS() ||
+  // Extension pages are pages too: the short-page pin in the shell relies on
+  // this report to pin the top bar on an options page built as a fixed-height
+  // app. Keep the credential and visible-URL checks for them as for the web.
+  const bool reportable_scheme =
+      url.SchemeIsHTTPOrHTTPS() || url.SchemeIs("chrome-extension");
+  if (!frame || !frame->IsRenderFrameLive() || !reportable_scheme ||
       url.has_username() || url.has_password() ||
       url != contents->GetVisibleURL()) {
     return;

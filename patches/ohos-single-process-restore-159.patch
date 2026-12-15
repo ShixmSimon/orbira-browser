@@ -1,0 +1,202 @@
+diff --git a/content/browser/renderer_host/render_frame_host_impl.cc b/content/browser/renderer_host/render_frame_host_impl.cc
+index 5aa05b1..a44fe15 100644
+--- a/content/browser/renderer_host/render_frame_host_impl.cc
++++ b/content/browser/renderer_host/render_frame_host_impl.cc
+@@ -12522,6 +12522,18 @@ CanCommitStatus RenderFrameHostImpl::CanCommitOriginAndUrl(
+     }
+   }
+ 
++#if BUILDFLAG(IS_OHOS)
++  // Single-process: the checks below are all about which process may hold
++  // what -- the embedder's (an extension page must be in its extension's
++  // process) and ChildProcessSecurityPolicy's (site isolation) -- and there
++  // is one process, which is the browser. An extension page failed the
++  // first of them and stayed blank. The checks above, which are about the
++  // URL and origin themselves, still run.
++  if (RenderProcessHost::run_renderer_in_process()) {
++    return CanCommitStatus::CAN_COMMIT_ORIGIN_AND_URL;
++  }
++#endif
++
+   // Give the client a chance to disallow URLs from committing.
+   if (!GetContentClient()->browser()->CanCommitURL(GetProcess(), url)) {
+     LogCanCommitOriginAndUrlFailureReason(
+diff --git a/content/browser/renderer_host/render_frame_host_manager.cc b/content/browser/renderer_host/render_frame_host_manager.cc
+index a0e3d3c..c98c615 100644
+--- a/content/browser/renderer_host/render_frame_host_manager.cc
++++ b/content/browser/renderer_host/render_frame_host_manager.cc
+@@ -2800,8 +2800,24 @@ RenderFrameHostManager::ShouldSwapBrowsingInstancesForNavigation(
+ 
+   // For security, we should transition between processes when one is a Web UI
+   // page and one isn't, or if the WebUI types differ.
+-  if (ChildProcessSecurityPolicyImpl::GetInstance()->HasWebUIBindings(
+-          render_frame_host_->GetProcess()->GetID()) ||
++  bool current_process_has_webui_bindings =
++      ChildProcessSecurityPolicyImpl::GetInstance()->HasWebUIBindings(
++          render_frame_host_->GetProcess()->GetID());
++#if BUILDFLAG(IS_OHOS)
++  // A phone runs single-process: every page shares the one in-process
++  // renderer with Chromium's own WebUI (the omnibox popup, chrome:// pages),
++  // so that process always holds WebUI bindings and they say nothing about
++  // this frame. Counting them sent every main-frame navigation down the
++  // WebUI branch below, where an ordinary page is never "acceptable for
++  // WebUI", so every navigation swapped BrowsingInstance -- which severs
++  // window.opener: a page opened with window.open() lost its opener as soon
++  // as it loaded, and "Sign in with Google" popups could not report back.
++  // Whether the current page itself is WebUI is still checked.
++  if (RenderProcessHost::run_renderer_in_process()) {
++    current_process_has_webui_bindings = false;
++  }
++#endif
++  if (current_process_has_webui_bindings ||
+       WebUIControllerFactoryRegistry::GetInstance()->UseWebUIForURL(
+           browser_context, current_effective_url)) {
+     // If so, force a swap if destination is not an acceptable URL for Web UI.
+diff --git a/content/browser/renderer_host/render_process_host_impl.cc b/content/browser/renderer_host/render_process_host_impl.cc
+index 1699cf2..552d8e8 100644
+--- a/content/browser/renderer_host/render_process_host_impl.cc
++++ b/content/browser/renderer_host/render_process_host_impl.cc
+@@ -3402,9 +3402,19 @@ void RenderProcessHostImpl::ShutdownForBadMessage(
+     return;
+ 
+   if (run_renderer_in_process()) {
++#if BUILDFLAG(IS_OHOS)
++    // On a phone single-process is not a debugging mode but the only one
++    // there is, and the process "killed" here is the whole app: every tab,
++    // and the shell with it. The message is refused -- the caller has
++    // already rejected it -- and the browser carries on.
++    LOG(ERROR) << "OHOS: bad message from the in-process renderer, ignored "
++                  "rather than crashing the browser";
++    return;
++#else
+     // In single process mode it is better if we don't suicide but just
+     // crash.
+     NOTREACHED();
++#endif
+   }
+ 
+   // We kill the renderer but don't include a NOTREACHED, because we want the
+diff --git a/content/browser/security/cpsp/child_process_security_policy_impl.cc b/content/browser/security/cpsp/child_process_security_policy_impl.cc
+index b5f4744..93b6475 100644
+--- a/content/browser/security/cpsp/child_process_security_policy_impl.cc
++++ b/content/browser/security/cpsp/child_process_security_policy_impl.cc
+@@ -2098,6 +2098,20 @@ bool ChildProcessSecurityPolicyImpl::CanCommitURL_Cpp(ChildProcessId child_id,
+     return true;
+   }
+ 
++#if BUILDFLAG(IS_OHOS)
++  // A phone runs Chromium single-process: the browser, every page, every
++  // WebUI and every extension share the one process, because the platform
++  // lets an app start no other. A process lock or a grant can only say what
++  // that process may commit, and there is nothing it may not -- it is the
++  // browser. The checks below were refusing chrome-extension:// pages,
++  // which in single-process mode is a browser kill (see
++  // RenderProcessHostImpl::ShutdownForBadMessage). Upstream makes the same
++  // exception for WebUI in CanRequestURL.
++  if (RenderProcessHost::run_renderer_in_process()) {
++    return true;
++  }
++#endif
++
+   // With site isolation, a URL from a site may only be committed in a process
+   // dedicated to that site.  This check will ensure that |url| can't commit if
+   // the process is locked to a different site.
+@@ -3183,6 +3197,14 @@ bool ChildProcessSecurityPolicyImpl::CanAccessMaybeOpaqueOrigin(
+     const GURL& url,
+     bool url_is_precursor_of_opaque_origin,
+     AccessType access_type) {
++#if BUILDFLAG(IS_OHOS)
++  // As in CanCommitURL: in single-process mode there is one process and it
++  // is the browser. This is also what an extension's service worker and
++  // storage are checked against.
++  if (RenderProcessHost::run_renderer_in_process()) {
++    return true;
++  }
++#endif
+   // TODO(crbug.com/522872468): Move the blocks duplicated between
+   // CanAccessMaybeOpaqueOrigin() and CanCommitMaybeOpaqueNewOrigin() into
+   // helper functions.
+diff --git a/extensions/browser/process_map.cc b/extensions/browser/process_map.cc
+index be4da3b..7f52a8c 100644
+--- a/extensions/browser/process_map.cc
++++ b/extensions/browser/process_map.cc
+@@ -10,6 +10,7 @@
+ 
+ #include "base/containers/map_util.h"
+ #include "base/types/optional_util.h"
++#include "build/build_config.h"
+ #include "components/guest_view/buildflags/buildflags.h"
+ #include "content/public/browser/child_process_security_policy.h"
+ #include "content/public/browser/render_process_host.h"
+@@ -74,11 +75,27 @@ int ProcessMap::Remove(content::ChildProcessId process_id) {
+ 
+ bool ProcessMap::Contains(const ExtensionId& extension_id_in,
+                           content::ChildProcessId process_id) const {
++#if BUILDFLAG(IS_OHOS)
++  // A phone runs single-process: one renderer, inside the browser, holds
++  // every page and every extension. The map keeps one extension per
++  // process, so whichever extension started first owned it and every other
++  // one was "not in its process" -- its page's own stylesheets and scripts
++  // were refused, its API context was taken for a web page's. Every
++  // extension is in the one process there is.
++  if (content::RenderProcessHost::run_renderer_in_process()) {
++    return true;
++  }
++#endif
+   auto* extension_id = base::FindOrNull(items_, process_id);
+   return extension_id && *extension_id == extension_id_in;
+ }
+ 
+ bool ProcessMap::Contains(content::ChildProcessId process_id) const {
++#if BUILDFLAG(IS_OHOS)
++  if (content::RenderProcessHost::run_renderer_in_process()) {
++    return true;
++  }
++#endif
+   return items_.contains(process_id);
+ }
+ 
+@@ -195,9 +212,24 @@ mojom::ContextType ProcessMap::GetMostLikelyContextType(
+   // TODO(crbug.com/40676105): Move this into the !extension if statement below
+   // or document why we want to return WEBUI_CONTEXT for content scripts in
+   // WebUIs.
++#if BUILDFLAG(IS_OHOS)
++  // With one process for everything, that process also hosts every WebUI
++  // page -- the new tab page, chrome://extensions -- so it always has WebUI
++  // bindings, and every extension context in it, its service worker
++  // included, was classified as WebUI. tabs.*, webNavigation.* and every
++  // other extension event then failed the availability check at dispatch
++  // and were dropped without a word. An extension's contexts are
++  // classified as an extension's; WebUI pages, which have no extension,
++  // still come out as WebUI.
++  if (ProcessHasWebUIBindings(process_id) &&
++      !(content::RenderProcessHost::run_renderer_in_process() && extension)) {
++    return mojom::ContextType::kWebUi;
++  }
++#else
+   if (ProcessHasWebUIBindings(process_id)) {
+     return mojom::ContextType::kWebUi;
+   }
++#endif
+ 
+   if (!extension) {
+     // Note that blob/filesystem schemes associated with an inner URL of
+@@ -210,6 +242,18 @@ mojom::ContextType ProcessMap::GetMostLikelyContextType(
+   }
+ 
+   const ExtensionId& extension_id = extension->id();
++#if BUILDFLAG(IS_OHOS)
++  // With one process for everything, Contains() is true for every
++  // extension, and without this every context an extension has on a web
++  // page -- its content scripts -- would be classified as the extension's
++  // own privileged pages. What the process cannot tell apart, the URL can:
++  // an extension's own contexts are on its own origin, and anything it
++  // runs on an http(s) page is a content script.
++  if (content::RenderProcessHost::run_renderer_in_process() && url &&
++      url->SchemeIsHTTPOrHTTPS()) {
++    return mojom::ContextType::kContentScript;
++  }
++#endif
+   if (!Contains(extension_id, process_id)) {
+     // If the process map doesn't contain the process, it might be an extension
+     // frame in a webview.

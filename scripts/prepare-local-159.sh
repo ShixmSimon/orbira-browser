@@ -325,6 +325,12 @@ apply_inc "$repo_root/patches/ohos-allow-extensions-single-process-159.patch"
 # file, so the overlay copy is skipped and this is the only way the fix lands.
 # Fails loudly: a tree silently missing this would ship a bottom strip again.
 apply_inc "$repo_root/patches/ohos-bottom-crop-159.patch"
+# Restore single-process protections that 159 upstream dropped when it chose to
+# pause extensions in single-process mode: extension page commits, bad-message
+# handling, CPSP URL/origin checks and the extension ProcessMap. Without these
+# an extension options page is refused (and in single-process mode kills the
+# browser). Re-anchored from the 158 migration patch for the 159 tree.
+apply_inc "$repo_root/patches/ohos-single-process-restore-159.patch"
 echo "[7/9] incremental patches done"
 
 if [[ -f "$stage/scripts/setup-adblock-rust.sh" ]]; then
