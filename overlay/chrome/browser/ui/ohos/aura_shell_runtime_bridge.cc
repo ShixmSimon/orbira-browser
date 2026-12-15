@@ -115,16 +115,16 @@
 #include "ui/views/widget/widget_observer.h"
 #include "skia/ext/image_operations.h"
 #include "base/containers/lru_cache.h"
-#include "chrome/browser/dom_distiller/tab_utils.h"
+#include "chrome/browser/reader_mode/tab_utils.h"
 #include "ui/gfx/codec/png_codec.h"
 #include "chrome/browser/ui/browser_commands.h"
 #include "chrome/browser/ui/browser_live_tab_context.h"
 #include "components/viz/common/frame_sinks/copy_output_result.h"
 #include "base/strings/stringprintf.h"
-#include "components/dom_distiller/content/browser/distillability_driver.h"
-#include "components/dom_distiller/content/browser/distillable_page_utils.h"
-#include "components/dom_distiller/core/url_constants.h"
-#include "components/dom_distiller/core/url_utils.h"
+#include "components/web_distiller/content/browser/distillability_driver.h"
+#include "components/web_distiller/content/browser/distillable_page_utils.h"
+#include "components/web_distiller/core/url_constants.h"
+#include "components/web_distiller/core/url_utils.h"
 #include "components/sessions/core/tab_restore_types.h"
 #include "components/zoom/zoom_controller.h"
 #include "components/zoom/zoom_observer.h"
@@ -3038,7 +3038,7 @@ void CloseTabById(gfx::AcceleratedWidget widget,
 // Whether this tab is showing a distilled page rather than the original.
 bool IsInReaderMode(content::WebContents* contents) {
   return contents && contents->GetLastCommittedURL().SchemeIs(
-                         dom_distiller::kDomDistillerScheme);
+                         web_distiller::kWebDistillerScheme);
 }
 
 // Whether the distiller thinks this page is an article. Blink reports this
@@ -3053,8 +3053,8 @@ bool IsReaderModeAvailable(content::WebContents* contents) {
   // it BindDistillabilityService returns early, the renderer's service is
   // never bound, Blink never reports anything, and reader mode was offered
   // on no page at all.
-  const std::optional<dom_distiller::DistillabilityResult> result =
-      dom_distiller::GetLatestResult(contents);
+  const std::optional<web_distiller::DistillabilityResult> result =
+      web_distiller::GetLatestResult(contents);
 
   // Nothing is logged here. This runs at the shell's poll rate, and the
   // deduplication that was supposed to keep it quiet did not: the answer
@@ -3072,7 +3072,7 @@ void ToggleReaderMode(content::WebContents* contents) {
     // Back to the page it was distilled from. The distilled URL carries the
     // original inside it, which is how the back button finds its way home
     // too.
-    const GURL original = dom_distiller::url_utils::GetOriginalUrlFromDistillerUrl(
+    const GURL original = web_distiller::url_utils::GetOriginalUrlFromDistillerUrl(
         contents->GetLastCommittedURL());
     if (original.is_valid()) {
       contents->GetController().LoadURL(original, content::Referrer(),
@@ -4564,7 +4564,7 @@ class StartupHandoff {
 class BrowserStateWatcher : public TabStripModelObserver,
                             public content::WebContentsObserver,
                             public zoom::ZoomObserver,
-                            public dom_distiller::DistillabilityObserver {
+                            public web_distiller::DistillabilityObserver {
  public:
   BrowserStateWatcher(TabStripModel* tabs, gfx::AcceleratedWidget widget)
       : tabs_(tabs), widget_(widget), startup_(tabs) {
@@ -4688,8 +4688,8 @@ class BrowserStateWatcher : public TabStripModelObserver,
     RequestBrowserStateUpdate();
   }
 
-  // dom_distiller::DistillabilityObserver:
-  void OnResult(const dom_distiller::DistillabilityResult& result) override {
+  // web_distiller::DistillabilityObserver:
+  void OnResult(const web_distiller::DistillabilityResult& result) override {
     RequestBrowserStateUpdate();
   }
 
@@ -4704,7 +4704,7 @@ class BrowserStateWatcher : public TabStripModelObserver,
         zoom_->RemoveObserver(this);
         zoom_ = nullptr;
       }
-      dom_distiller::RemoveObserver(previous, this);
+      web_distiller::RemoveObserver(previous, this);
     }
     Observe(contents);
     if (contents) {
@@ -4712,7 +4712,7 @@ class BrowserStateWatcher : public TabStripModelObserver,
       if (zoom_) {
         zoom_->AddObserver(this);
       }
-      dom_distiller::AddObserver(contents, this);
+      web_distiller::AddObserver(contents, this);
     }
   }
 

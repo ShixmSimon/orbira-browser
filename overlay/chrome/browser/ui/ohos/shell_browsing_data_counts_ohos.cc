@@ -42,7 +42,7 @@
 #include "base/timer/timer.h"
 #include "base/values.h"
 #include "chrome/browser/autofill/autofill_entity_data_manager_factory.h"
-#include "chrome/browser/autofill/entity_suppression_manager_factory.h"
+#include "chrome/browser/autofill/personal_context_entity_metadata_manager_factory.h"
 #include "chrome/browser/autofill/personal_data_manager_factory.h"
 #include "chrome/browser/browsing_data/counters/cache_counter.h"
 #include "chrome/browser/browsing_data/counters/site_data_counter.h"
@@ -164,9 +164,9 @@ class CountsQuery {
         std::make_unique<browsing_data::AutofillCounter>(
             personal_data, web_data,
             autofill::AutofillEntityDataManagerFactory::GetForProfile(profile_),
-            // Chromium 158 added an EntitySuppressionManager argument between
+            // Chromium 159 uses PersonalContextEntityMetadataManager between
             // the entity data manager and the sync service.
-            autofill::EntitySuppressionManagerFactory::GetForProfile(profile_),
+            autofill::PersonalContextEntityMetadataManagerFactory::GetForProfile(profile_),
             SyncServiceFactory::GetForProfile(profile_)),
         &form_data_count_);
   }
