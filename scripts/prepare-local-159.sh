@@ -309,6 +309,11 @@ apply_inc "$P/ohos-perf-wave3-dawn-159.patch" "$src/third_party/dawn"
 apply_inc "$P/ohos-perf-wave3-angle-159.patch" "$src/third_party/angle"
 apply_inc "$P/ohos-perf-wave4-159.patch"
 apply_inc "$P/ohos-perf-wave4-dawn-159.patch" "$src/third_party/dawn"
+# Extension Origin: upstream 159 ships this patch file in its repo but neither
+# the archive export above nor the incremental stack applies it. Our 158 tree
+# has it applied (reverse-check rc=0), so carry it forward explicitly. It is
+# idempotent via apply_inc; applying twice is a no-op.
+apply_inc "$repo_root/patches/ohos-extension-origin.patch"
 # Local-only patch (not shipped upstream, so not in the archive above): our
 # bottom-crop fix returns {0,true} from GetOhosReservedHeight instead of the
 # upstream shrink-dependent value. render_widget_host_view_aura.cc is a clobber
