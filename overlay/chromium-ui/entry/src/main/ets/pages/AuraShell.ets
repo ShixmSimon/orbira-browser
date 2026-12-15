@@ -1834,9 +1834,18 @@ struct AuraShell {
           // @Watch 会把内距、dock 与 browser controls 整套重算回 1.1.9。
           const pageChanged: boolean = (state.url ?? '') !== prevUrl ||
             (state.activeTabIndex ?? -1) !== prevTabIndex;
-          if (this.topBarPinnedForPage && pageChanged) {
+          const nextPageUrl: string = state.url ?? '';
+          // 引擎的页面位置探针只接受 http/https，chrome-extension 页收不到
+          // pageScrollSettled，短页钉住无法触发。扩展页的文档本身不滚动
+          // （长内容滚在页内容器里），按短页钉住顶栏：视口高度才会扣掉顶栏，
+          // 贴底的固定栏（如脚本猫底部导航）不会被推到屏幕外。
+          const extensionPage: boolean = nextPageUrl.startsWith('chrome-extension://');
+          if (this.topBarPinnedForPage && pageChanged && !extensionPage) {
             this.topBarPinnedUrl = '';
             this.topBarPinnedForPage = false;
+          }
+          if (extensionPage) {
+            this.updatePageTopBarPin(nextPageUrl, 0, 0);
           }
           // 必应封面页判定位提前到「换页这一刻」：只等探针（load 后 600ms）的话，
           // 背景图会先按上一页的补偿档画一帧、探针到达再缩，视觉上被拉一下。
