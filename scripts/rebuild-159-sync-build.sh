@@ -93,6 +93,8 @@ apply_inc "$P/ohos-perf-wave4-dawn-159.patch" "$SRC/third_party/dawn" || exit 1
 # Extension Origin: upstream ships the patch file but no script applies it;
 # our 158 tree has it. Keep it in the 159 stack (idempotent via apply_inc).
 apply_inc "$REPO/patches/ohos-extension-origin.patch" || exit 1
+# Allow user extensions on single-process phones (upstream 159 pauses them).
+apply_inc "$REPO/patches/ohos-allow-extensions-single-process-159.patch" || exit 1
 apply_inc "$REPO/patches/ohos-bottom-crop-159.patch" || exit 1
 echo "=== [2/4] incremental patches done ==="
 

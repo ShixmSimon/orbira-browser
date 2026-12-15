@@ -1,0 +1,17 @@
+diff --git a/extensions/browser/ohos_extension_mode.h b/extensions/browser/ohos_extension_mode.h
+--- a/extensions/browser/ohos_extension_mode.h
++++ b/extensions/browser/ohos_extension_mode.h
+@@ -13,7 +13,12 @@ namespace extensions::ohos {
+ // During single-process recovery, user extensions stay installed until the
+ // next multiprocess startup. Browser components keep their normal lifecycle.
+ inline bool AreUserExtensionsPaused() {
+-  return content::RenderProcessHost::run_renderer_in_process();
++  // [local 159] Always false: HarmonyOS phones run single-process, but our
++  // users need unpacked/user extensions to load there (same behaviour as the
++  // 158 line, which had no such gate). Upstream added this pause to protect
++  // MV3 extension identity in single-process mode; we accept the trade-off
++  // so extensions work on phones.
++  return false;
+ }
+ 
+ inline bool IsExtensionPaused(mojom::ManifestLocation location) {

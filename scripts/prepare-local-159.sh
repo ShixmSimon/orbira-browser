@@ -314,6 +314,11 @@ apply_inc "$P/ohos-perf-wave4-dawn-159.patch" "$src/third_party/dawn"
 # has it applied (reverse-check rc=0), so carry it forward explicitly. It is
 # idempotent via apply_inc; applying twice is a no-op.
 apply_inc "$repo_root/patches/ohos-extension-origin.patch"
+# Allow user/unpacked extensions on phones. Upstream 159 pauses all user
+# extensions in single-process mode (AreUserExtensionsPaused()); HarmonyOS
+# phones always run single-process, so that would disable extensions entirely.
+# Our 158 line had no such gate. Force the gate off (idempotent via apply_inc).
+apply_inc "$repo_root/patches/ohos-allow-extensions-single-process-159.patch"
 # Local-only patch (not shipped upstream, so not in the archive above): our
 # bottom-crop fix returns {0,true} from GetOhosReservedHeight instead of the
 # upstream shrink-dependent value. render_widget_host_view_aura.cc is a clobber
