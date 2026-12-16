@@ -17,3 +17,8 @@
 
 # Preserve upstream rule snapshots byte-for-byte for recorded hashes.
 /overlay/third_party/adblock_rust/lists/*.txt -whitespace
+
+# Migration/stage patches checked out under build-status must stay LF too;
+# git apply reads them verbatim (they were CRLF via core.autocrlf, failing all
+# reverse-checks in rebuild-159).
+/build-status/**/*.patch text eol=lf

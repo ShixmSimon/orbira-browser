@@ -74,7 +74,7 @@ index 000000000000..111111111111 100644
    }
  #endif
  #endif  // BUILDFLAG(IS_OZONE)
-@@ -808,9 +814,12 @@ gpu::SharedImageCapabilities SharedImageFactory::MakeCapabilities() {
+@@ -808,8 +814,11 @@ gpu::SharedImageCapabilities SharedImageFactory::MakeCapabilities() {
    if (context_state_ && context_state_->IsGraphiteDawnVulkan()) {
      shared_image_caps.supports_r16_shared_images =
          context_state_->dawn_context_provider()->SupportsFeature(
@@ -88,7 +88,6 @@ index 000000000000..111111111111 100644
 +    }();
    }
  #endif
-   shared_image_caps.disable_webgpu_shared_images =
 @@ -869,9 +878,12 @@ gpu::SharedImageCapabilities SharedImageFactory::MakeCapabilities() {
      shared_image_caps.supports_r16_shared_images =
          context_state_->gr_context() &&

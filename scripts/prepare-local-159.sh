@@ -286,6 +286,14 @@ echo "[6/9] overlay synced; $(wc -l < "$stage/clobber-skipped.txt") clobber file
 apply_inc() {
   local patch="$1" target="${2:-$src}" name
   name="$(basename "$patch")"
+  # git apply reads a patch verbatim: a CRLF copy (Windows checkout) never
+  # matches this LF tree, so both directions fail. Normalize a temp copy.
+  if ! tr -d '\r' < "$patch" | cmp -s - "$patch"; then
+    local clean
+    clean="$(mktemp)"
+    tr -d '\r' < "$patch" > "$clean"
+    patch="$clean"
+  fi
   if git -C "$target" apply --reverse --check "$patch" 2>/dev/null; then
     echo "     already applied: $name"
     return 0

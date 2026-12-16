@@ -67,6 +67,14 @@ apply_inc() {
     echo "     ERROR: patch missing: $patch" >&2
     return 1
   fi
+  # git apply reads a patch verbatim: a CRLF copy (Windows checkout) never
+  # matches this LF tree, so both directions fail. Normalize a temp copy.
+  if ! tr -d '\r' < "$patch" | cmp -s - "$patch"; then
+    local clean
+    clean="$(mktemp)"
+    tr -d '\r' < "$patch" > "$clean"
+    patch="$clean"
+  fi
   if git -C "$target" apply --reverse --check "$patch" 2>/dev/null; then
     echo "     already applied: $name"
     return 0
