@@ -2568,13 +2568,8 @@ void RunExtensionAction(BrowserWindowInterface* browser,
   }
 }
 
-// Closes an extension popup opened by runExtensionAction. The popup lives in
-// its own views::Widget, above the web layer and below the shell's pages, so
-// the ArkTS side can neither close it nor tell it apart; the shell calls this
-// when the reader asks for Home (home key / back on the home surface) instead
-// of having to tap the blank scrim first. Closing the widget runs the same
-// ExtensionPopupCloseWatcher path as an outside tap: the scrim tears down and
-// the shell gets extensionPopupClosed (clearing its auraPopupHomeHold).
+// Close the native popup widget (same path as an outside tap): the watcher
+// tears down the scrim and notifies the shell via extensionPopupClosed.
 void CloseExtensionPopupForShell() {
   ExtensionPopup* popup = ExtensionPopup::last_popup_for_testing();
   views::Widget* widget = popup ? popup->GetWidget() : nullptr;

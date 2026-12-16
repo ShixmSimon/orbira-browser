@@ -1994,7 +1994,7 @@ export struct MobileBrowserOverlay {
     // 滚动隐藏地址栏：ratio→0 时整条 dock 下滑离屏（底置隐藏走触摸驱动，见
     // AuraShell.onChromeBottomDockTouch / auraChromeBottomRatio）。
     .translate({ y: (1 - this.chromeDockRatio()) * (CHROME_DOCK_EXTENT_VP + this.bottomSafeVp + CHROME_DOCK_FLOAT_MARGIN_VP) })
-    // 同主 dock 的步进桥接；底置触摸驱动分支同样接受 160ms 追随延迟。
+    // 同主 dock 的步进桥接；触摸直驱分支同样有 160ms 追随延迟。
     .animation({ duration: 160, curve: Curve.Linear })
   }
 
@@ -2795,11 +2795,7 @@ export struct MobileBrowserOverlay {
     // 保证顶部条区的滑动仍能下发到网页。
     .hitTestBehavior(HitTestMode.Transparent)
     .translate({ y: -(this.topBarHideProgress()) * (TOP_BAR_EXTENT_VP + this.topSafeVp + 2) })
-    // 步进桥接动画：ratio 按 1/96 量化步进，页面本体却由引擎每帧按原始值
-    // 平移 —— 顶栏如果直接跳步会与页面错位，看起来"一帧一帧抖着出来"。
-    // 时长必须 ≥ 慢速爬行的步进周期（约 100~300ms），条带在步进之间才不会
-    // 停顿再跳（停-跳节律正是"一帧一帧"的来源）；Linear 不引入自己的
-    // 慢-快-慢节奏。快速滚动时表现为约 160ms 的追随，无碍。
+    // 160ms Linear 桥接量化步进：时长≥慢滑步周期则步进间不停顿，Linear 无缓动脉冲。
     .animation({ duration: 160, curve: Curve.Linear })
   }
 
@@ -3207,9 +3203,7 @@ export struct MobileBrowserOverlay {
     // 同顶栏：行程要含 dock 的底距（原始安全区），否则 ratio→0 时 dock
     // 仍留一条缝。
     .translate({ y: (1 - this.dockRatio()) * (BOTTOM_DOCK_EXTENT_VP + resolveDockBottomMarginVp(this.bottomSafeVp)) })
-    // 与顶栏同款步进桥接：量化步进间永不停顿，慢速滚动时连续滑行而非跳台阶。
-    // 代价：触摸直驱收放（swipeDockRatioOn 路径）有 160ms 追随延迟——若手感
-    // 不可接受，只删这一行即可回退，不影响顶栏。
+    // 同顶栏的步进桥接；触摸直驱收放有 160ms 追随延迟，删此行即回退。
     .animation({ duration: 160, curve: Curve.Linear })
   }
 
@@ -4180,10 +4174,8 @@ export struct MobileBrowserOverlay {
       this.isNewTabUrl(this.browserState.url);
   }
 
-  // 关掉引擎侧原生扩展 popup。popup 在独立窗口层，壳层只能让引擎关窗：
-  // 光清 auraPopupHomeHold 只是恢复主页层，弹窗窗口仍活着（只有下次开新
-  // popup 才会被顺手关掉）；清掉让位再发命令，watcher 随后回
-  // extensionPopupClosed 并拆掉 scrim。
+  // 清让位并让引擎关掉原生 popup：只清 hold 会留孤儿窗口，需 watcher 回
+  // extensionPopupClosed 拆 scrim。
   private dismissExtensionPopup(): void {
     if ((AppStorage.get('auraPopupHomeHold') as number ?? 0) > 0) {
       AppStorage.setOrCreate('auraPopupHomeHold', 0);
@@ -4195,9 +4187,6 @@ export struct MobileBrowserOverlay {
   // 收掉键盘）：引擎侧 'home' 命令对已经停在 newtab 的标签页是空操作，所以以前
   // 在主页输入内容、联想弹着的时候按主页键「没有任何反应」。
   private pressHome(): void {
-    // 主页键也负责收掉开着的扩展 popup：否则 on home 时 HomeSurface 被
-    // auraPopupHomeHold 撤掉让位，按主页键只是空复位，画面停在弹窗上，
-    // 非得先去点空白处关掉它。
     this.dismissExtensionPopup();
     if (this.isHomeSurface()) {
       const seq: number = Number(AppStorage.get('auraHomeReset') ?? 0);
