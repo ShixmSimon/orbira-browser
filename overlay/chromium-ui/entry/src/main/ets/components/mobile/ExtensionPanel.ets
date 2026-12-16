@@ -112,7 +112,7 @@ export struct ExtensionPanel {
   @State private developerModeAvailable: boolean = true;
   // 1.0.157：真 Navigation 路由栈（GlassPage 内嵌原生 Navigation+NavPathStack）。
   // 列表为 home route，详情为 navDestination('detail')，系统自动走鸿蒙7层级转场。
-  @State private pathStack: NavPathStack = new NavPathStack();
+  private pathStack: NavPathStack = new NavPathStack();
   @State private pageTitle: string = '扩展程序';
   // 开发者模式总闸的快照：关闭总闸那一刻各扩展的开关状态（id -> 原开关值），
   // 用于重新打开总闸时逐个恢复。非 UI 状态，用普通字段（改动不必触发刷新）。
