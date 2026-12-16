@@ -249,6 +249,11 @@ struct AuraShell {
   // 追加 topSafe 补偿——否则滚到页尾最后 ~topSafe 够不到（见 applyDockViewportInset
   // 与 computeTopBarHiddenForInset）。
   private topBarHiddenForInset: boolean = false;
+  // dock 是否「真的收起」。「滚动时隐藏底部栏」开着 ≠ 已经收起：dock 全显时
+  // 若仍按 0 下发 inset，页面自己的贴底栏会被升起来的 dock 压在身下（用户实测：
+  // 腾讯新闻文章页，dock 出现瞬间底栏被裁切）。只有真的完全收起才把页面铺满
+  // 物理底边；翻转点带滞回（见 refreshInsetFlags），滑动途中不动。
+  private dockHiddenForInset: boolean = false;
   // 当前活动页是否「整页一张 fixed 铺满视口的 cover 背景图」（必应首页/结果页）。
   // 这类页面被探针钉住时，补偿档会从 topSafe 翻到 TOP_BAR_EXTENT_VP+topSafe，
   // fixed 背景图随之缩一圈；所以只禁止钉住、保持设置档恒定，补偿本身仍照常下发。
@@ -1079,6 +1084,8 @@ struct AuraShell {
     if (!this.hideDockOnScroll && this.swipeDockTaken) {
       this.releaseSwipeDock();
     }
+    // 开关本身会改变「dock 实际显隐」的判据（常驻 vs 可收起），先把标志刷到新状态。
+    this.refreshInsetFlags();
     this.applyDockViewportInset();
   }
 
@@ -1131,13 +1138,17 @@ struct AuraShell {
         bottom = this.topBarPushVp();
       }
     } else {
-      // 简约/经典：dock 可收起（「滚动时隐藏底部栏」开）→ 页面恒铺满，dock 浮在
-      // 内容之上：既没有「页面底端与 dock 之间的空档」，也没有 dock 滑走、inset
-      // 归零导致的视口跳变。dock 常驻（关）→ 让出 dock 高度，否则最后一行永久被盖。
-      // 备注：错误页不可滚动、dock 恒浮在页内按钮上，实测该档「重新加载」仍可点；
-      // 若某些不可滚动页面出现点不到，再按 URL（chrome-error）单独让位。
+      // 简约/经典：dock 可收起（「滚动时隐藏底部栏」开）时按「实际显隐态」下发——
+      // dock 全显就让出 dock 高度，页面贴底栏才能坐在 dock 上方（被压在身下就是
+      // 用户看到的「底栏出现瞬间有裁切」）；只有真的完全收起才铺满物理底边。
+      // 翻转点由 refreshInsetFlags() 滞回判定（≤0.002 收起 / ≥0.995 展开），
+      // 滑动途中不翻 —— 1.0.130 试过按比例连续补，视口每帧 resize、页面跳动。
+      // dock 常驻（关）→ 恒让出 dock 高度，否则最后一行永久被盖。
+      // 备注：错误页不可滚动、dock 恒全显 → 恒让位，实测该档「重新加载」仍可点。
       const dockAlways: number = dockCoveredHeightVp(bottomSafe);
-      bottom = (this.hideDockOnScroll ? 0 : dockAlways) + this.topBarPushVp();
+      const dockReserve: number =
+        (this.hideDockOnScroll && this.dockHiddenForInset) ? 0 : dockAlways;
+      bottom = dockReserve + this.topBarPushVp();
     }
     this.lastTopPushSent = this.topBarPushVp();
     // 键盘弹起：底部内距改用键盘高度（替换式下发，留 dock 的值会盖掉系统 inset）。
@@ -1153,13 +1164,53 @@ struct AuraShell {
     });
   }
 
-  // 顶栏显隐态翻转时同步一次底部视口内距（幂等：只在翻转点重发）。
+  // 顶栏/dock 的「实际显隐态」翻转时同步一次底部视口内距（幂等：只在翻转点重发）。
   private syncDockInsetForControlsMove(): void {
-    const next: boolean = this.computeTopBarHiddenForInset();
-    if (next !== this.topBarHiddenForInset) {
-      this.topBarHiddenForInset = next;
+    if (this.refreshInsetFlags()) {
       this.applyDockViewportInset();
     }
+  }
+
+  // 更新两个「实际显隐态」标志，返回是否发生翻转。
+  private refreshInsetFlags(): boolean {
+    let changed: boolean = false;
+    const topHidden: boolean = this.computeTopBarHiddenForInset();
+    if (topHidden !== this.topBarHiddenForInset) {
+      this.topBarHiddenForInset = topHidden;
+      changed = true;
+    }
+    // dock 用两个触点做滞回：完全收起才算收起（≤0.002），完全展开才恢复（≥0.995）。
+    // 滑动途中不翻转 —— 1.0.130 试过按比例连续补，结果视口每帧 resize、页面跳动。
+    const shown: number = this.dockShownRatio();
+    const dockHidden: boolean = this.dockHiddenForInset ? shown < 0.995 : shown <= 0.002;
+    if (dockHidden !== this.dockHiddenForInset) {
+      this.dockHiddenForInset = dockHidden;
+      changed = true;
+    }
+    return changed;
+  }
+
+  // dock 的实际显隐比例：与 MobileBrowserOverlay.dockRatio() 同源同算法——
+  // 主页恒 1、底栏常驻恒 1、触摸收放档读 auraTouchDockRatio、滚动档按引擎比例归一
+  // （减掉 minTop 下限 floor）。刻意复制一份而不是每帧读组件状态：inset 只在翻转点
+  // 重发，没必要建立逐帧依赖。
+  private dockShownRatio(): number {
+    if (this.isNewTabPage() || !this.hideDockOnScroll) {
+      return 1;
+    }
+    const swipeOn: boolean = AppStorage.get<boolean>('auraSwipeDockRatioOn') === true;
+    if (!this.hideTopBarOnScroll || swipeOn) {
+      const touch: number = Number(AppStorage.get('auraTouchDockRatio') ?? 1);
+      const t: number = Number.isFinite(touch) ? touch : 1;
+      return Math.min(Math.max(t, 0), 1);
+    }
+    const topSafe: number = Number(AppStorage.get('auraTopSafeVp') ?? 0);
+    const topVp: number = TOP_BAR_EXTENT_VP + topSafe;
+    const floor: number = topVp > 0 ? topSafe / topVp : 0;
+    const raw: number = Number.isFinite(this.scrolledRatio)
+      ? Math.min(Math.max(this.scrolledRatio, 0), 1) : 1;
+    const span: number = 1 - floor;
+    return span > 0 ? Math.min(Math.max((raw - floor) / span, 0), 1) : raw;
   }
 
   // 「顶栏完全收起（贴状态栏底静息）」判定，带滞回防抖。阈值与引擎对齐：
@@ -1885,6 +1936,12 @@ struct AuraShell {
           // 换页/换标签：触摸收起的 dock 复位（否则新页面会停在收起位）。
           if (this.swipeDockTaken && (state.url ?? '') !== prevUrl) {
             this.releaseSwipeDock();
+          }
+          // 换页后 dock 一定回到全显（新页面从顶部开始），标志同步复位：否则上一页
+          // 滚出来的「已收起」会被新页面沿用，贴底栏又落进 dock 底下。
+          if ((state.url ?? '') !== prevUrl && this.dockHiddenForInset) {
+            this.dockHiddenForInset = false;
+            this.applyDockViewportInset();
           }
           // 记下引擎原生新标签页的标题：失败导航后要靠它认出「画面还停在
           // 新标签页」（见 isNewTabPage）。
@@ -2906,6 +2963,9 @@ struct AuraShell {
       if (quantized !== this.lastControlsRatio) {
         this.lastControlsRatio = quantized;
         AppStorage.setOrCreate('auraBrowserControlsRatio', quantized);
+        // [RatioDbg 临时探针，测量后删除] 只在量化跨步时记录：
+        // 相邻两条的时间差就是条带的实际步进周期，值即台阶位置。
+        hilog.info(0x0000, 'RatioDbg', 'q=' + quantized.toFixed(4));
       }
       return;
     }
