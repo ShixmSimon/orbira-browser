@@ -1,0 +1,15 @@
+--- a/chrome/browser/ui/ohos/shell_page_position_ohos.cc
++++ b/chrome/browser/ui/ohos/shell_page_position_ohos.cc
+@@ -114,5 +114,9 @@
+-        var h = Math.max(de ? de.scrollHeight : 0, b ? b.scrollHeight : 0);
+-        var v = window.innerHeight || (de ? de.clientHeight : 0);
+-        return (h - v > 24) ? 1 : 0;
++        var h = Math.max(de ? de.scrollHeight : 0, b ? b.scrollHeight : 0);
++        var v = window.innerHeight || (de ? de.clientHeight : 0);
++        if (h - v > 24) { return 1; }
++        var cr = continuationScrollRoot();
++        if (cr && cr !== de && cr !== b &&
++            cr.scrollHeight - cr.clientHeight > 24) { return 1; }
++        return 0;
+       } catch (err) {}
+       return 1;

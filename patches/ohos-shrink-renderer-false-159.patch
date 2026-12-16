@@ -1,0 +1,21 @@
+--- a/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc
++++ b/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc
+@@ -493,12 +493,11 @@
+   if (app_browser_controller_) {
+     return false;
+   }
+-  // Room is made for the shell's bar rather than the page drawing under it
+-  // at the top: shrink the viewport while the controls show at all, and
+-  // give the page their room once they have slid away, as Android does.
+-  if (chrome::ohos::GetAuraShellTopControlsHeight(
+-          window_->GetNativeWindow()) > 0) {
+-    return !chrome::ohos::AreAuraShellBrowserControlsHidden(contents);
+-  }
++  // Bars are overlays, not layout space: keep the renderer full-screen so
++  // position:fixed elements stay put as bars show and hide.
++  if (chrome::ohos::GetAuraShellTopControlsHeight(
++          window_->GetNativeWindow()) > 0) {
++    return false;
++  }
+ #endif
+   return window_->DoBrowserControlsShrinkRendererSize(contents);

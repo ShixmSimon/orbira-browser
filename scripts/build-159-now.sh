@@ -74,6 +74,40 @@ elif [[ -f "$RWHV" ]] && ! grep -qF "$FIXED_RET" "$RWHV"; then
   echo "WARNING: $RWHV has an unexpected GetOhosReservedHeight; check manually" >&2
 fi
 
+# Keep renderer full-screen while bars exist (idempotent, re-prepare safe).
+DEL=chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc
+BAD_RET='return !chrome::ohos::AreAuraShellBrowserControlsHidden(contents);'
+if [[ -f "$DEL" ]] && grep -qF "$BAD_RET" "$DEL"; then
+  echo "=== [build-159-now] pin DoBrowserControlsShrinkRendererSize to false ==="
+  sed -i "s|$BAD_RET|return false;|" "$DEL" || exit 9
+  grep -qF "$BAD_RET" "$DEL" && { echo "shrink fix did not apply" >&2; exit 9; }
+fi
+
+# Count inner overflow containers in the scrollable probe (idempotent).
+POS=chrome/browser/ui/ohos/shell_page_position_ohos.cc
+OLD_SCROLL='        return (h - v > 24) ? 1 : 0;'
+if [[ -f "$POS" ]] && grep -qF "$OLD_SCROLL" "$POS"; then
+  echo "=== [build-159-now] extend scrollable probe to inner containers ==="
+  python3 - "$POS" <<'PY' || exit 10
+import sys
+p=sys.argv[1]
+s=open(p,encoding='utf-8').read()
+old="""        var h = Math.max(de ? de.scrollHeight : 0, b ? b.scrollHeight : 0);
+        var v = window.innerHeight || (de ? de.clientHeight : 0);
+        return (h - v > 24) ? 1 : 0;"""
+new="""        var h = Math.max(de ? de.scrollHeight : 0, b ? b.scrollHeight : 0);
+        var v = window.innerHeight || (de ? de.clientHeight : 0);
+        if (h - v > 24) { return 1; }
+        var cr = continuationScrollRoot();
+        if (cr && cr !== de && cr !== b &&
+            cr.scrollHeight - cr.clientHeight > 24) { return 1; }
+        return 0;"""
+assert s.count(old)==1, "scrollable probe anchor count != 1"
+open(p,'w',encoding='utf-8',newline='\n').write(s.replace(old,new))
+PY
+  grep -qF "$OLD_SCROLL" "$POS" && { echo "spa scrollable fix did not apply" >&2; exit 10; }
+fi
+
 # Use in-tree ELF binaries directly, bypassing depot_tools wrappers (same as
 # 158: this depot_tools was never bootstrapped, wrappers fail immediately).
 GN_BIN=buildtools/linux64/gn

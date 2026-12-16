@@ -107,6 +107,10 @@ apply_inc "$REPO/patches/ohos-bottom-crop-159.patch" || exit 1
 # Restore the single-process protections 159 upstream dropped (extension page
 # commits, bad-message handling, CPSP checks, extension ProcessMap).
 apply_inc "$REPO/patches/ohos-single-process-restore-159.patch" || exit 1
+# Keep renderer full-screen while bars exist (fixed elements stay put).
+apply_inc "$REPO/patches/ohos-shrink-renderer-false-159.patch" || exit 1
+# Count inner overflow containers in the scrollable probe.
+apply_inc "$REPO/patches/ohos-spa-scrollable-159.patch" || exit 1
 echo "=== [2/4] incremental patches done ==="
 
 echo "=== [3/4] incremental engine build + stage (.so/paks) ==="

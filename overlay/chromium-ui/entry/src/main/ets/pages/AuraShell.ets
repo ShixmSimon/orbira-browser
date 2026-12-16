@@ -320,6 +320,8 @@ struct AuraShell {
   // 不按 loading 续命：长连接页面会持续报 loading。
   private navCoverHistoryNav: boolean = false;
   private navCoverQuick: boolean = false;
+  // 首帧宽限覆盖值（>=0 时优先于默认值），默认 -1 不影响其它导航。
+  private navCoverGraceOverrideMs: number = -1;
   // 遮盖淡出时长：历史导航用短淡出，普通导航用较长值。
   private navCoverFadeMs: number = 200;
   // 统一的「离开主页 / 切到未加载标签」过渡态：命令侧判定入口、
@@ -450,6 +452,7 @@ struct AuraShell {
     this.navCoverExtensions = 0;
     this.navCoverHistoryNav = false;
     this.navCoverQuick = quick;
+    this.navCoverGraceOverrideMs = -1;
     this.navCoverFadeMs = quick ? 100 : 200;
     this.navCoverHideIme = false;
     // 记下起防时的 url：撤防判据是「url 离开了它」，而不是「url 不是 newtab」
@@ -698,6 +701,7 @@ struct AuraShell {
     this.navCoverSawLoading = false;
     this.navCoverHistoryNav = false;
     this.navCoverQuick = false;
+    this.navCoverGraceOverrideMs = -1;
     if (this.navCoverTimer >= 0) {
       clearTimeout(this.navCoverTimer);
       this.navCoverTimer = -1;
@@ -743,7 +747,8 @@ struct AuraShell {
     // 壳层下一拍才挂 HomeSurface；普通导航等首帧画稳再撤。
     // 历史导航落地后再多留一拍：等主页层真正上屏，别在 commit 与状态快照
     // 之间的缝隙撤掉同色底。
-    const wait: number = this.navCoverHistoryNav ? 160 : (this.navCoverQuick ? 120 : 260);
+    const wait: number = this.navCoverGraceOverrideMs >= 0 ? this.navCoverGraceOverrideMs
+      : (this.navCoverHistoryNav ? 160 : (this.navCoverQuick ? 120 : 260));
     this.navCoverGraceTimer = setTimeout((): void => {
       this.navCoverGraceTimer = -1;
       this.releaseNavCover();
@@ -1835,17 +1840,12 @@ struct AuraShell {
           const pageChanged: boolean = (state.url ?? '') !== prevUrl ||
             (state.activeTabIndex ?? -1) !== prevTabIndex;
           const nextPageUrl: string = state.url ?? '';
-          // 引擎的页面位置探针只接受 http/https，chrome-extension 页收不到
-          // pageScrollSettled，短页钉住无法触发。扩展页的文档本身不滚动
-          // （长内容滚在页内容器里），按短页钉住顶栏：视口高度才会扣掉顶栏，
-          // 贴底的固定栏（如脚本猫底部导航）不会被推到屏幕外。
+          // 扩展页走 pageScrollSettled 的真实 scrollable 判定。换页瞬间先不
+          // 解钉：探针有延迟，这段窗口回到可收起档会让贴底栏弹出再弹回。
           const extensionPage: boolean = nextPageUrl.startsWith('chrome-extension://');
           if (this.topBarPinnedForPage && pageChanged && !extensionPage) {
             this.topBarPinnedUrl = '';
             this.topBarPinnedForPage = false;
-          }
-          if (extensionPage) {
-            this.updatePageTopBarPin(nextPageUrl, 0, 0);
           }
           // 必应封面页判定位提前到「换页这一刻」：只等探针（load 后 600ms）的话，
           // 背景图会先按上一页的补偿档画一帧、探针到达再缩，视觉上被拉一下。
@@ -2078,6 +2078,13 @@ struct AuraShell {
                 if (navUrl.length > 0 && !isNewTabUrl(navUrl) && this.isNewTabPage()) {
                   this.armNavCover(navUrl);
                 }
+              }
+              if (command.command === 'openExtensionOptions') {
+                // 遮住选项页 commit 前的原生 NTP 帧。用 quick 判据及时撤防，
+                // 宽限/淡出取中间值以避开半成品闪帧与空屏。
+                this.armNavCover('chrome-extension://options', true);
+                this.navCoverGraceOverrideMs = 180;
+                this.navCoverFadeMs = 130;
               }
               this.executeBrowserCommand(command);
             }
