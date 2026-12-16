@@ -574,9 +574,9 @@ export struct MobileBrowserOverlay {
     // the gesture ends the app instead of paging further back through
     // history that was left behind when "home" was pressed.
     if (this.isHomeSurface()) {
-      // 扩展 popup 让位中：返回键先恢复主页层，而不是退出应用。
+      // 扩展 popup 让位中：返回键先恢复主页层并关掉弹窗，而不是退出应用。
       if ((AppStorage.get('auraPopupHomeHold') as number ?? 0) > 0) {
-        AppStorage.setOrCreate('auraPopupHomeHold', 0);
+        this.dismissExtensionPopup();
         return true;
       }
       return false;
@@ -4169,10 +4169,26 @@ export struct MobileBrowserOverlay {
       this.isNewTabUrl(this.browserState.url);
   }
 
+  // 关掉引擎侧原生扩展 popup。popup 在独立窗口层，壳层只能让引擎关窗：
+  // 光清 auraPopupHomeHold 只是恢复主页层，弹窗窗口仍活着（只有下次开新
+  // popup 才会被顺手关掉）；清掉让位再发命令，watcher 随后回
+  // extensionPopupClosed 并拆掉 scrim。
+  private dismissExtensionPopup(): void {
+    if ((AppStorage.get('auraPopupHomeHold') as number ?? 0) > 0) {
+      AppStorage.setOrCreate('auraPopupHomeHold', 0);
+      AppStorage.setOrCreate('auraExtensionJumpCover', 0);
+    }
+    this.issueCommand({ command: 'closeExtensionPopup' });
+  }
+
   // 主页键统一入口。**已经在主页时**先让主页自己复位（清空搜索框 + 收起联想 +
   // 收掉键盘）：引擎侧 'home' 命令对已经停在 newtab 的标签页是空操作，所以以前
   // 在主页输入内容、联想弹着的时候按主页键「没有任何反应」。
   private pressHome(): void {
+    // 主页键也负责收掉开着的扩展 popup：否则 on home 时 HomeSurface 被
+    // auraPopupHomeHold 撤掉让位，按主页键只是空复位，画面停在弹窗上，
+    // 非得先去点空白处关掉它。
+    this.dismissExtensionPopup();
     if (this.isHomeSurface()) {
       const seq: number = Number(AppStorage.get('auraHomeReset') ?? 0);
       AppStorage.setOrCreate('auraHomeReset', seq + 1);
