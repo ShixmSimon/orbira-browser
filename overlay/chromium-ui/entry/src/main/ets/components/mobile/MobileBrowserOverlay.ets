@@ -1994,7 +1994,8 @@ export struct MobileBrowserOverlay {
     // 滚动隐藏地址栏：ratio→0 时整条 dock 下滑离屏（底置隐藏走触摸驱动，见
     // AuraShell.onChromeBottomDockTouch / auraChromeBottomRatio）。
     .translate({ y: (1 - this.chromeDockRatio()) * (CHROME_DOCK_EXTENT_VP + this.bottomSafeVp + CHROME_DOCK_FLOAT_MARGIN_VP) })
-    // 同主 dock：不加 tween（见上），遮盖层跳步不可见，避免碾过页面贴底栏。
+    // 同主 dock 的步进桥接；底置触摸驱动分支同样接受 160ms 追随延迟。
+    .animation({ duration: 160, curve: Curve.Linear })
   }
 
   // Chrome 底置材质板。无参 @Builder：内部的宽度/边距每次挂载与刷新都现读
@@ -2794,7 +2795,12 @@ export struct MobileBrowserOverlay {
     // 保证顶部条区的滑动仍能下发到网页。
     .hitTestBehavior(HitTestMode.Transparent)
     .translate({ y: -(this.topBarHideProgress()) * (TOP_BAR_EXTENT_VP + this.topSafeVp + 2) })
-    .animation({ duration: 160, curve: Curve.FastOutSlowIn })
+    // 步进桥接动画：ratio 按 1/96 量化步进，页面本体却由引擎每帧按原始值
+    // 平移 —— 顶栏如果直接跳步会与页面错位，看起来"一帧一帧抖着出来"。
+    // 时长必须 ≥ 慢速爬行的步进周期（约 100~300ms），条带在步进之间才不会
+    // 停顿再跳（停-跳节律正是"一帧一帧"的来源）；Linear 不引入自己的
+    // 慢-快-慢节奏。快速滚动时表现为约 160ms 的追随，无碍。
+    .animation({ duration: 160, curve: Curve.Linear })
   }
 
   @Builder
@@ -3201,10 +3207,10 @@ export struct MobileBrowserOverlay {
     // 同顶栏：行程要含 dock 的底距（原始安全区），否则 ratio→0 时 dock
     // 仍留一条缝。
     .translate({ y: (1 - this.dockRatio()) * (BOTTOM_DOCK_EXTENT_VP + resolveDockBottomMarginVp(this.bottomSafeVp)) })
-    // 刻意不加步进桥接动画（顶栏有、dock 没有）：dock 是浮在页面内容之上的
-    // 遮盖层，tween 的 160ms 追随会让它「碾着」页面自己的贴底栏缓慢滑过
-    // （用户实测：底栏出现瞬间有裁切）；跳步对遮盖层不可见，慢速滚动时的
-    // 步进感由 1/96 的细步长承担（0.9vp/步，87daf38c 版已验证顺滑）。
+    // 与顶栏同款步进桥接：量化步进间永不停顿，慢速滚动时连续滑行而非跳台阶。
+    // 代价：触摸直驱收放（swipeDockRatioOn 路径）有 160ms 追随延迟——若手感
+    // 不可接受，只删这一行即可回退，不影响顶栏。
+    .animation({ duration: 160, curve: Curve.Linear })
   }
 
   // dock 一个按钮的语义动作——材质路径由 HdsTabs 的 onTabBarClick 分发到
