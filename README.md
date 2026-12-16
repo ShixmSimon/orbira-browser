@@ -1,6 +1,6 @@
 # Chromium HarmonyOS 适配层（Orbira 开发线）
 
-本分支 **`hmos-157-adapter`** 是 Orbira 浏览器的开发线：承载 155 的 HarmonyOS 适配迁移至 Chromium **157**，并已在手机真机完成验证。稳定构建保留在 `hmos-155-adapter`；历史 154 基线保留为 `hmos-154-adapter`。
+本分支 **`hmos-159-adapter`** 是 Orbira 浏览器的主开发线：承载 HarmonyOS 适配迁移至 Chromium **159**（在 158 线适配增量之上，真机回归在本线进行）。稳定构建保留在 `hmos-155-adapter`；历史基线分别保留为 `hmos-154-adapter`、`hmos-157-adapter`、`hmos-158-adapter`。
 
 应用壳（ArkUI 界面、面板、偏好设置与 HAP 打包）在本仓 `overlay/chromium-ui/` 维护；引擎适配源码在其旁的 `overlay/` 目录。这是独立、非官方项目，不代表 Google、Chromium、华为或 OpenHarmony 官方立场。
 
@@ -8,8 +8,8 @@
 
 ## 基线
 
-- Chromium：`157.0.8103.77`
-- 上游提交：`7d4508cbfffd289d7015f7703bce215d3ab123bf`（`scripts/prepare-chromium-157.sh` 使用的 pin；迁移增量记录在 `patches/migration-157/manifest.json`）
+- Chromium：`159.0.8154.102`
+- 上游提交：`ae6123d9913418135bb46a44cb8ceaea1f626601`（`scripts/prepare-local-159.sh` 使用的 pin；迁移增量清单由脚本从上游分支导出到 `build-status/migration-159/patches/migration-159/manifest.json`）
 - 目标系统：`ohos`，对 Chromium 呈现为 HarmonyOS
 - 目标架构：`arm64`
 - 产品：`kirin_pc`；本地原生构建输出目录 `out/plan_kirin_pc`
@@ -47,27 +47,31 @@
 
 ## 仓库内容
 
-- `patches/migration-157/`：从 155 迁移的主仓与依赖适配；`manifest.json` 记录来源、校验值及已纳入的增量补丁。
-- `patches/migration-155/`：保留的 155 适配快照。
+- `patches/migration-158/`、`patches/migration-157/`、`patches/migration-155/`：保留的历次适配快照；`manifest.json` 记录来源、校验值及已纳入的增量补丁。159 迁移资产不在仓内，`scripts/prepare-local-159.sh` 从上游分支导出到 `build-status/migration-159/` 后按 manifest 校验应用。
+- `patches/ohos-*-159.patch`：159 线增量适配补丁（浏览器控件收缩、SPA 滚动根判定、扩展单进程、底部裁切等）；每次原生构建由 `scripts/build-159-now.sh` 幂等兜底应用。
 - `patches/chromium-154-harmonyos.patch`：历史 154 基线。
+- `config/clobber-159.txt`：从 158 树播种时被 159 补丁改动、须保留 159 版本而不能被 158 版本覆盖的文件清单。
 - `overlay/`：新增的 HarmonyOS、ArkWeb、Ozone、Aura shell 与 ArkUI 源码；其中 `overlay/chromium-ui/` 为应用壳（engine HAR 与 entry）。
 - `external/deps_code/webview/`：适配层需要的 WebView 接口源码。
 - `config/args.plan_kirin_pc.gn`：真机验证构建使用的 GN 参数。
-- `scripts/prepare-chromium-157.sh`：从 pin 的上游提交准备 157 的 WSL 源码树。
-- `scripts/build-157-now.sh` / `scripts/build-stage-157.sh`：一键原生构建与引擎产物 staging 到 Windows HAP 工程。
-- `scripts/package-157-hap.cmd`（测试包）/ `scripts/package-157-release.cmd`（正式包）：Windows 侧 HAP 打包，含线别护栏。
+- `scripts/prepare-local-159.sh`：从 pin 的上游提交准备 159 的 WSL 源码树（播种自既有 158 树）。
+- `scripts/build-159-now.sh` / `scripts/build-stage-159.sh`：一键原生构建与引擎产物 staging 到 Windows HAP 工程。
+- `scripts/package-159-hap.cmd`（测试包，默认 `com.orbira.browser11`）/ `scripts/package-159-release.cmd`（正式包，`com.orbira.browser`）：Windows 侧 HAP 打包，含线别护栏。
+- `scripts/rebuild-159-sync-build.sh`：从 overlay 同步壳层改动并重放 159 增量补丁后重建。
 - `licenses/`：许可证正文与第三方许可证清单。
 
 源码树不包含私有 HarmonyOS SDK 与签名材料；HAP 签名留在开发机。
 
 ## 本地构建
 
-157 线在开发机本地构建：
+159 线在开发机本地构建：
 
-1. `scripts/prepare-chromium-157.sh` —— 准备或刷新 WSL 源码树（`/home/administrator/chromium-157/src`，基于 pin 提交）。
-2. `scripts/build-157-now.sh` —— WSL 内增量原生构建（`out/plan_kirin_pc`）。
-3. `scripts/build-stage-157.sh` —— 将引擎产物 staging 到 Windows HAP 工程（`D:\hmos-build-157\chromium-ui`）。
-4. `scripts/package-157-hap.cmd` 或 `scripts/package-157-release.cmd` —— 打包未签名 HAP（测试/正式包名）。
+1. `scripts/prepare-local-159.sh` —— 从既有 158 树播种并准备/刷新 WSL 源码树（`/home/administrator/chromium-159/src`，基于 pin 提交）。
+2. `scripts/build-159-now.sh` —— WSL 内增量原生构建（`out/plan_kirin_pc`）。
+3. `scripts/build-stage-159.sh` —— 将引擎产物 staging 到 Windows HAP 工程（`D:\hmos-build-159\chromium-ui`）。
+4. `scripts/package-159-hap.cmd` 或 `scripts/package-159-release.cmd` —— 打包未签名 HAP（测试包名 `com.orbira.browser11` / 正式包名 `com.orbira.browser`）。
+
+若只改了壳层（overlay）或 159 增量补丁，用 `scripts/rebuild-159-sync-build.sh` 同步并重放补丁后重建，无需重跑 prepare。构建脚本的 Windows 源端在工作区根目录（`一键准备159源码树.cmd`、`一键构建-159.cmd`、`一键重编159.cmd` 等）；改脚本须改源端，运行时会覆盖 WSL 副本。
 
 分支与路径约定见 [BUILDING.md](BUILDING.md)。DRM 与编解码边界沿用上游项目的媒体策略文档，账号与同步信任模型同样在上游文档中维护。
 
