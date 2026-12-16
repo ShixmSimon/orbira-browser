@@ -2568,6 +2568,24 @@ void RunExtensionAction(BrowserWindowInterface* browser,
   }
 }
 
+// Closes an extension popup opened by runExtensionAction. The popup lives in
+// its own views::Widget, above the web layer and below the shell's pages, so
+// the ArkTS side can neither close it nor tell it apart; the shell calls this
+// when the reader asks for Home (home key / back on the home surface) instead
+// of having to tap the blank scrim first. Closing the widget runs the same
+// ExtensionPopupCloseWatcher path as an outside tap: the scrim tears down and
+// the shell gets extensionPopupClosed (clearing its auraPopupHomeHold).
+void CloseExtensionPopupForShell() {
+  ExtensionPopup* popup = ExtensionPopup::last_popup_for_testing();
+  views::Widget* widget = popup ? popup->GetWidget() : nullptr;
+  if (!widget || widget->IsClosed()) {
+    VLOG(1) << "OHOS extension popup: close requested, none open";
+    return;
+  }
+  LOG(WARNING) << "OHOS extension popup: close requested widget=1";
+  widget->Close();
+}
+
 void SetExtensionPinned(BrowserWindowInterface* browser,
                         const base::DictValue& command) {
   Profile* profile = browser ? browser->GetProfile() : nullptr;
@@ -6545,6 +6563,8 @@ void ExecuteBrowserCommandOnUiThread(gfx::AcceleratedWidget widget,
         controller->SetZoomLevel(blink::ZoomFactorToZoomLevel(1.0));
       }
     }
+  } else if (*name == "closeExtensionPopup") {
+    CloseExtensionPopupForShell();
   } else if (*name == "getExtensionActions") {
     SendExtensionActions(widget, browser, command);
   } else if (*name == "runExtensionAction") {
@@ -7393,6 +7413,7 @@ bool PostBrowserCommand(gfx::AcceleratedWidget widget,
       "setTabMuted",
       "setZoom",
       "getExtensionActions",
+      "closeExtensionPopup",
       "runExtensionAction",
       "installExtensionFromFile",
       "extensionSyncSession",
