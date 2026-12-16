@@ -2793,7 +2793,11 @@ export struct MobileBrowserOverlay {
     // 保证顶部条区的滑动仍能下发到网页。
     .hitTestBehavior(HitTestMode.Transparent)
     .translate({ y: -(this.topBarHideProgress()) * (TOP_BAR_EXTENT_VP + this.topSafeVp + 2) })
-    .animation({ duration: 160, curve: Curve.FastOutSlowIn })
+    // 步进桥接动画：ratio 按 1/96 量化步进，页面本体却由引擎每帧按原始值
+    // 平移 —— 顶栏如果直接跳步会与页面错位，看起来"一帧一帧抖着出来"。
+    // 160ms FastOutSlowIn 每步重启一次缓动，慢速滚动时呈慢-快-慢脉冲；
+    // 80ms Linear 只补台阶差、不引入自己的节奏，跟手且无脉冲。
+    .animation({ duration: 80, curve: Curve.Linear })
   }
 
   @Builder
