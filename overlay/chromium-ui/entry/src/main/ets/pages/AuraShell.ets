@@ -2903,16 +2903,13 @@ struct AuraShell {
     if (event.event === 'browserControlsRatio') {
       this.sawControlsRatio = true;
       const ratio = event.ratio ?? 1;
-      // 引擎每帧回调 ratio，直接写 AppStorage 会让这条 @StorageLink 绑定的
-      // 巨型 UI 树每帧重算一遍（早期排查滚动顿时就卡在这里，一度整段停推，
-      // 副作用是顶栏永远收不起来）。折中：量化到 1/96 —— 顶栏/dock 的位移
-      // 精度约 0.9vp（条带全高 80~90vp），慢速滚动时不再能看到 1.8vp 的
-      // 台阶（用户反馈"条带一帧一帧抖着出来"）；状态变化最多 96 次，仍是
-      // 每帧直写的一半，不回到早期每帧全树重算的老路。
-      const quantized: number = Math.round(ratio * 96) / 96;
-      if (quantized !== this.lastControlsRatio) {
-        this.lastControlsRatio = quantized;
-        AppStorage.setOrCreate('auraBrowserControlsRatio', quantized);
+      // 网页顶边由引擎每帧按原始 ratio 做 SetTransform（连续、无延迟）。
+      // 顶栏必须用同一条连续曲线才能贴合：量化到 1/96 会让顶栏按台阶跳、
+      // 再靠 tween 追赶，网页顶边与地址栏之间就出现周期性缝隙。这里逐帧
+      // 写入原始 ratio；lastControlsRatio 仍拦截完全相同的值。
+      if (ratio !== this.lastControlsRatio) {
+        this.lastControlsRatio = ratio;
+        AppStorage.setOrCreate('auraBrowserControlsRatio', ratio);
       }
       return;
     }

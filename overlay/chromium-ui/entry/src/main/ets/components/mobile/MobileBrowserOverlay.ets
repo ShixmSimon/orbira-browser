@@ -1903,9 +1903,9 @@ export struct MobileBrowserOverlay {
     // 滚动隐藏：整条上移离屏，行程=整条高（含多铺 3vp）——完全隐入无残留。
     // 收起进度按引擎下限归一化（见 topBarHideProgress）——「上滑时隐藏
     // 状态栏」关着时引擎下限=topSafe，直接用 1-ratio 会卡在半隐。
-    // 加 160ms 隐式动画——收起/展开是可见的滑出滑入，不是瞬间跳变。
+    // 连续跟随引擎每帧的原始 ratio，与网页顶边同源同曲线；隐式 tween 会让
+    // 地址栏滞后于网页顶边，两者缝隙周期性波动。
     .translate({ y: -(this.topBarHideProgress()) * (this.topSafeVp + CHROME_DOCK_EXTENT_VP + 3) })
-    .animation({ duration: 160, curve: Curve.FastOutSlowIn })
   }
 
   @Builder
@@ -2795,12 +2795,8 @@ export struct MobileBrowserOverlay {
     // 保证顶部条区的滑动仍能下发到网页。
     .hitTestBehavior(HitTestMode.Transparent)
     .translate({ y: -(this.topBarHideProgress()) * (TOP_BAR_EXTENT_VP + this.topSafeVp + 2) })
-    // 步进桥接动画：ratio 按 1/96 量化步进，页面本体却由引擎每帧按原始值
-    // 平移 —— 顶栏如果直接跳步会与页面错位，看起来"一帧一帧抖着出来"。
-    // 时长必须 ≥ 慢速爬行的步进周期（约 100~300ms），条带在步进之间才不会
-    // 停顿再跳（停-跳节律正是"一帧一帧"的来源）；Linear 不引入自己的
-    // 慢-快-慢节奏。快速滚动时表现为约 160ms 的追随，无碍。
-    .animation({ duration: 160, curve: Curve.Linear })
+    // 顶栏随引擎每帧的原始 ratio 连续位移，与网页顶边的 SetTransform 同源
+    // 同曲线；量化 + tween 追赶会让两者缝隙周期性波动。
   }
 
   @Builder
