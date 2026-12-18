@@ -46,6 +46,20 @@ const KEY_UA_DEFAULT = 'uaDefault';
 // 冷启动时标签徽标的初值：上次退出时的标签数。会话恢复期间徽标冻结在这个值上，
 // 免得从 0 一路数到实际数量。用同步 API，保证首帧就能拿到。
 const KEY_LAST_TAB_COUNT = 'lastTabCount';
+// 「启动时回到上次的网页」开关：false（默认）= 每次打开落在主页；true = 恢复的
+// 标签按上次会话原样回来并选中上次停留那一页（不再每轮多建一个主页标签）。
+const KEY_RESTORE_LAST_TAB = 'restoreLastTabOnLaunch';
+// 「自动关闭休眠标签」天数：0 = 关闭；默认 30 天。超过该天数的休眠标签自动关闭。
+const KEY_DORMANT_CLOSE_DAYS = 'dormantTabCloseDays';
+// 休眠标签首次被看到的时间（JSON 数组 [{"i":id,"u":url,"t":ms}]），用于跨重启
+// 累计休眠天数（引擎只报当前是否休眠，不报休眠开始时刻）。
+const KEY_DORMANT_SEEN = 'dormantTabSeen';
+// 上次退出时活动标签是不是主页（true=停在主页/NTP）。「启动时回到上次的网页」
+// 开启时据此在冷启动首帧二选一：是主页→直接显示主页（无需等待/遮盖画面）；
+// 是网页→先盖住主页等恢复落地，避免主页闪一下。
+const KEY_LAST_ACTIVE_HOME = 'lastActiveHome';
+// 默认值常量导出给外壳与设置页共用。
+export const DEFAULT_DORMANT_CLOSE_DAYS: number = 30;
 
 export class ShellUiPrefs {
   static async loadHideStatusBar(context: common.Context): Promise<boolean> {
@@ -414,6 +428,92 @@ export class ShellUiPrefs {
     try {
       const store = preferences.getPreferencesSync(context, { name: STORE_NAME });
       store.putSync('legacyWebAppsCleaned', true);
+      store.flushSync();
+    } catch (error) {
+    }
+  }
+
+  // 启动落点开关（默认 false = 回到主页）。同步读，冷启动判定恢复落点时
+  // 不等异步文件读取，避免首个状态快照先到把默认值当成用户选择。
+  static loadRestoreLastTabSync(context: common.Context): boolean {
+    try {
+      const store = preferences.getPreferencesSync(context, { name: STORE_NAME });
+      return store.getSync(KEY_RESTORE_LAST_TAB, false) === true;
+    } catch (error) {
+      return false;
+    }
+  }
+
+  static saveRestoreLastTab(context: common.Context, value: boolean): void {
+    try {
+      const store = preferences.getPreferencesSync(context, { name: STORE_NAME });
+      store.putSync(KEY_RESTORE_LAST_TAB, value);
+      store.flushSync();
+    } catch (error) {
+    }
+  }
+
+  // 休眠标签自动关闭天数：0（关闭）/ 7 / 14 / 30，默认 30 天。
+  static loadDormantCloseDaysSync(context: common.Context): number {
+    try {
+      const store = preferences.getPreferencesSync(context, { name: STORE_NAME });
+      const value = Number(store.getSync(KEY_DORMANT_CLOSE_DAYS, DEFAULT_DORMANT_CLOSE_DAYS));
+      if (value === 0 || value === 7 || value === 14 || value === 30) {
+        return value;
+      }
+      return DEFAULT_DORMANT_CLOSE_DAYS;
+    } catch (error) {
+      return DEFAULT_DORMANT_CLOSE_DAYS;
+    }
+  }
+
+  static saveDormantCloseDays(context: common.Context, days: number): void {
+    try {
+      const store = preferences.getPreferencesSync(context, { name: STORE_NAME });
+      const safe: number = days === 0 || days === 7 || days === 14 || days === 30
+        ? days : DEFAULT_DORMANT_CLOSE_DAYS;
+      store.putSync(KEY_DORMANT_CLOSE_DAYS, safe);
+      store.flushSync();
+    } catch (error) {
+    }
+  }
+
+  // 休眠起点表（JSON 字符串）。同步读写：条目只在休眠标签出现/消失时变，
+  // 频率很低；同步写避免连续状态快照叠出多份过时落盘。
+  static loadDormantSeenSync(context: common.Context): string {
+    try {
+      const store = preferences.getPreferencesSync(context, { name: STORE_NAME });
+      const value = store.getSync(KEY_DORMANT_SEEN, '');
+      return typeof value === 'string' ? value : '';
+    } catch (error) {
+      return '';
+    }
+  }
+
+  static saveDormantSeenSync(context: common.Context, value: string): void {
+    try {
+      const store = preferences.getPreferencesSync(context, { name: STORE_NAME });
+      store.putSync(KEY_DORMANT_SEEN, value);
+      store.flushSync();
+    } catch (error) {
+    }
+  }
+
+  // 上次退出时活动标签是否主页：同步读，冷启动 aboutToAppear 在首帧前据此
+  // 决定是否盖住主页；写只发生在「主页↔非主页」翻转时，频率很低。
+  static loadLastActiveHomeSync(context: common.Context): boolean {
+    try {
+      const store = preferences.getPreferencesSync(context, { name: STORE_NAME });
+      return store.getSync(KEY_LAST_ACTIVE_HOME, false) === true;
+    } catch (error) {
+      return false;
+    }
+  }
+
+  static saveLastActiveHomeSync(context: common.Context, value: boolean): void {
+    try {
+      const store = preferences.getPreferencesSync(context, { name: STORE_NAME });
+      store.putSync(KEY_LAST_ACTIVE_HOME, value);
       store.flushSync();
     } catch (error) {
     }

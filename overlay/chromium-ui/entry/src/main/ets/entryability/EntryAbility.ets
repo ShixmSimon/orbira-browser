@@ -273,6 +273,10 @@ export default class EntryAbility extends UIAbility {
       AppStorage.setOrCreate('auraStartUrl', startUrl);
       AppStorage.setOrCreate('auraRoutingRevision', 0);
       AppStorage.setOrCreate('auraRouting', '');
+      // 启动落点开关与休眠标签自动关闭天数：在 UI 装载前同步读进 AppStorage，
+      // 保证外壳处理首个状态快照（判定会话落点）时已经拿到用户设置。
+      AppStorage.setOrCreate('auraRestoreLastTab', ShellUiPrefs.loadRestoreLastTabSync(this.context));
+      AppStorage.setOrCreate('auraDormantCloseDays', ShellUiPrefs.loadDormantCloseDaysSync(this.context));
       // Vulkan 开关必须在引擎启动配置序列化「之前」读出来——引擎只在启动
       // 时读一次配置，晚了就得等下次冷启动。这里与 startUrl 一并异步拿到再序列化。
       // WebGPU 开关同理，与 Vulkan 一并读取、一并序列化进启动配置。

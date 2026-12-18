@@ -104,6 +104,14 @@ interface ExtensionNoticePayload {
   command?: string;
 }
 
+// 休眠标签的起点记录：i = 稳定 tab id，u = 最近已知 url，t = 首次看到它
+// 休眠的毫秒时间戳。持久化在 ShellUiPrefs，跨重启累计休眠天数。
+interface DormantSeenEntry {
+  i: string;
+  u: string;
+  t: number;
+}
+
 // 上手兜底触发位移（vp）：手指在页面区划过这么多、且引擎全程没动过顶栏比例，
 // 才由外壳接手——收 dock，或把已被收起的顶栏放回来（见 onSwipeControlsTouch）。
 // 取得比顶栏高度小，避免"要划很久才有反应"。
@@ -388,6 +396,23 @@ struct AuraShell {
       const tabCountSeed: number = ShellUiPrefs.loadLastTabCountSync(context);
       this.tabBadgeHold = tabCountSeed;
       this.lastSavedTabCount = tabCountSeed;
+      // 启动落点开关与休眠标签到期天数、休眠起点表都同步读：冷启动首个
+      // 状态快照判落点 / 跑清理时直接可用，不等异步偏好返回。
+      AppStorage.setOrCreate('auraRestoreLastTab', ShellUiPrefs.loadRestoreLastTabSync(context));
+      AppStorage.setOrCreate('auraDormantCloseDays', ShellUiPrefs.loadDormantCloseDaysSync(context));
+      this.loadDormantSeen(context);
+      // 「上次退出时活动标签是不是主页」+ 落点闸门：开关开启且上次停在
+      // 网页时才盖住主页（显示等待画面）；上次停在主页则首帧直接主页，
+      // 没有等待画面、也不空屏。此值在浏览过程中随状态翻转维护。
+      this.lastActiveHomeSaved = ShellUiPrefs.loadLastActiveHomeSync(context);
+      this.restoreLastTabGate = AppStorage.get<boolean>('auraRestoreLastTab') === true &&
+        !this.lastActiveHomeSaved;
+      if (this.restoreLastTabGate) {
+        // 兜底：状态流异常时 6s 后一定放开主页层，绝不长期停在等待画面。
+        setTimeout((): void => {
+          this.restoreLastTabGate = false;
+        }, 6000);
+      }
       ShellUiPrefs.loadHideStatusBar(context).then((value: boolean): void => {
         AppStorage.setOrCreate('auraHideStatusBarOnScroll', value);
       });
@@ -1872,6 +1897,22 @@ struct AuraShell {
             }
           }
           this.maybeRestoreLastSession(state);
+          // 休眠标签到期自动关闭：每次状态快照顺手核对（启动恢复/落点
+          // 判定期间内部会跳过，收尾后再跑）。
+          this.maybeCloseDormantTabs();
+          // 记住「活动页是不是主页」（只在真假翻转时落盘）：下次冷启动据此
+          // 决定是直接进主页（无需等待画面）还是先盖住主页等恢复上次网页。
+          if (state.ready === true && this.savedTabCountContext &&
+            !this.coldStartHomePending && !this.restoreLastTabPending) {
+            const activeUrl: string = state.url ?? '';
+            if (activeUrl.length > 0) {
+              const activeOnHome: boolean = isNewTabUrl(activeUrl);
+              if (activeOnHome !== this.lastActiveHomeSaved) {
+                this.lastActiveHomeSaved = activeOnHome;
+                ShellUiPrefs.saveLastActiveHomeSync(this.savedTabCountContext, activeOnHome);
+              }
+            }
+          }
           // 会话恢复出来的标签是重新加载的：地址栏已经换成真网址，页面区要等
           // 首帧才有内容，中间露的是引擎底板（黑）。这段用同色底顶住。
           if (this.restoreCoverPending) {
@@ -2111,6 +2152,12 @@ struct AuraShell {
             .height('100%')
             .backgroundColor($r('app.color.browser_canvas'))
             .transition(TransitionEffect.opacity(0).animation({ duration: 200, curve: Curve.Friction }))
+        }
+        // 落点等待画面：放在主 Stack 最后（最上层），整屏盖住底栏/顶栏等覆盖层
+        // （之前放在主页层前面，会被底栏压住先露出来）。仅「回上次网页且上次
+        // 停在网页」时显示（restoreLastTabGate），恢复落地即消失。
+        if (this.isMobilePhoneUi() && this.restoreLastTabGate) {
+          this.RestoreSplashView()
         }
       }
     }
@@ -2385,6 +2432,8 @@ struct AuraShell {
         this.lastSavedTabCount = count;
         ShellUiPrefs.saveLastTabCountSync(this.savedTabCountContext, count);
       }
+      // 启动落点判定收尾后，顺手检查一次有没有到期该关的休眠标签。
+      this.maybeCloseDormantTabs();
     };
     if (delayMs <= 0) {
       release();
@@ -2442,6 +2491,213 @@ struct AuraShell {
     this.releaseTabBadge(200);
   }
 
+  // 落点「上次的网页」：引擎以 background=false 恢复时会选中上次会话的活动
+  // 标签；这里在状态收齐后关掉冷启动那个起始标签，窗口便等于上次会话的
+  // 标签集（不再每轮多建一个主页标签），活动页就是上次停的那一页。
+  private landOnLastTabIfNeeded(retry: number = 0): void {
+    if (!this.restoreLastTabPending) {
+      return;
+    }
+    const currentTabs: BrowserTabState[] = this.browserState.tabs ?? [];
+    if (currentTabs.length < this.lastSessionRestoredCount + 1 && retry < 6) {
+      setTimeout((): void => {
+        this.landOnLastTabIfNeeded(retry + 1);
+      }, 150);
+      return;
+    }
+    this.restoreLastTabPending = false;
+    this.restoreLastTabGate = false;
+    const startIndex: number = this.coldStartTabIndex;
+    this.coldStartTabIndex = -1;
+    this.restoreCoverPending = false;
+    const activeIndex: number = this.browserState.activeTabIndex ?? -1;
+    let startStillThere: boolean = false;
+    currentTabs.forEach((tab: BrowserTabState): void => {
+      if ((tab.index ?? -1) === startIndex) {
+        startStillThere = true;
+      }
+    });
+    hilog.info(0x0000, 'AuraShell',
+      'landOnLastTab: tabs=%{public}d start=%{public}d active=%{public}d there=%{public}s url=%{public}s',
+      currentTabs.length, startIndex, activeIndex, startStillThere ? 'true' : 'false',
+      this.browserState.url ?? '');
+    if (startStillThere && startIndex !== activeIndex && currentTabs.length > 1) {
+      this.badgeWaitForCount = currentTabs.length - 1;
+      this.executeBrowserCommand({ command: 'closeTab', index: startIndex });
+      setTimeout((): void => {
+        if (this.badgeWaitForCount >= 0) {
+          this.badgeWaitForCount = -1;
+          this.releaseTabBadge();
+        }
+      }, 1000);
+    } else {
+      this.releaseTabBadge(200);
+    }
+  }
+
+  // ---- 休眠标签自动关闭 ----
+  // 引擎把后台闲置页面判为 discarded（释放内存，标签仍在标签栏）。这里按
+  // 「首次看到它休眠」起算，超过设置天数（默认 30 天，0 = 关闭）就在下次
+  // 拿到状态时关掉该标签。引擎只给当前 discarded 布尔值、不给休眠开始时刻，
+  // 所以起点由壳层记在 ShellUiPrefs：按稳定 tab id 记，重启后 id 变了时用
+  // 同 URL 接上旧记录，避免每次重启把计时清零。
+  private dormantSeen: Map<string, DormantSeenEntry> = new Map();
+  private dormantSeenLoaded: boolean = false;
+  private dormantSeenContext: common.Context | undefined = undefined;
+
+  private loadDormantSeen(context: common.Context): void {
+    this.dormantSeenContext = context;
+    this.dormantSeen = new Map<string, DormantSeenEntry>();
+    this.dormantSeenLoaded = true;
+    const raw: string = ShellUiPrefs.loadDormantSeenSync(context);
+    if (raw.length === 0) {
+      return;
+    }
+    try {
+      const arr: DormantSeenEntry[] = JSON.parse(raw) as DormantSeenEntry[];
+      if (!Array.isArray(arr)) {
+        return;
+      }
+      for (const e of arr) {
+        if (e && typeof e.i === 'string' && e.i.length > 0 &&
+          typeof e.t === 'number' && Number.isFinite(e.t)) {
+          this.dormantSeen.set(e.i, {
+            i: e.i,
+            u: typeof e.u === 'string' ? e.u : '',
+            t: e.t
+          });
+        }
+      }
+    } catch (error) {
+      this.dormantSeen = new Map<string, DormantSeenEntry>();
+    }
+  }
+
+  private saveDormantSeen(): void {
+    if (!this.dormantSeenContext) {
+      return;
+    }
+    const list: DormantSeenEntry[] = [];
+    this.dormantSeen.forEach((entry: DormantSeenEntry): void => {
+      list.push(entry);
+    });
+    ShellUiPrefs.saveDormantSeenSync(this.dormantSeenContext, JSON.stringify(list));
+  }
+
+  private maybeCloseDormantTabs(): void {
+    if (!this.dormantSeenLoaded) {
+      return;
+    }
+    // 启动恢复/落点判定（以及关掉重复标签等徽标等待）期间不动标签，
+    // 等流程收尾后再清理。
+    if (this.coldStartHomePending || this.restoreLastTabPending ||
+      this.restoreCoverPending || this.badgeWaitForCount >= 0) {
+      return;
+    }
+    const tabs: BrowserTabState[] = this.browserState.tabs ?? [];
+    if (tabs.length === 0) {
+      return;
+    }
+    const now: number = Date.now();
+    const daysValue = AppStorage.get<number>('auraDormantCloseDays');
+    const days: number = typeof daysValue === 'number' ? daysValue : 30;
+    const thresholdMs: number = days > 0 ? days * 24 * 60 * 60 * 1000 : 0;
+
+    // 1) 本次快照里所有带 id 的标签（用于迁移/清理旧记录）。
+    const presentIds: Set<string> = new Set<string>();
+    for (const tab of tabs) {
+      const id: string = tab.id ?? '';
+      if (id.length > 0) {
+        presentIds.add(id);
+      }
+    }
+    // 2) 同步起点表：休眠的开始计时，醒来的清掉，消失的删除；
+    //    新 id 的同 URL 休眠标签继承旧记录，重启不重置计时。
+    let changed: boolean = false;
+    for (const tab of tabs) {
+      const id: string = tab.id ?? '';
+      if (id.length === 0) {
+        continue;
+      }
+      const existing: DormantSeenEntry | undefined = this.dormantSeen.get(id);
+      if (tab.discarded !== true) {
+        if (existing) {
+          this.dormantSeen.delete(id);
+          changed = true;
+        }
+        continue;
+      }
+      if (existing) {
+        const url: string = tab.url ?? '';
+        if (url.length > 0 && existing.u !== url) {
+          existing.u = url;
+          changed = true;
+        }
+        continue;
+      }
+      const url: string = tab.url ?? '';
+      let inheritKey: string = '';
+      let inheritTime: number = 0;
+      if (url.length > 0) {
+        this.dormantSeen.forEach((e: DormantSeenEntry, key: string): void => {
+          if (e.u === url && !presentIds.has(key)) {
+            if (inheritKey.length === 0 || e.t < inheritTime) {
+              inheritKey = key;
+              inheritTime = e.t;
+            }
+          }
+        });
+      }
+      if (inheritKey.length > 0) {
+        this.dormantSeen.delete(inheritKey);
+        this.dormantSeen.set(id, { i: id, u: url, t: inheritTime });
+      } else {
+        this.dormantSeen.set(id, { i: id, u: url, t: now });
+      }
+      changed = true;
+    }
+    this.dormantSeen.forEach((e: DormantSeenEntry, key: string): void => {
+      if (!presentIds.has(key)) {
+        this.dormantSeen.delete(key);
+        changed = true;
+      }
+    });
+
+    // 3) 到期且仍休眠的非活动标签：倒序发 closeTab（索引先大后小，互不影响）。
+    if (thresholdMs > 0) {
+      const activeIndex: number = this.browserState.activeTabIndex ?? -1;
+      const closable: BrowserTabState[] = [];
+      for (const tab of tabs) {
+        if (tab.discarded !== true || tab.active === true) {
+          continue;
+        }
+        const index: number = tab.index ?? -1;
+        if (index < 0 || index === activeIndex) {
+          continue;
+        }
+        const id: string = tab.id ?? '';
+        const entry: DormantSeenEntry | undefined =
+          id.length > 0 ? this.dormantSeen.get(id) : undefined;
+        if (entry && now - entry.t >= thresholdMs) {
+          closable.push(tab);
+        }
+      }
+      closable.sort((a: BrowserTabState, b: BrowserTabState): number =>
+        (b.index ?? -1) - (a.index ?? -1));
+      for (const tab of closable) {
+        const id: string = tab.id ?? '';
+        if (id.length > 0) {
+          this.dormantSeen.delete(id);
+        }
+        this.executeBrowserCommand({ command: 'closeTab', index: tab.index ?? 0 });
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.saveDormantSeen();
+    }
+  }
+
   // 兜底：引擎恢复时已经跳过启动页占位标签，旧引擎或 URL 未识别时仍可能
   // 多出一个主页标签。只关掉一个，额外开的新标签页仍保留。
   // 返回 true 表示确实发了 closeTab，徽标释放要等这次状态回落。
@@ -2480,9 +2736,23 @@ struct AuraShell {
   private coldStartTabIndex: number = -1;
   // 恢复出来的标签数，用来判断状态里的标签列表是否已经收齐。
   private lastSessionRestoredCount: number = 0;
+  // 开启「启动时回到上次的网页」时：恢复完成后关掉冷启动的起始标签，
+  // 让窗口回到上次会话的标签集与活动页。
+  private restoreLastTabPending: boolean = false;
+  // 上次退出时活动标签是否主页（与 ShellUiPrefs 同步）：冷启动据此决定
+  // 是否需要盖住主页等恢复（上次停在网页才盖）。
+  private lastActiveHomeSaved: boolean = false;
+  // 落点闸门：开关开启且上次停在网页时，恢复落地前不挂主页层（显示等待画面），
+  // 避免先闪主页再切网页；上次停在主页时 gate=false，首帧直接主页。
+  // 必须是 @State：普通字段改了不触发重绘，主页层会一直停在隐藏态。
+  @State private restoreLastTabGate: boolean = false;
 
   private maybeRestoreLastSession(state: BrowserStateSnapshot): void {
     if (this.lastSessionRestoreAsked || state.lastSessionRestorable !== true) {
+      // 没有可恢复会话（正常启动）：放开启动期主页层闸门，正常落主页。
+      if (!this.lastSessionRestoreAsked && state.lastSessionRestorable !== true) {
+        this.restoreLastTabGate = false;
+      }
       // 这次不是崩溃恢复（正常启动），没有恢复窗口，徽标直接跟真实值。
       if (state.lastSessionRestorable !== true && this.tabBadgeHold >= 0) {
         this.releaseTabBadge();
@@ -2499,13 +2769,27 @@ struct AuraShell {
     this.coldStartTabIndex = startActive >= 0 ? startActive : firstIndex;
     // 恢复出来的标签会重新加载，页面区在首帧之前是黑的：等它报出真网址就起防。
     this.restoreCoverPending = true;
-    // 冷启动的落点固定是主页：网页就另开一个主页标签，主页则原地不动。
-    this.coldStartHomePending = true;
+    // 启动落点：默认回主页（当前标签留在前台、恢复的网页都在后台）。
+    // 开启「启动时回到上次的网页」则让引擎按上次活动项选中恢复的标签，
+    // 再把冷启动起始标签关掉（见 landOnLastTabIfNeeded）。
+    const restoreLastTab: boolean = AppStorage.get<boolean>('auraRestoreLastTab') === true;
+    hilog.info(0x0000, 'AuraShell',
+      'coldStart: restorable restoreLastTab=%{public}s gate=%{public}s startIdx=%{public}d tabs=%{public}d',
+      restoreLastTab ? 'true' : 'false', this.restoreLastTabGate ? 'true' : 'false',
+      this.coldStartTabIndex, startTabs.length);
+    if (restoreLastTab) {
+      this.restoreLastTabPending = true;
+    } else {
+      // 冷启动的落点固定是主页：网页就另开一个主页标签，主页则原地不动。
+      this.coldStartHomePending = true;
+    }
     // 首帧已经把徽标冻结在上次的标签数上；这里只作兜底（context 没拿到时）。
     this.holdTabBadge();
     // 恢复失败/迟迟没状态时别把用户后来的导航当成冷启动落点。
     setTimeout((): void => {
       this.coldStartHomePending = false;
+      this.restoreLastTabPending = false;
+      this.restoreLastTabGate = false;
       this.coldStartTabIndex = -1;
       this.badgeWaitForCount = -1;
       this.releaseTabBadge();
@@ -2520,9 +2804,10 @@ struct AuraShell {
         command: 'restoreLastSession',
         restore: true,
         mainWindowOnly: true,
-        // 恢复的标签全部放在后台，当前这个主页标签保持活动：既不会先把网页
-        // 顶到前台再切回主页（闪一下），也不用等恢复完再补开主页（有延迟）。
-        background: true
+        // 回主页：恢复的标签全部放在后台，当前这个主页标签保持活动（不闪）。
+        // 回上次网页：background=false 让引擎按上次会话的选中项恢复并激活，
+        // 冷启动起始标签稍后由壳层关掉（否则会多占一个）。
+        background: !restoreLastTab
       });
     };
     restore();
@@ -2692,17 +2977,29 @@ struct AuraShell {
     if (event.event === 'lastSessionRestored') {
       const restored: number = event.count ?? 0;
       this.lastSessionRestoredCount = restored;
+      hilog.info(0x0000, 'AuraShell',
+        'lastSessionRestored count=%{public}d pending=%{public}s',
+        restored, this.restoreLastTabPending ? 'true' : 'false');
       // 徽标要等落点判定和「合并重复主页标签」都做完再放开，否则会先显示
       // 恢复后的数量、关掉重复标签后又跳一次。
       // 恢复是后台的，启动时那个标签就是主页，不能在这里关掉（关了会把后台
       // 恢复出来的网页顶成活动标签）。只有下面判定「没走后台恢复」时才补关。
       if (restored > 0) {
+        // 「回到上次网页」档不等 400ms：恢复事件到达时标签通常已就位，尽快
+        // 落点并放开启动闸门，缩短启动页到目标页之间的空窗。
+        const landDelay: number = this.restoreLastTabPending ? 60 : 400;
         setTimeout((): void => {
-          this.landOnHomeIfNeeded();
-        }, 400);
+          if (this.restoreLastTabPending) {
+            this.landOnLastTabIfNeeded();
+          } else {
+            this.landOnHomeIfNeeded();
+          }
+        }, landDelay);
       } else {
         // 没有可恢复的网页标签（上次就停在主页）：主页一直在前台，不需要预热层。
         this.coldStartHomePending = false;
+        this.restoreLastTabPending = false;
+        this.restoreLastTabGate = false;
         this.coldStartTabIndex = -1;
         this.restoreCoverPending = false;
         this.badgeWaitForCount = -1;
@@ -3809,6 +4106,11 @@ struct AuraShell {
     if (this.popupHomeHold > 0) {
       return false;
     }
+    // 落点闸门：开关开启且上次停在网页时，恢复落地前不挂主页层（显示等待画面），
+    // 避免先闪主页再切到恢复的网页；上次停在主页时 gate=false，直接显示主页。
+    if (this.restoreLastTabGate) {
+      return false;
+    }
     // 引擎确实停在新标签页时主页层必须在场，且不能被转场状态藏掉：
     // 少挂一帧就会露出引擎的原生磁贴页。回主页、前进后退、停止加载
     // 都靠这一条收口，不再让 navCover 的判定参与主页态。
@@ -3828,6 +4130,36 @@ struct AuraShell {
   // 引擎原生 NTP 磁贴页到首帧的空窗；主页态本身不透明、popup 让位期不铺。
   private needsHomeBackdrop(): boolean {
     return this.navCover || this.homeTransition;
+  }
+
+  // 启动落点恢复期的等待画面：与系统启动页同款——start_window_background
+  // 底色 + startIcon 按原始像素居中（module.json5 同一对资源），接在系统
+  // 启动页后无缝续上。只在「回上次网页且上次停在网页」时出现，恢复落地
+  // 即切到上次网页；上次停在主页时根本不会进这里（首帧直接主页）。
+  @Builder
+  private RestoreSplashView() {
+    Stack({ alignContent: Alignment.Center }) {
+      Image($r('app.media.startIcon'))
+        .width(this.launchIconSideVp())
+        .height(this.launchIconSideVp())
+        .objectFit(ImageFit.Contain)
+        .draggable(false)
+    }
+    .width('100%')
+    .height('100%')
+    .backgroundColor($r('app.color.start_window_background'))
+    // 等待期整屏挡住输入（像系统启动页）：不让人点到下面被盖住的底栏。
+    .hitTestBehavior(HitTestMode.Block)
+  }
+
+  // 系统启动页按 startIcon 原始像素尺寸居中显示（1024px），这里等值换算
+  // 成 vp，衔接时图标不跳大小。
+  private launchIconSideVp(): number {
+    try {
+      return this.getUIContext().px2vp(1024);
+    } catch (error) {
+      return 320;
+    }
   }
 
   // 导航预热层。用 browser_canvas（外壳底同色）铺满，淡出时不会

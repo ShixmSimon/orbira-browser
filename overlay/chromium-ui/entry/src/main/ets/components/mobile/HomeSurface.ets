@@ -1058,7 +1058,10 @@ export struct HomeSurface {
   private onHomeVisibleChanged(): void {
     if (this.homeVisible) {
       this.syncStatusBarIcons(true);
+      return;
     }
+    // 离开主页时收起主页弹层（主页层常驻，状态不清回来会原样带着弹窗）。
+    this.dismissHomeOverlays();
   }
 
   // 主页被网页顶掉时把状态栏交回主题色，必须在网页顶栏上屏前完成，
@@ -2569,6 +2572,16 @@ export struct HomeSurface {
     this.homeInputController.stopEditing();
     this.query = '';
     this.clearSuggest();
+    // 布局弹窗等开着时，主页键等同「回主页」：连弹层一起收掉。
+    this.dismissHomeOverlays();
+  }
+
+  // 收起主页上的所有弹层/临时态：离开主页、按主页键两条路径共用。
+  private dismissHomeOverlays(): void {
+    this.showSettings = false;
+    this.showAddBookmark = false;
+    this.menuId = '';
+    this.layoutDragging = false;
   }
 
   // 首页内容组的顶部锚点占位（1.0.180）：把 Logo 行中心钉在 22% 窗高

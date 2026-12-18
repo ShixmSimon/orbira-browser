@@ -543,6 +543,11 @@ export struct MobileBrowserOverlay {
   // (address editing, the tab menu, a full-screen shell page), then page
   // history, and only leave the app when there is nothing of ours to unwind.
   private handleSystemBack(): boolean {
+    // 主页自定义网址弹层在最上层：返回键先收。
+    if (this.homeTileMenuVisible || this.homeUrlFormVisible) {
+      this.dismissHomeUrlDialogs();
+      return true;
+    }
     // 长按菜单是最上面的一层：先它。
     if (this.contextMenuJson.length > 0) {
       this.dismissContextMenu();
@@ -1134,6 +1139,11 @@ export struct MobileBrowserOverlay {
     this.homeUrlFormVisible = false;
   }
 
+  // 主页自定义网址弹层（入口菜单/表单）不随引擎 home 命令复位，需显式收掉。
+  private dismissHomeUrlDialogs(): void {
+    this.homeTileMenuVisible = false;
+    this.homeUrlFormVisible = false;
+  }
 
   private contextMenuModelOrDefault(): ContextMenuModel {
     return parseContextMenuModel(this.contextMenuJson) ?? EMPTY_CONTEXT_MENU_MODEL;
@@ -1640,6 +1650,19 @@ export struct MobileBrowserOverlay {
     return span > 0 ? Math.min(Math.max((1 - r) / span, 0), 1) : (1 - r);
   }
 
+  // 顶栏位移专用：让顶栏底边逐帧贴合网页顶边。引擎把网页按 (barHeight × ratio)
+  // 平移，下发的 ratio 已归一化到 [minTop/top, 1]，顶栏要贴住就只能用
+  // (1 - ratio) × 顶栏全高。再除 span 会把行程放大到冲出屏幕，顶栏就比网页快。
+  // ratio 到引擎下限 minTop/top 时恰好上移一条地址栏，状态栏留在原位。
+  private topBarTrack(): number {
+    if (this.isHomeSurface()) {
+      return 0;
+    }
+    const raw: number = Number.isFinite(this.controlsRatioRaw) ? this.controlsRatioRaw : 1;
+    const r: number = Math.min(Math.max(raw, 0), 1);
+    return 1 - r;
+  }
+
   // 进度条 y 与顶栏收起进度同源：全显贴地址栏下沿，全隐贴状态栏下沿，中间插值。
   // 顶栏位置仍完全由引擎 ratio 驱动，不用覆盖值钉住（会让上滑隐藏失灵）。
   private loadBarY(): number {
@@ -1900,12 +1923,11 @@ export struct MobileBrowserOverlay {
     .clip(false)
     // 自身透明、子节点（按钮/地址胶囊）照常拦截——条带区的滑动下发到网页。
     .hitTestBehavior(HitTestMode.Transparent)
-    // 滚动隐藏：整条上移离屏，行程=整条高（含多铺 3vp）——完全隐入无残留。
-    // 收起进度按引擎下限归一化（见 topBarHideProgress）——「上滑时隐藏
-    // 状态栏」关着时引擎下限=topSafe，直接用 1-ratio 会卡在半隐。
-    // 连续跟随引擎每帧的原始 ratio，与网页顶边同源同曲线；隐式 tween 会让
-    // 地址栏滞后于网页顶边，两者缝隙周期性波动。
-    .translate({ y: -(this.topBarHideProgress()) * (this.topSafeVp + CHROME_DOCK_EXTENT_VP + 3) })
+    // 顶栏底边逐帧贴合网页顶边：位移 = (1-ratio) × 顶栏全高，与网页的
+    // (48+topSafe) × ratio 同一条直线（见 topBarTrack）。不再用 span 归一化，
+    // 否则行程被放大到冲出屏幕、顶栏比网页收得快。到引擎下限时恰好收完地址栏、
+    // 状态栏那条留在原位。
+    .translate({ y: -(this.topBarTrack()) * (this.topSafeVp + CHROME_DOCK_EXTENT_VP) })
   }
 
   @Builder
@@ -1994,7 +2016,7 @@ export struct MobileBrowserOverlay {
     // 滚动隐藏地址栏：ratio→0 时整条 dock 下滑离屏（底置隐藏走触摸驱动，见
     // AuraShell.onChromeBottomDockTouch / auraChromeBottomRatio）。
     .translate({ y: (1 - this.chromeDockRatio()) * (CHROME_DOCK_EXTENT_VP + this.bottomSafeVp + CHROME_DOCK_FLOAT_MARGIN_VP) })
-    // 同主 dock 的步进桥接；底置触摸驱动分支同样接受 160ms 追随延迟。
+    // Linear 平滑：抹平 span 归一化放大的单帧跳变，底栏收放顺滑。
     .animation({ duration: 160, curve: Curve.Linear })
   }
 
@@ -2794,9 +2816,10 @@ export struct MobileBrowserOverlay {
     // 自身响应 + 不阻塞兄弟/下层（与原来的全宽 Row 同一命中语义），
     // 保证顶部条区的滑动仍能下发到网页。
     .hitTestBehavior(HitTestMode.Transparent)
-    .translate({ y: -(this.topBarHideProgress()) * (TOP_BAR_EXTENT_VP + this.topSafeVp + 2) })
-    // 顶栏随引擎每帧的原始 ratio 连续位移，与网页顶边的 SetTransform 同源
-    // 同曲线；量化 + tween 追赶会让两者缝隙周期性波动。
+    // 顶栏底边逐帧贴合网页顶边：位移 = (1-ratio) × 顶栏全高，与网页的
+    // (48+topSafe) × ratio 同一条直线（见 topBarTrack）。行程精确等于本 Stack
+    // 高度，不额外多铺；到引擎下限时地址栏收完、状态栏那条留在原位。
+    .translate({ y: -(this.topBarTrack()) * (TOP_BAR_EXTENT_VP + this.topSafeVp) })
   }
 
   @Builder
@@ -3203,9 +3226,7 @@ export struct MobileBrowserOverlay {
     // 同顶栏：行程要含 dock 的底距（原始安全区），否则 ratio→0 时 dock
     // 仍留一条缝。
     .translate({ y: (1 - this.dockRatio()) * (BOTTOM_DOCK_EXTENT_VP + resolveDockBottomMarginVp(this.bottomSafeVp)) })
-    // 与顶栏同款步进桥接：量化步进间永不停顿，慢速滚动时连续滑行而非跳台阶。
-    // 代价：触摸直驱收放（swipeDockRatioOn 路径）有 160ms 追随延迟——若手感
-    // 不可接受，只删这一行即可回退，不影响顶栏。
+    // Linear 平滑：抹平 span 归一化放大的单帧跳变，收起顺滑；滞后约 10~19 帧。
     .animation({ duration: 160, curve: Curve.Linear })
   }
 
@@ -4196,6 +4217,17 @@ export struct MobileBrowserOverlay {
     // auraPopupHomeHold 撤掉让位，按主页键只是空复位，画面停在弹窗上，
     // 非得先去点空白处关掉它。
     this.dismissExtensionPopup();
+    this.dismissHomeUrlDialogs();
+    // 网页态的轻量浮层也一起收掉：按主页键就是「回到干净的主页」，
+    // 查找栏/联想/站点快捷残留会盖在主页上。各方法自带配套清理（stopFind/
+    // 定时器），不直接改状态。editingAddress 是独立编辑流程，不在这里动。
+    if (this.findVisible) {
+      this.closeFindBar();
+    }
+    if (this.suggestVisible) {
+      this.hideAddressSuggest();
+    }
+    this.siteQuickVisible = false;
     if (this.isHomeSurface()) {
       const seq: number = Number(AppStorage.get('auraHomeReset') ?? 0);
       AppStorage.setOrCreate('auraHomeReset', seq + 1);

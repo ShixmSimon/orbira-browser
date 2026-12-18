@@ -19,7 +19,7 @@ import {
   hdsMaterial,
   ScrollEffectType
 } from '@kit.UIDesignKit';
-import { ShellUiPrefs } from '../../utils/appearance/ShellUiPrefs';
+import { ShellUiPrefs, DEFAULT_DORMANT_CLOSE_DAYS } from '../../utils/appearance/ShellUiPrefs';
 import { SearchEnginesPrefs } from '../../utils/appearance/SearchEnginesPrefs';
 import { HuaweiAccountInfo } from '../../utils/account/HuaweiAccountService';
 import { HuaweiAccountView } from './AccountPanel';
@@ -148,6 +148,15 @@ const SETTINGS_ENTRIES: SettingsEntry[] = [
     keywords: ['engine', 'search', '默认', '百度', 'google', '必应', '搜狗'], section: '常规', kind: 'page' },
   { id: 'extensions', title: '扩展程序', subtitle: '管理已安装的扩展',
     keywords: ['extension', '插件', 'addon'], section: '常规', kind: 'shell' },
+  { id: 'tabs', title: '标签页', subtitle: '休眠标签自动关闭',
+    keywords: ['tab', '标签', '标签页', '休眠', '自动关闭', 'dormant'],
+    section: '常规', kind: 'page' },
+  { id: 'restoreLastTabOnLaunch', title: '启动时回到上次的网页', subtitle: '关闭时每次打开回到主页',
+    keywords: ['启动', '上次', '网页', '标签', '恢复', '落点', '主页'],
+    section: '外观', kind: 'toggle' },
+  { id: 'dormantTabAutoClose', title: '自动关闭休眠标签', subtitle: '休眠超过设定天数后自动关闭',
+    keywords: ['休眠', '自动关闭', '标签', '清理', '过期', 'dormant', 'discard'],
+    section: '常规', kind: 'page' },
   { id: 'sitePermissions', title: '网站权限', subtitle: '各网站的相机、定位等权限',
     keywords: ['permission', '权限', '相机', '定位', '麦克风'], section: '隐私与安全', kind: 'shell' },
   { id: 'externalAppLinks', title: '允许跳转本机应用', subtitle: '知乎、B站这类链接交给对应应用打开',
@@ -254,6 +263,8 @@ export struct SettingsPanel {
   private appearanceScroller: Scroller = new Scroller();
   private homeScroller: Scroller = new Scroller();
   private zoomScroller: Scroller = new Scroller();
+  // 「标签页」子页滚动容器。
+  private tabsScroller: Scroller = new Scroller();
   // 广告拦截页（内容由 AdBlockPanel 自渲染，Scroller 由本组件持有后传入，
   // 否则 bindToScrollable 拿不到实例，标题栏没有渐变模糊）。
   private adblockScroller: Scroller = new Scroller();
@@ -304,6 +315,10 @@ export struct SettingsPanel {
   @StorageLink('auraDockPosition') dockPosition: string = 'bottom';
   // 「启动页」：冷启动打开网址主页('homeUrl')还是内置启动页('builtin')。
   @StorageLink('auraStartupPage') startupPage: string = 'builtin';
+  // 「启动时回到上次的网页」：false（默认）= 每次打开落在主页。
+  @StorageLink('auraRestoreLastTab') restoreLastTab: boolean = false;
+  // 「自动关闭休眠标签」天数：0 = 关闭；默认 30 天。
+  @StorageLink('auraDormantCloseDays') dormantCloseDays: number = DEFAULT_DORMANT_CLOSE_DAYS;
   @StorageLink('auraHomeUrl') homeUrl: string = '';
   // 「自定义网址」：多组网址（\n 分隔字符串，见 ShellUiPrefs.parseUrlList）。
   // 存字符串而不是数组——ArkTS 里 @StorageLink 换数组要整份新建才不会漏刷新，
@@ -858,6 +873,10 @@ export struct SettingsPanel {
     if (entry.id === 'hideDockOnScroll') {
       return this.hideDockOnScroll;
     }
+    // 「启动时回到上次的网页」同属外壳侧偏好。
+    if (entry.id === 'restoreLastTabOnLaunch') {
+      return this.restoreLastTab;
+    }
     // Vulkan 开关是外壳侧偏好，不走引擎 prefs。
     if (entry.id === 'vulkanEnabled') {
       return this.vulkanEnabled;
@@ -903,6 +922,15 @@ export struct SettingsPanel {
       }
       return;
     }
+    // 「启动时回到上次的网页」：外壳偏好持久化，下次冷启动落点生效。
+    if (entry.id === 'restoreLastTabOnLaunch') {
+      this.restoreLastTab = value;
+      AppStorage.setOrCreate('auraRestoreLastTab', value);
+      if (context) {
+        ShellUiPrefs.saveRestoreLastTab(context, value);
+      }
+      return;
+    }
     // Vulkan 开关持久化到 ShellUiPrefs + AppStorage（重启后由引擎启动配置读取）。
     if (entry.id === 'vulkanEnabled') {
       this.vulkanEnabled = value;
@@ -941,6 +969,8 @@ export struct SettingsPanel {
       this.openSubPage('appearance');
     } else if (entry.id === 'home') {
       this.openSubPage('home');
+    } else if (entry.id === 'tabs' || entry.id === 'dormantTabAutoClose') {
+      this.openSubPage('tabs');
     } else if (entry.id === 'zoom') {
       this.openSubPage('zoom');
     } else if (entry.id === 'passwords') {
@@ -1130,6 +1160,9 @@ export struct SettingsPanel {
     if (name === 'home') {
       return '主页设置';
     }
+    if (name === 'tabs') {
+      return '标签页';
+    }
     if (name === 'desktopSites') {
       return '桌面版网站';
     }
@@ -1161,6 +1194,9 @@ export struct SettingsPanel {
     }
     if (name === 'home') {
       return [this.homeScroller];
+    }
+    if (name === 'tabs') {
+      return [this.tabsScroller];
     }
     if (name === 'desktopSites') {
       return [this.desktopSitesScroller];
@@ -1345,6 +1381,15 @@ export struct SettingsPanel {
               value: '',
               onTap: (): void => {
                 this.onOpenExtensions();
+              }
+            })
+            this.CardDivider()
+            SettingsNavRow({
+              icon: $r('app.media.aura_window'),
+              label: '标签页',
+              value: this.dormantCloseDays > 0 ? `${this.dormantCloseDays} 天自动关闭` : '已关闭',
+              onTap: (): void => {
+                this.pushPage('tabs');
               }
             })
           }
@@ -2393,6 +2438,112 @@ export struct SettingsPanel {
     .onClick(action)
   }
 
+  // 「标签页」子页：休眠标签自动关闭。
+  @Builder
+  private TabsView() {
+    Column() {
+      Scroll(this.tabsScroller) {
+        Column({ space: 16 }) {
+          this.SectionLabel('休眠标签', true)
+          Column() {
+            this.DormantCloseRow()
+          }
+          .width('100%')
+          .padding({ left: 0, right: 0, top: 2, bottom: 2 })
+          .borderRadius(16)
+          .backgroundColor($r('app.color.card_background'))
+          .clip(true)
+
+          Text('休眠标签是后台闲置、已释放内存但仍留在标签栏的页面。到期自动关闭只针对长期未打开过的休眠标签；正在查看的标签不受影响。')
+            .fontSize(12)
+            .fontColor($r('app.color.text_secondary'))
+            .padding({ left: 16, right: 16 })
+        }
+        .width('100%')
+        .padding({ top: glassHeaderInsetVp() })
+      }
+      .width('100%')
+      .layoutWeight(1)
+      .scrollBar(BarState.Off)
+      .edgeEffect(EdgeEffect.Spring, { alwaysEnabled: true })
+      // 内容不足一屏时 Scroll 默认会垂直居中（把整页内容推到中间）；与主面板
+      // 一样钉在顶部，和其他子页内容起始位置对齐。
+      .align(Alignment.TopStart)
+    }
+    .width('100%')
+    .height('100%')
+  }
+
+  @Builder
+  private DormantCloseRow() {
+    Column({ space: 12 }) {
+      Row({ space: 12 }) {
+        Image($r('app.media.aura_clock'))
+          .width(22)
+          .height(22)
+          .flexShrink(0)
+          .fillColor($r('app.color.icon_primary'))
+        Column({ space: 2 }) {
+          Text('自动关闭休眠标签')
+            .fontSize(16)
+            .fontColor($r('app.color.text_primary'))
+            .width('100%')
+          Text(this.dormantCloseHint())
+            .fontSize(12)
+            .fontColor($r('app.color.text_secondary'))
+            .width('100%')
+        }
+        .alignItems(HorizontalAlign.Start)
+        .layoutWeight(1)
+      }
+      .width('100%')
+
+      Row({ space: 0 }) {
+        this.DormantDaysPill('关闭', 0)
+        this.DormantDaysPill('7 天', 7)
+        this.DormantDaysPill('14 天', 14)
+        this.DormantDaysPill('30 天', 30)
+      }
+      .width('100%')
+      .backgroundColor($r('app.color.surface_secondary'))
+      .borderRadius(10)
+      .padding(2)
+    }
+    .width('100%')
+    .padding({ left: 16, right: 16, top: 12, bottom: 12 })
+  }
+
+  private dormantCloseHint(): string {
+    if (this.dormantCloseDays <= 0) {
+      return '已关闭：休眠标签不会自动关闭';
+    }
+    return `休眠超过 ${this.dormantCloseDays} 天的标签自动关闭`;
+  }
+
+  @Builder
+  private DormantDaysPill(label: string, value: number) {
+    Text(label)
+      .fontSize(14)
+      .textAlign(TextAlign.Center)
+      .fontColor(this.dormantCloseDays === value ? Color.White : $r('app.color.text_primary'))
+      .padding({ top: 9, bottom: 9 })
+      .layoutWeight(1)
+      .borderRadius(8)
+      .backgroundColor(this.dormantCloseDays === value ?
+        $r('app.color.accent_primary') : Color.Transparent)
+      .onClick((): void => {
+        if (this.dormantCloseDays === value) {
+          return;
+        }
+        this.dormantCloseDays = value;
+        AppStorage.setOrCreate('auraDormantCloseDays', value);
+        const context = this.getUIContext().getHostContext() as common.Context | undefined;
+        if (context) {
+          ShellUiPrefs.saveDormantCloseDays(context, value);
+        }
+      })
+  }
+
   // 主页设置子页：双风格缩略图选择。
   @Builder
   private HomeStyleView() {
@@ -2411,6 +2562,20 @@ export struct SettingsPanel {
           this.SectionLabel('启动行为', true)
           Column() {
             this.StartupPageRow()
+            Divider()
+              .color($r('app.color.divider'))
+              .margin({ left: 16, right: 16 })
+            // 启动落点：关 = 每次回到主页；开 = 回到上次停留的网页。
+            this.ShellToggleRow($r('app.media.aura_clock'), '启动时回到上次的网页',
+              '关闭时每次打开回到主页',
+              this.restoreLastTab, (isOn: boolean): void => {
+                this.restoreLastTab = isOn;
+                AppStorage.setOrCreate('auraRestoreLastTab', isOn);
+                const context = this.getUIContext().getHostContext() as common.Context | undefined;
+                if (context) {
+                  ShellUiPrefs.saveRestoreLastTab(context, isOn);
+                }
+              })
           }
           .width('100%')
           .padding({ left: 16, right: 16, top: 2, bottom: 2 })
@@ -2655,6 +2820,8 @@ export struct SettingsPanel {
           this.LegalView()
         } else if (name === 'home') {
           this.HomeStyleView()
+        } else if (name === 'tabs') {
+          this.TabsView()
         } else if (name === 'desktopSites') {
           this.DesktopSitesView()
         } else if (name === 'adblock') {
