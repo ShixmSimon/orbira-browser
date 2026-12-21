@@ -1,0 +1,45 @@
+diff --git a/ui/base/template_expressions.cc b/ui/base/template_expressions.cc
+index 0999e68..9c9b75f 100644
+--- a/ui/base/template_expressions.cc
++++ b/ui/base/template_expressions.cc
+@@ -283,10 +283,20 @@ bool ReplaceTemplateExpressionsInJS(std::string_view source,
+     // strings.
+     HtmlTemplate current_template = FindHtmlTemplate(remaining);
+ 
++    // OHOS: an unterminated template cannot be replaced safely. Keep the
++    // remaining source verbatim (it is valid JS) instead of failing the whole
++    // resource and CHECK-crashing the renderer.
++#if BUILDFLAG(IS_OHOS)
++    if (current_template.type == INVALID) {
++      formatted->append(std::string(remaining));
++      return true;
++    }
++#else
+     // If there was an error finding a template, return false.
+     if (current_template.type == INVALID) {
+       return false;
+     }
++#endif
+ 
+     // If there are no more templates, copy the remaining JS to the output and
+     // return true.
+@@ -306,7 +316,19 @@ bool ReplaceTemplateExpressionsInJS(std::string_view source,
+     std::string formatted_html;
+     if (!ReplaceTemplateExpressionsInternal(html_template, replacements, true,
+                                             &formatted_html)) {
++#if BUILDFLAG(IS_OHOS)
++      // OHOS: one unresolved template must not drop the whole script. The
++      // partial |formatted_html| is unusable (it stops mid-template), so keep
++      // this block verbatim and continue with the rest of the resource.
++      LOG(ERROR) << "OHOS WebUI template replacement failed in JS block; "
++                    "keeping original block";
++      formatted->append(std::string(html_template));
++      remaining =
++          remaining.substr(current_template.start + current_template.length);
++      continue;
++#else
+       return false;
++#endif
+     }
+ 
+     // Append the formatted HTML template.
