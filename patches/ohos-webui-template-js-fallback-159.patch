@@ -1,0 +1,25 @@
+diff --git a/content/renderer/local_resource_url_loader_factory.cc b/content/renderer/local_resource_url_loader_factory.cc
+index 08f2958..e8a7cd2 100644
+--- a/content/renderer/local_resource_url_loader_factory.cc
++++ b/content/renderer/local_resource_url_loader_factory.cc
+@@ -354,8 +354,20 @@ LocalResourceURLLoaderFactory::GetResource(
+ #endif
+     std::string replaced_string;
+     if (mime_type == "text/javascript") {
++#if BUILDFLAG(IS_OHOS)
++      if (!ui::ReplaceTemplateExpressionsInJS(bytes, replacement_strings,
++                                              &replaced_string)) {
++        // Do not CHECK-crash the renderer when a WebUI script has a template
++        // that cannot be resolved. Fall back to the raw resource (same
++        // behaviour as the 158 line).
++        LOG(ERROR) << "OHOS WebUI template replacement failed; serving raw "
++                      "resource url=" << url;
++        return raw_bytes;
++      }
++#else
+       CHECK(ui::ReplaceTemplateExpressionsInJS(bytes, replacement_strings,
+                                                &replaced_string));
++#endif
+     } else {
+       replaced_string =
+           ui::ReplaceTemplateExpressions(bytes, replacement_strings);

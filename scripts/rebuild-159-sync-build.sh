@@ -111,6 +111,9 @@ apply_inc "$REPO/patches/ohos-single-process-restore-159.patch" || exit 1
 apply_inc "$REPO/patches/ohos-shrink-renderer-false-159.patch" || exit 1
 # Count inner overflow containers in the scrollable probe.
 apply_inc "$REPO/patches/ohos-spa-scrollable-159.patch" || exit 1
+# Do not CHECK-crash on WebUI JS template replacement failures; serve the raw
+# resource instead (fixes the chrome://settings/ address-bar SIGTRAP).
+apply_inc "$REPO/patches/ohos-webui-template-js-fallback-159.patch" || exit 1
 echo "=== [2/4] incremental patches done ==="
 
 echo "=== [3/4] incremental engine build + stage (.so/paks) ==="

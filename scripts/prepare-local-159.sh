@@ -339,6 +339,9 @@ apply_inc "$repo_root/patches/ohos-bottom-crop-159.patch"
 # an extension options page is refused (and in single-process mode kills the
 # browser). Re-anchored from the 158 migration patch for the 159 tree.
 apply_inc "$repo_root/patches/ohos-single-process-restore-159.patch"
+# Do not CHECK-crash when WebUI JS template replacement fails (e.g. an
+# unresolved $i18n key); serve the raw resource instead.
+apply_inc "$repo_root/patches/ohos-webui-template-js-fallback-159.patch"
 echo "[7/9] incremental patches done"
 
 if [[ -f "$stage/scripts/setup-adblock-rust.sh" ]]; then
