@@ -1,6 +1,6 @@
 --- a/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc
 +++ b/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc
-@@ -493,12 +493,11 @@
+@@ -493,12 +493,13 @@
    if (app_browser_controller_) {
      return false;
    }
@@ -11,8 +11,10 @@
 -          window_->GetNativeWindow()) > 0) {
 -    return !chrome::ohos::AreAuraShellBrowserControlsHidden(contents);
 -  }
-+  // Bars are overlays, not layout space: keep the renderer full-screen so
-+  // position:fixed elements stay put as bars show and hide.
++  // [155/158 port] The shell bars are overlays over a full-screen page, not
++  // layout placeholders. Shrinking while controls show and growing once
++  // hidden changes the page height with bar visibility, so position:fixed
++  // bottom elements jump and the page bottom gets cropped. Pin to false.
 +  if (chrome::ohos::GetAuraShellTopControlsHeight(
 +          window_->GetNativeWindow()) > 0) {
 +    return false;
