@@ -860,14 +860,14 @@ struct AuraShell {
 
   // 主页风格变化：Chrome 风格无独立顶栏、dock 常驻，需重发浏览器控件 inset。
   private onHomeStyleChanged(): void {
-    this.sendBrowserControls();
     this.applyDockViewportInset();
+    this.sendBrowserControls();
   }
 
   // dock 位置（顶/底）变化：同样重发 inset。
   private onDockPositionChanged(): void {
-    this.sendBrowserControls();
     this.applyDockViewportInset();
+    this.sendBrowserControls();
   }
 
   private onHideStatusBarPrefChanged(): void {
@@ -877,15 +877,17 @@ struct AuraShell {
     } else {
       this.updateStatusBarForScroll(this.scrolledRatio);
     }
-    this.sendBrowserControls();
-    // 视口底部内距跟着重算（底置 dock 的底距、以及页尾死角都与收起终点相关，
-    // 直接重算重发，不走带滞回的 syncDockInsetForControlsMove）。
     this.applyDockViewportInset();
+    this.sendBrowserControls();
   }
 
   // “滚动时隐藏地址栏”开关变化：重发浏览器控件高度（minTop = 全高即常显），
   // 并立即把顶栏动画展开/交还给滚动。
   private onHideTopBarPrefChanged(): void {
+    // 先下发视口内距再发 browser controls：引擎在 setBrowserControls 里会用
+    // state.viewport_bottom_inset 的旧值立刻重发一次（bridge.cc ApplyViewportInsets），
+    // 若顺序相反，换页首帧会按上一页的 bottom 布局，100vh 页把高度定死错档。
+    this.applyDockViewportInset();
     this.sendBrowserControls();
     // 切档前先把 dock 交还引擎，避免触摸值压着比例（见 releaseSwipeDock）。
     if (this.swipeDockTaken) {
@@ -1629,8 +1631,8 @@ struct AuraShell {
     this.pageFullscreen = on;
     AppStorage.setOrCreate('auraPageFullscreen', on);
     this.applyFullscreenSystemBars(on);
-    this.sendBrowserControls();
     this.applyDockViewportInset();
+    this.sendBrowserControls();
   }
 
   private applyFullscreenSystemBars(on: boolean): void {
@@ -3919,8 +3921,8 @@ struct AuraShell {
       if (this.sawControlsRatio) {
         return;
       }
-      this.sendBrowserControls();
       this.applyDockViewportInset();
+      this.sendBrowserControls();
       this.requestSearchEngines();
       this.scheduleBrowserControlsRetry(attempt + 1);
     }, 1500);
