@@ -1075,7 +1075,11 @@ struct AuraShell {
     if (this.homeStyle === 'chrome') {
       if (this.dockPosition === 'top') {
         const top = CHROME_DOCK_EXTENT_VP + topSafe;
-        const collapsing: boolean = this.isTopBarCollapsing();
+        // 与简约/经典分支同源：100vh 视频流页固定 minTop=top，
+        // 使 visualViewport 与 layout viewport 对齐，避免开「滚动隐藏地址栏」
+        // 落到 minTop=36 后产生 48dp 差与底部裁切。
+        const collapsing: boolean = this.isTopBarCollapsing() &&
+          !this.isFullscreenVideoCompensationPage(this.browserState.url);
         // 同简约分支——「上滑时隐藏状态栏」关着时收起下限=topSafe，
         // 收起后网页停在状态栏底（那一条由外壳常驻垫底显示页面底色）。
         this.executeBrowserCommand({
@@ -1212,7 +1216,16 @@ struct AuraShell {
     // 也把标志刷新到当前模式。
     this.topBarHiddenForInset = this.computeTopBarHiddenForInset();
     let bottom: number;
-    if (this.homeStyle === 'chrome') {
+    // 100vh 视频流页（抖音 /s 与 /video/*）：顶栏在下边的档位（简约/经典、
+    // Chrome 顶置）统一恒定 bottom = top = 48 + topSafe，使底边正落物理底边，
+    // 且不与跳变的 pinned / 滚动隐藏开关耦合。Chrome 底置档地址栏在底部，
+    // 几何模型不同，不走这条。键盘态在下方覆盖，不受影响。
+    const chromeBottomDock: boolean =
+      this.homeStyle === 'chrome' && this.dockPosition === 'bottom';
+    if (FULLSCREEN_VIDEO_INSET_EXPERIMENT && !chromeBottomDock &&
+        this.isFullscreenVideoCompensationPage(this.browserState.url)) {
+      bottom = TOP_BAR_EXTENT_VP + topSafe;
+    } else if (this.homeStyle === 'chrome') {
       if (this.dockPosition === 'bottom') {
         const dockCover: number = this.isTopBarCollapsing() ? 0 : dockCoveredHeightVp(bottomSafe);
         bottom = dockCover + (this.hideStatusBarOnScroll ? 0 : topSafe);
@@ -1226,16 +1239,7 @@ struct AuraShell {
       // 备注：错误页不可滚动、dock 恒浮在页内按钮上，实测该档「重新加载」仍可点；
       // 若某些不可滚动页面出现点不到，再按 URL（chrome-error）单独让位。
       const dockAlways: number = dockCoveredHeightVp(bottomSafe);
-      if (FULLSCREEN_VIDEO_INSET_EXPERIMENT &&
-          this.isFullscreenVideoCompensationPage(this.browserState.url)) {
-        // 实测（CSS px × 0.9 = dip）：页面底边 = top + (viewH - bottom) × 0.9。
-        // bottom = top = TOP_BAR_EXTENT_VP + topSafe 时底边正落物理底边 788；
-        // 补到 2*top 会多让出 84dp 白条。恒赋值而非叠加 topBarPushVp()，
-        // 与跳变的 pinned 状态彻底解耦，视频页永不掉到未钉住档的 36。
-        bottom = TOP_BAR_EXTENT_VP + topSafe;
-      } else {
-        bottom = (this.hideDockOnScroll ? 0 : dockAlways) + this.topBarPushVp();
-      }
+      bottom = (this.hideDockOnScroll ? 0 : dockAlways) + this.topBarPushVp();
     }
     this.lastTopPushSent = this.topBarPushVp();
     // 键盘弹起：底部内距改用键盘高度（替换式下发，留 dock 的值会盖掉系统 inset）。
