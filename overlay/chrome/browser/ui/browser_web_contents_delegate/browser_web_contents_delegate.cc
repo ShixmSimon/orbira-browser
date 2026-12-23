@@ -425,15 +425,13 @@ bool BrowserWebContentsDelegate::DoBrowserControlsShrinkRendererSize(
   if (app_browser_controller_) {
     return false;
   }
-  // [155 对齐] AuraShell 的顶/底条带都是浮在满屏页面之上的覆盖层，不是布局
-  // 占位。上游/157 写成“顶栏显示就收缩 renderer、收起就长回来”，页面高度会
-  // 随顶栏显隐来回变：知乎这类 position:fixed 贴视口底的元素（「欢迎参与讨论」
-  // 条）会跟着上下跳、页面底部也会被裁。155 v1.1.10 实测正常，原因就在这里
-  // —— 154 的适配层把它改成恒定 false：只要顶栏存在就永不收缩，与显隐无关。
+  // AuraShell 顶栏在 Blink 布局视口里预留高度，同时 ApplyTopControlsOffset
+  // 把 window 下移同一高度：100vh 全屏页正好落在物理底边，不会底部被裁或顶部
+  // 出黑条。GetOhosReservedHeight 保持 {0, true}（controls_px=0），避免二次扣减。
   // 注意：if 条件必须保留，否则后面那句 return 变成不可达代码，-Werror 报错。
   if (chrome::ohos::GetAuraShellTopControlsHeight(
           window_->GetNativeWindow()) > 0) {
-    return false;
+    return true;
   }
 #endif
   return window_->DoBrowserControlsShrinkRendererSize(contents);
