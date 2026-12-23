@@ -107,10 +107,8 @@ apply_inc "$REPO/patches/ohos-bottom-crop-159.patch" || exit 1
 # Restore the single-process protections 159 upstream dropped (extension page
 # commits, bad-message handling, CPSP checks, extension ProcessMap).
 apply_inc "$REPO/patches/ohos-single-process-restore-159.patch" || exit 1
-# DoBrowserControlsShrinkRendererSize is pinned idempotently by
-# build-159-now.sh (step 3 below), so it is not applied here: keeping the old
-# pin-false patch in this stack would fail reverse-check once the tree is
-# pinned to true.
+# Keep renderer full-screen while bars exist (fixed elements stay put).
+apply_inc "$REPO/patches/ohos-shrink-renderer-false-159.patch" || exit 1
 # Count inner overflow containers in the scrollable probe.
 apply_inc "$REPO/patches/ohos-spa-scrollable-159.patch" || exit 1
 # Do not CHECK-crash on WebUI JS template replacement failures; serve the raw

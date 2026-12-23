@@ -74,30 +74,13 @@ elif [[ -f "$RWHV" ]] && ! grep -qF "$FIXED_RET" "$RWHV"; then
   echo "WARNING: $RWHV has an unexpected GetOhosReservedHeight; check manually" >&2
 fi
 
-# Reserve the top bar in Blink's layout viewport while ApplyTopControlsOffset
-# pushes the window down by the same height: a 100vh page then ends exactly at
-# the physical bottom (no bottom clipping, no top bar double subtraction).
-# GetOhosReservedHeight stays {0, true} (controls_px=0), so the bar is only
-# subtracted once. Idempotent and re-prepare safe.
+# Keep renderer full-screen while bars exist (idempotent, re-prepare safe).
 DEL=chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc
-UPSTREAM_RET='return !chrome::ohos::AreAuraShellBrowserControlsHidden(contents);'
-if [[ -f "$DEL" ]]; then
-  if grep -qF "$UPSTREAM_RET" "$DEL"; then
-    echo "=== [build-159-now] pin DoBrowserControlsShrinkRendererSize to true ==="
-    sed -i "s|$UPSTREAM_RET|return true;|" "$DEL" || exit 9
-  fi
-  python3 - "$DEL" <<'PY' || exit 9
-import re, sys
-p = sys.argv[1]
-s = open(p, encoding='utf-8').read()
-pat = re.compile(
-    r'(if \(chrome::ohos::GetAuraShellTopControlsHeight\(\s*'
-    r'window_->GetNativeWindow\(\)\) > 0\) \{\s*)return false;(\s*\})')
-t, n = pat.subn(r'\1return true;\2', s, count=1)
-if n:
-    open(p, 'w', encoding='utf-8', newline='\n').write(t)
-    print('=== [build-159-now] pin DoBrowserControlsShrinkRendererSize to true ===')
-PY
+BAD_RET='return !chrome::ohos::AreAuraShellBrowserControlsHidden(contents);'
+if [[ -f "$DEL" ]] && grep -qF "$BAD_RET" "$DEL"; then
+  echo "=== [build-159-now] pin DoBrowserControlsShrinkRendererSize to false ==="
+  sed -i "s|$BAD_RET|return false;|" "$DEL" || exit 9
+  grep -qF "$BAD_RET" "$DEL" && { echo "shrink fix did not apply" >&2; exit 9; }
 fi
 
 # Count inner overflow containers in the scrollable probe (idempotent).
