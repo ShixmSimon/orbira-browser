@@ -121,6 +121,10 @@ const CONTROLS_RATIO_EPS: number = 0.02;
 // 键盘避让区报的 bottomRect 比页面实际该留出的高度小一截，需要额外补偿。
 // 该常数为实测标定值；各站页面底部留白不同，个别站点仍可能差几 vp。
 const KEYBOARD_INSET_EXTRA_VP: number = 85;
+// 钉住档（100vh 全屏页，如视频详情页）下，Blink 布局视口 = viewH - bottom + top，
+// 页面又被 window transform 下推 top，底边多出 top 被物理底边裁掉；补一份 top
+// 让 100vh 页正好落在物理底边。仅影响钉住档，可滚页与键盘态不变。
+const PIN_FULLSCREEN_EXTRA_TOP_INSET: boolean = true;
 // 前进/后退的同色遮盖只在「落点是主页」时铺：那一次引擎会先画原生 NTP 磁贴，
 // 而壳层主页层要等 url 变成 newtab 才挂。网页↔网页交给引擎硬切——换页空档
 // 由引擎侧 gutter 色兜底，深色下与页面底色一致，观感等价硬切。
@@ -1210,6 +1214,9 @@ struct AuraShell {
       // 若某些不可滚动页面出现点不到，再按 URL（chrome-error）单独让位。
       const dockAlways: number = dockCoveredHeightVp(bottomSafe);
       bottom = (this.hideDockOnScroll ? 0 : dockAlways) + this.topBarPushVp();
+      if (PIN_FULLSCREEN_EXTRA_TOP_INSET && this.topBarPinnedForPage) {
+        bottom += TOP_BAR_EXTENT_VP + topSafe;
+      }
     }
     this.lastTopPushSent = this.topBarPushVp();
     // 键盘弹起：底部内距改用键盘高度（替换式下发，留 dock 的值会盖掉系统 inset）。
