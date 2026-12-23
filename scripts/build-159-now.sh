@@ -74,33 +74,29 @@ elif [[ -f "$RWHV" ]] && ! grep -qF "$FIXED_RET" "$RWHV"; then
   echo "WARNING: $RWHV has an unexpected GetOhosReservedHeight; check manually" >&2
 fi
 
-# Pin DoBrowserControlsShrinkRendererSize to SHRINK_RENDERER (false = known
-# baseline; true was tried on 12-23 for 100vh bottom clipping and failed:
-# CSS innerHeight follows viewH - bottom + top, not this delegate, and true
-# made the probe see scrollable=1 and unpin). Idempotent and re-prepare safe.
-SHRINK_RENDERER=false
+# Reserve the top bar in Blink's layout viewport while ApplyTopControlsOffset
+# pushes the window down by the same height: a 100vh page then ends exactly at
+# the physical bottom (no bottom clipping, no top bar double subtraction).
+# GetOhosReservedHeight stays {0, true} (controls_px=0), so the bar is only
+# subtracted once. Idempotent and re-prepare safe.
 DEL=chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc
 UPSTREAM_RET='return !chrome::ohos::AreAuraShellBrowserControlsHidden(contents);'
 if [[ -f "$DEL" ]]; then
   if grep -qF "$UPSTREAM_RET" "$DEL"; then
-    echo "=== [build-159-now] pin DoBrowserControlsShrinkRendererSize to $SHRINK_RENDERER ==="
-    sed -i "s|$UPSTREAM_RET|return $SHRINK_RENDERER;|" "$DEL" || exit 9
+    echo "=== [build-159-now] pin DoBrowserControlsShrinkRendererSize to true ==="
+    sed -i "s|$UPSTREAM_RET|return true;|" "$DEL" || exit 9
   fi
-  python3 - "$DEL" "$SHRINK_RENDERER" <<'PY' || exit 9
+  python3 - "$DEL" <<'PY' || exit 9
 import re, sys
-p, want = sys.argv[1], sys.argv[2]
+p = sys.argv[1]
 s = open(p, encoding='utf-8').read()
 pat = re.compile(
     r'(if \(chrome::ohos::GetAuraShellTopControlsHeight\(\s*'
-    r'window_->GetNativeWindow\(\)\) > 0\) \{\s*)return (true|false);(\s*\})')
-changed = [False]
-def repl(m):
-    changed[0] = (m.group(2) != want)
-    return m.group(1) + 'return ' + want + ';' + m.group(3)
-t, n = pat.subn(repl, s, count=1)
-if n and changed[0]:
+    r'window_->GetNativeWindow\(\)\) > 0\) \{\s*)return false;(\s*\})')
+t, n = pat.subn(r'\1return true;\2', s, count=1)
+if n:
     open(p, 'w', encoding='utf-8', newline='\n').write(t)
-    print('=== [build-159-now] pin DoBrowserControlsShrinkRendererSize to ' + want + ' ===')
+    print('=== [build-159-now] pin DoBrowserControlsShrinkRendererSize to true ===')
 PY
 fi
 

@@ -108,9 +108,9 @@ apply_inc "$REPO/patches/ohos-bottom-crop-159.patch" || exit 1
 # commits, bad-message handling, CPSP checks, extension ProcessMap).
 apply_inc "$REPO/patches/ohos-single-process-restore-159.patch" || exit 1
 # DoBrowserControlsShrinkRendererSize is pinned idempotently by
-# build-159-now.sh (step 3 below, SHRINK_RENDERER variable), so the old
-# pin-false patch is not applied here: it would fail reverse-check whenever
-# the tree was previously pinned to true.
+# build-159-now.sh (step 3 below), so it is not applied here: keeping the old
+# pin-false patch in this stack would fail reverse-check once the tree is
+# pinned to true.
 # Count inner overflow containers in the scrollable probe.
 apply_inc "$REPO/patches/ohos-spa-scrollable-159.patch" || exit 1
 # Do not CHECK-crash on WebUI JS template replacement failures; serve the raw
