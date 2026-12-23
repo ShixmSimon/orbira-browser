@@ -996,9 +996,9 @@ struct AuraShell {
       pathname.startsWith('/video/');
   }
 
-  // 100vh 视频流页固定档位：顶栏常显（minTop=top，令 visualH=innerH）、
-  // 底栏常驻且让出 dock 高度（bottom=top+dockAlways），并禁用三条滑动收起
-  // 路径，保证 bottom 与 dock 位置始终一致。只对这类页面生效，不改全局设置。
+  // 100vh 视频流页顶栏常显档位：minTop=top 令 visualH=innerH，消除 48dp 视口差；
+  // 底栏仍按用户设置走既有浮层/收起逻辑，只在「不隐藏」档补回 dockAlways。
+  // 只对这类页面生效，不改全局设置。
   private isFixedBarsVideoPage(): boolean {
     return FULLSCREEN_VIDEO_INSET_EXPERIMENT &&
       this.isFullscreenVideoCompensationPage(this.browserState.url);
@@ -1224,14 +1224,15 @@ struct AuraShell {
     // 也把标志刷新到当前模式。
     this.topBarHiddenForInset = this.computeTopBarHiddenForInset();
     let bottom: number;
-    // 100vh 视频流页（抖音 /s 与 /video/*）：固定档位=顶栏常显 + 底栏常驻让位。
-    // bottom = top + dockAlways 时，页面底边 = top + (viewH - bottom)×0.9
-    // = viewH - dockAlways，正好落在常驻 dock 上沿，底部内容完整且不压在 dock 下。
+    // 100vh 视频流页（抖音 /s 与 /video/*）：顶栏常显补偿 top，
+    // 「滚动时隐藏底部栏」关（dock 常驻）时再补回 dockAlways，修「不隐藏不抬高」。
+    // 隐藏档保持既有浮层设计，不改这一档的收起行为（待办 §2 遗留）。
     // Chrome 底置档地址栏在底部，几何模型不同，不走这条。键盘态在下方覆盖。
     const chromeBottomDock: boolean =
       this.homeStyle === 'chrome' && this.dockPosition === 'bottom';
     if (!chromeBottomDock && this.isFixedBarsVideoPage()) {
-      bottom = TOP_BAR_EXTENT_VP + topSafe + dockCoveredHeightVp(bottomSafe);
+      bottom = TOP_BAR_EXTENT_VP + topSafe +
+        (this.hideDockOnScroll ? 0 : dockCoveredHeightVp(bottomSafe));
     } else if (this.homeStyle === 'chrome') {
       if (this.dockPosition === 'bottom') {
         const dockCover: number = this.isTopBarCollapsing() ? 0 : dockCoveredHeightVp(bottomSafe);
@@ -1312,8 +1313,7 @@ struct AuraShell {
 
   private touchDockModeActive(): boolean {
     return this.isMobilePhoneUi() && !this.isTopBarCollapsing() &&
-      this.hideDockOnScroll && !this.isNewTabPage() &&
-      !this.isFixedBarsVideoPage();
+      this.hideDockOnScroll && !this.isNewTabPage();
   }
 
   private onDockObserverTouch(event: TouchEvent): void {
@@ -1379,7 +1379,7 @@ struct AuraShell {
   private touchChromeBottomActive(): boolean {
     return this.isMobilePhoneUi() && this.homeStyle === 'chrome' &&
       this.dockPosition === 'bottom' && this.isTopBarCollapsing() &&
-      !this.addressEditing && !this.isNewTabPage() && !this.isFixedBarsVideoPage() &&
+      !this.addressEditing && !this.isNewTabPage() &&
       !this.homeHold && !this.homeReturnCover;
   }
 
@@ -1563,8 +1563,7 @@ struct AuraShell {
   private swipeDockOnlyOn(): boolean {
     return this.isMobilePhoneUi() && this.hideDockOnScroll &&
       this.homeStyle !== 'chrome' && !this.isNewTabPage() &&
-      !this.addressEditing && !this.homeHold && !this.homeReturnCover &&
-      !this.isFixedBarsVideoPage();
+      !this.addressEditing && !this.homeHold && !this.homeReturnCover;
   }
 
   // 只改 dock 的收起比例（0=收起，1=全显）。地址栏、视口内距、页面布局全不动。
@@ -1968,10 +1967,6 @@ struct AuraShell {
             this.isFullscreenVideoCompensationPage(nextPageUrl);
           if (videoCompNow !== this.lastFullscreenVideoComp) {
             this.lastFullscreenVideoComp = videoCompNow;
-            // 进入固定档位页时清掉可能残留的触摸收起值，保证 dock 常驻全显。
-            if (videoCompNow) {
-              this.releaseSwipeDock();
-            }
             this.applyDockViewportInset();
             this.sendBrowserControls();
           }
