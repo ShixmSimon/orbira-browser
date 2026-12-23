@@ -996,6 +996,14 @@ struct AuraShell {
       pathname.startsWith('/video/');
   }
 
+  // 100vh 视频流页固定档位：顶栏常显（minTop=top，令 visualH=innerH）、
+  // 底栏常驻且让出 dock 高度（bottom=top+dockAlways），并禁用三条滑动收起
+  // 路径，保证 bottom 与 dock 位置始终一致。只对这类页面生效，不改全局设置。
+  private isFixedBarsVideoPage(): boolean {
+    return FULLSCREEN_VIDEO_INSET_EXPERIMENT &&
+      this.isFullscreenVideoCompensationPage(this.browserState.url);
+  }
+
   // 钉住状态翻转 = 手动切了一次设置开关：browser controls、dock 交还、
   // 收起标志、视口内距整套重算。少算任何一项，页面底部都会少让出顶栏高度。
   private onPageTopBarPinChanged(): void {
@@ -1079,7 +1087,7 @@ struct AuraShell {
         // 使 visualViewport 与 layout viewport 对齐，避免开「滚动隐藏地址栏」
         // 落到 minTop=36 后产生 48dp 差与底部裁切。
         const collapsing: boolean = this.isTopBarCollapsing() &&
-          !this.isFullscreenVideoCompensationPage(this.browserState.url);
+          !this.isFixedBarsVideoPage();
         // 同简约分支——「上滑时隐藏状态栏」关着时收起下限=topSafe，
         // 收起后网页停在状态栏底（那一条由外壳常驻垫底显示页面底色）。
         this.executeBrowserCommand({
@@ -1115,7 +1123,7 @@ struct AuraShell {
     // 底部白条同时存在（实测 innerH=782 vs visualH=728.889）。下发 minTop=top
     // 令两视口对齐（钉住档实测 innerH=visualH=782），配合 bottom=top 铺满物理底边。
     const collapsing: boolean = this.isTopBarCollapsing() &&
-      !this.isFullscreenVideoCompensationPage(this.browserState.url);
+      !this.isFixedBarsVideoPage();
     const immersive: boolean = this.hideStatusBarOnScroll;
     const minTop: number = collapsing ? (immersive ? 0 : topSafe) : top;
     this.executeBrowserCommand({
@@ -1216,15 +1224,14 @@ struct AuraShell {
     // 也把标志刷新到当前模式。
     this.topBarHiddenForInset = this.computeTopBarHiddenForInset();
     let bottom: number;
-    // 100vh 视频流页（抖音 /s 与 /video/*）：顶栏在下边的档位（简约/经典、
-    // Chrome 顶置）统一恒定 bottom = top = 48 + topSafe，使底边正落物理底边，
-    // 且不与跳变的 pinned / 滚动隐藏开关耦合。Chrome 底置档地址栏在底部，
-    // 几何模型不同，不走这条。键盘态在下方覆盖，不受影响。
+    // 100vh 视频流页（抖音 /s 与 /video/*）：固定档位=顶栏常显 + 底栏常驻让位。
+    // bottom = top + dockAlways 时，页面底边 = top + (viewH - bottom)×0.9
+    // = viewH - dockAlways，正好落在常驻 dock 上沿，底部内容完整且不压在 dock 下。
+    // Chrome 底置档地址栏在底部，几何模型不同，不走这条。键盘态在下方覆盖。
     const chromeBottomDock: boolean =
       this.homeStyle === 'chrome' && this.dockPosition === 'bottom';
-    if (FULLSCREEN_VIDEO_INSET_EXPERIMENT && !chromeBottomDock &&
-        this.isFullscreenVideoCompensationPage(this.browserState.url)) {
-      bottom = TOP_BAR_EXTENT_VP + topSafe;
+    if (!chromeBottomDock && this.isFixedBarsVideoPage()) {
+      bottom = TOP_BAR_EXTENT_VP + topSafe + dockCoveredHeightVp(bottomSafe);
     } else if (this.homeStyle === 'chrome') {
       if (this.dockPosition === 'bottom') {
         const dockCover: number = this.isTopBarCollapsing() ? 0 : dockCoveredHeightVp(bottomSafe);
@@ -1305,7 +1312,8 @@ struct AuraShell {
 
   private touchDockModeActive(): boolean {
     return this.isMobilePhoneUi() && !this.isTopBarCollapsing() &&
-      this.hideDockOnScroll && !this.isNewTabPage();
+      this.hideDockOnScroll && !this.isNewTabPage() &&
+      !this.isFixedBarsVideoPage();
   }
 
   private onDockObserverTouch(event: TouchEvent): void {
@@ -1371,7 +1379,7 @@ struct AuraShell {
   private touchChromeBottomActive(): boolean {
     return this.isMobilePhoneUi() && this.homeStyle === 'chrome' &&
       this.dockPosition === 'bottom' && this.isTopBarCollapsing() &&
-      !this.addressEditing && !this.isNewTabPage() &&
+      !this.addressEditing && !this.isNewTabPage() && !this.isFixedBarsVideoPage() &&
       !this.homeHold && !this.homeReturnCover;
   }
 
@@ -1555,7 +1563,8 @@ struct AuraShell {
   private swipeDockOnlyOn(): boolean {
     return this.isMobilePhoneUi() && this.hideDockOnScroll &&
       this.homeStyle !== 'chrome' && !this.isNewTabPage() &&
-      !this.addressEditing && !this.homeHold && !this.homeReturnCover;
+      !this.addressEditing && !this.homeHold && !this.homeReturnCover &&
+      !this.isFixedBarsVideoPage();
   }
 
   // 只改 dock 的收起比例（0=收起，1=全显）。地址栏、视口内距、页面布局全不动。
@@ -1959,6 +1968,10 @@ struct AuraShell {
             this.isFullscreenVideoCompensationPage(nextPageUrl);
           if (videoCompNow !== this.lastFullscreenVideoComp) {
             this.lastFullscreenVideoComp = videoCompNow;
+            // 进入固定档位页时清掉可能残留的触摸收起值，保证 dock 常驻全显。
+            if (videoCompNow) {
+              this.releaseSwipeDock();
+            }
             this.applyDockViewportInset();
             this.sendBrowserControls();
           }
