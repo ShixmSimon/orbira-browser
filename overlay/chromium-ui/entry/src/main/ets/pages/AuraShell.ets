@@ -186,8 +186,6 @@ struct AuraShell {
   // 放进 AppStorage 是为了让顶栏组件也读到同一个有效状态。
   @StorageLink('auraTopBarPinnedForPage') @Watch('onPageTopBarPinChanged') topBarPinnedForPage: boolean = false;
   private topBarPinnedUrl: string = '';
-  // 诊断用：探针回包节流触发引擎只读几何探针，不参与任何几何/判据计算。
-  private lastDisplayDiagMs: number = 0;
   // 地址栏编辑态（MobileBrowserOverlay 同步）：编辑时控件被钉住，上滑兜底让位。
   @StorageLink('auraAddressEditing') addressEditing: boolean = false;
   // “滚动时隐藏底部栏”（dock）：默认开（两栏跟手同收）；关掉后 dock 常驻，
@@ -989,11 +987,6 @@ struct AuraShell {
     // 只采信页面停在顶部时的读数：顶栏收起会改变 innerHeight，滚动停下时
     // 量到的文档余量偏小，会把知乎这类正常页面误判成「滚不动」。
     const pin: boolean = scrollable === 0 && scrollY === 0;
-    // 诊断：探针原始读数（仅本地 hilog，不改判据）。
-    hilog.info(0x0000, 'AuraShell',
-      'PIN-PROBE scrollable=%{public}d scrollY=%{public}d pin=%{public}d pinned=%{public}d url=%{public}s',
-      scrollable, scrollY, pin ? 1 : 0, this.topBarPinnedForPage ? 1 : 0,
-      url.length > 160 ? url.substring(0, 160) : url);
     const samePage: boolean = url.length > 0 && url === this.topBarPinnedUrl;
     if (samePage && this.topBarPinnedForPage && !pin) {
       return;
@@ -2948,29 +2941,6 @@ struct AuraShell {
     // 可滚动页面（知乎/搜狐/贴吧等）的几何一律保持 1.1.9。
     if (event.event === 'pageScrollSettled' || event.event === 'pageContinuation') {
       this.updatePageTopBarPin(event.url ?? '', event.scrollable ?? 1, event.scrollY ?? 0);
-      // 诊断：每次探针回报节流触发一次引擎只读几何探针（不改任何几何/判据）。
-      const nowMs: number = Date.now();
-      if (nowMs - this.lastDisplayDiagMs >= 1200) {
-        this.lastDisplayDiagMs = nowMs;
-        const tabId: string = this.activeTabId();
-        if (tabId.length > 0) {
-          this.executeBrowserCommand({
-            command: 'getPageDisplayDiagnostics',
-            tabId: tabId,
-            requestId: 99001
-          });
-        }
-      }
-    }
-    if (event.event === 'pageDisplayDiagnostics') {
-      const m = event.displayMetrics ?? {};
-      hilog.info(0x0000, 'AuraShell',
-        'DISPLAY-DIAG status=%{public}s innerH=%{public}s scrollH=%{public}s visualH=%{public}s visualTop=%{public}s videoY=%{public}s videoH=%{public}s viewH=%{public}s',
-        event.diagnosticStatus ?? '-',
-        String(m['innerHeightCss'] ?? -1), String(m['rootScrollHeightCss'] ?? -1),
-        String(m['visualHeightCss'] ?? -1), String(m['visualOffsetTopCss'] ?? -1),
-        String(m['videoYCss'] ?? -1), String(m['videoHeightCss'] ?? -1),
-        String(m['viewHeightDip'] ?? -1));
     }
     // The page had first refusal on the back gesture and did not take it, so
     // the tab does what the gesture asked for: history back, close a child
