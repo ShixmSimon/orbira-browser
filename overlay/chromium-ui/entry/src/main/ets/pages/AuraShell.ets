@@ -1217,11 +1217,11 @@ struct AuraShell {
       const dockAlways: number = dockCoveredHeightVp(bottomSafe);
       if (FULLSCREEN_VIDEO_INSET_EXPERIMENT &&
           this.isFullscreenVideoCompensationPage(this.browserState.url)) {
-        // 100vh 页的 CSS innerHeight = viewH - bottom + top，页面又被
-        // ApplyTopControlsOffset 下推 top，底边 = viewH + 2*top - bottom。
-        // 恒下发 bottom = 2*top 令底边落到物理底边；直接赋值而非叠加
-        // topBarPushVp()，彻底与跳变的 pinned 状态解耦。
-        bottom = 2 * (TOP_BAR_EXTENT_VP + topSafe);
+        // 实测（CSS px × 0.9 = dip）：页面底边 = top + (viewH - bottom) × 0.9。
+        // bottom = top = TOP_BAR_EXTENT_VP + topSafe 时底边正落物理底边 788；
+        // 补到 2*top 会多让出 84dp 白条。恒赋值而非叠加 topBarPushVp()，
+        // 与跳变的 pinned 状态彻底解耦，视频页永不掉到未钉住档的 36。
+        bottom = TOP_BAR_EXTENT_VP + topSafe;
       } else {
         bottom = (this.hideDockOnScroll ? 0 : dockAlways) + this.topBarPushVp();
       }
