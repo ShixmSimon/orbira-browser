@@ -989,7 +989,10 @@ struct AuraShell {
       end = hashAt;
     }
     const pathname: string = pathPart.substring(0, end);
-    return pathname === '/video/detail' || pathname.startsWith('/video/');
+    // 抖音搜索结果页内嵌的全屏视频流（上下滑切视频）URL 停在 /s? 不变，
+    // 同样按 100vh 布局；与 /video/detail 一起恒定补偿，避免未钉住档 36 裁切。
+    return pathname === '/s' || pathname === '/video/detail' ||
+      pathname.startsWith('/video/');
   }
 
   // 钉住状态翻转 = 手动切了一次设置开关：browser controls、dock 交还、
