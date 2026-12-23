@@ -949,41 +949,6 @@ struct AuraShell {
     return pathname === '/' || pathname === '/search' || pathname === '/index.html';
   }
 
-  // 同标签内的同站跳转（SPA 路由改 URL）不算换页：保持顶栏钉住，等
-  // pageScrollSettled 回报新页的真实 scrollable 再裁决。探针约 1.9s 才到，
-  // 先解钉会让页面底部少让出 48vp 而被裁（抖音视频页实测）。
-  private isSameSiteUrl(from: string, to: string): boolean {
-    const hostOf = (raw: string): string => {
-      const schemeAt: number = raw.indexOf('://');
-      if (schemeAt < 0) {
-        return '';
-      }
-      const rest: string = raw.substring(schemeAt + 3);
-      const slashAt: number = rest.indexOf('/');
-      const authority: string = slashAt < 0 ? rest : rest.substring(0, slashAt);
-      const at: number = authority.indexOf('@');
-      const hostPort: string = at < 0 ? authority : authority.substring(at + 1);
-      const colon: number = hostPort.indexOf(':');
-      return (colon < 0 ? hostPort : hostPort.substring(0, colon)).toLowerCase();
-    };
-    const a: string = hostOf(from);
-    const b: string = hostOf(to);
-    if (a.length === 0 || b.length === 0) {
-      return false;
-    }
-    if (a === b) {
-      return true;
-    }
-    const partsA: string[] = a.split('.');
-    const partsB: string[] = b.split('.');
-    const tail: number = a.endsWith('.cn') ? 3 : 2;
-    if (partsA.length < tail || partsB.length < tail) {
-      return false;
-    }
-    return partsA.slice(partsA.length - tail).join('.') ===
-      partsB.slice(partsB.length - tail).join('.');
-  }
-
   // 钉住状态翻转 = 手动切了一次设置开关：browser controls、dock 交还、
   // 收起标志、视口内距整套重算。少算任何一项，页面底部都会少让出顶栏高度。
   private onPageTopBarPinChanged(): void {
@@ -1904,17 +1869,13 @@ struct AuraShell {
           this.browserState = state;
           // 换页/换标签：解除上一页的顶栏常显档，别把「关了隐藏开关」带到新页。
           // @Watch 会把内距、dock 与 browser controls 整套重算回 1.1.9。
-          const tabChanged: boolean = (state.activeTabIndex ?? -1) !== prevTabIndex;
-          const urlChanged: boolean = (state.url ?? '') !== prevUrl;
-          const pageChanged: boolean = urlChanged || tabChanged;
+          const pageChanged: boolean = (state.url ?? '') !== prevUrl ||
+            (state.activeTabIndex ?? -1) !== prevTabIndex;
           const nextPageUrl: string = state.url ?? '';
-          // 扩展页、以及同标签内的同站跳转（SPA 路由改 URL）走 pageScrollSettled
-          // 的真实 scrollable 判定。换页瞬间先不解钉：探针有延迟，这段窗口回到
-          // 可收起档会让底部 48vp 被顶出屏幕；真换标签、跨站跳转仍立即解钉。
+          // 扩展页走 pageScrollSettled 的真实 scrollable 判定。换页瞬间先不
+          // 解钉：探针有延迟，这段窗口回到可收起档会让贴底栏弹出再弹回。
           const extensionPage: boolean = nextPageUrl.startsWith('chrome-extension://');
-          const sameSiteInTab: boolean = !tabChanged && urlChanged &&
-            this.isSameSiteUrl(prevUrl, nextPageUrl);
-          if (this.topBarPinnedForPage && pageChanged && !extensionPage && !sameSiteInTab) {
+          if (this.topBarPinnedForPage && pageChanged && !extensionPage) {
             this.topBarPinnedUrl = '';
             this.topBarPinnedForPage = false;
           }
