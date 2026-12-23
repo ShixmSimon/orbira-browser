@@ -265,6 +265,7 @@ struct AuraShell {
   // fixed 背景图随之缩一圈；所以只禁止钉住、保持设置档恒定，补偿本身仍照常下发。
   // 每次探针回报与换页都刷新，不留跨页残留。
   private probeOnBingCover: boolean = false;
+  private lastFullscreenVideoComp: boolean = false;
   // 键盘避让高度（EntryAbility 写；RESIZE 模式为 0，不重复扣减）。键盘弹起时底部
   // 内距必须换成它——setViewportInsets 是替换式，留着 dock 的值会把键盘 inset
   // 盖掉，页内固定底栏（评论输入条等）会跑到键盘后面被遮。
@@ -1105,7 +1106,12 @@ struct AuraShell {
       return;
     }
     const top = TOP_BAR_EXTENT_VP + topSafe;
-    const collapsing: boolean = this.isTopBarCollapsing();
+    // 100vh 视频流页（抖音 /s 与 /video/*）在 minTop=36 的未钉住档下，
+    // visualViewport 比 layout viewport 少 top-minTop=48dp，导致顶部黑条与
+    // 底部白条同时存在（实测 innerH=782 vs visualH=728.889）。下发 minTop=top
+    // 令两视口对齐（钉住档实测 innerH=visualH=782），配合 bottom=top 铺满物理底边。
+    const collapsing: boolean = this.isTopBarCollapsing() &&
+      !this.isFullscreenVideoCompensationPage(this.browserState.url);
     const immersive: boolean = this.hideStatusBarOnScroll;
     const minTop: number = collapsing ? (immersive ? 0 : topSafe) : top;
     this.executeBrowserCommand({
@@ -1942,6 +1948,15 @@ struct AuraShell {
           if (coverNow !== this.probeOnBingCover) {
             this.probeOnBingCover = coverNow;
             this.applyDockViewportInset();
+          }
+          // 进入/离开 100vh 视频流页时同步重发 minTop 与 bottom：
+          // 只在标志真翻转时发，避免同值重发导致页面瞬移。
+          const videoCompNow: boolean =
+            this.isFullscreenVideoCompensationPage(nextPageUrl);
+          if (videoCompNow !== this.lastFullscreenVideoComp) {
+            this.lastFullscreenVideoComp = videoCompNow;
+            this.applyDockViewportInset();
+            this.sendBrowserControls();
           }
           // 关掉重复主页标签后，等标签数真的回落再放开徽标：否则会先显示
           // 恢复后的「多一个」数量，再跳回实际数量。
