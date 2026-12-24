@@ -118,6 +118,9 @@ apply_inc "$REPO/patches/ohos-webui-template-js-fallback-159.patch" || exit 1
 # strings stay translated instead of showing raw $i18n{...} placeholders.
 # Different file from the fallback patch, so both stack cleanly.
 apply_inc "$REPO/patches/ohos-webui-template-partial-js-159.patch" || exit 1
+# OHOS fingers omit contact dimensions on accurate touchscreens: keep the
+# normal tap slop for FINGER while STYLUS keeps expanded slop (PR #16 semantics).
+apply_inc "$REPO/patches/ohos-finger-normal-tap-slop-159.patch" || exit 1
 echo "=== [2/4] incremental patches done ==="
 
 echo "=== [3/4] incremental engine build + stage (.so/paks) ==="

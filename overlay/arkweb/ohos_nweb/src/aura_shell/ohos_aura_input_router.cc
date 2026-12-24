@@ -36,21 +36,10 @@ constexpr base::TimeDelta kCrossSourceDuplicateEventWindow =
     base::Milliseconds(250);
 constexpr double kCrossSourcePointerSlop = 4.0;
 
-// OHOS input never reports a touch size, so every touch reaches Aura with
-// radius_x == radius_y == 0 and therefore touch_major == 0. Chromium treats a
-// zero touch major as a low-quality panel and expands the tap slop region:
-// gesture_detector.cc scales the squared slop by
-// kExpandSlopFactorForZeroTouchMajor (4, i.e. twice the distance) unless
-// HasNativeTouchMajor() is true, so the effective slop ends up roughly double
-// the configured value. A scroll therefore does not begin until the finger has
-// travelled that far -- the page sits still and then snaps to follow -- and
-// swipes shorter than that are classified as taps. Reporting a plausible
-// fingertip radius keeps has_native_touch_major true, so the detector uses the
-// configured slop. Only the "is it zero" distinction matters here -- the exact
-// value does not scale the slop, it just has to be non-zero and physically
-// sane.
-constexpr float kDefaultTouchRadiusDip = 10.0f;
-constexpr float kDefaultTouchForce = 1.0f;
+// OHOS contact dimensions are not available on this Aura path. Leave the
+// touch axes unknown; gesture_detector.cc keeps the normal tap slop for
+// OHOS fingers without a native touch major (see
+// patches/ohos-finger-normal-tap-slop-159.patch).
 
 bool MouseButtonsMatch(int action, int first, int second) {
   return first == second || (action == 1 && (first < 0 || second < 0));
@@ -472,9 +461,7 @@ void OhosAuraInputRouter::DispatchNativeTouchEvent(
   last_touch_timestamp_ = ToTouchTimestamp(event.timestamp_ns);
   auto touch_event = std::make_unique<ui::TouchEvent>(
       *event_type, location, root_location, last_touch_timestamp_,
-      ui::PointerDetails(ui::EventPointerType::kTouch, event.pointer_id,
-                         kDefaultTouchRadiusDip, kDefaultTouchRadiusDip,
-                         kDefaultTouchForce));
+      ui::PointerDetails(ui::EventPointerType::kTouch, event.pointer_id));
   if (!ui::OhosEventSource::PostEvent(std::move(touch_event),
                                       event.target_widget)) {
     WVLOG_W(
@@ -553,9 +540,7 @@ void OhosAuraInputRouter::DispatchPointerEvent(const std::string& event_json) {
     ui::UpdateOhosCursorScreenPoint(gfx::ToRoundedPoint(root_location));
     auto touch_event = std::make_unique<ui::TouchEvent>(
         *event_type, location, root_location, base::TimeTicks::Now(),
-        ui::PointerDetails(ui::EventPointerType::kTouch, pointer_id,
-                           kDefaultTouchRadiusDip, kDefaultTouchRadiusDip,
-                           kDefaultTouchForce));
+        ui::PointerDetails(ui::EventPointerType::kTouch, pointer_id));
     if (!ui::OhosEventSource::PostEvent(std::move(touch_event),
                                         target_widget)) {
       WVLOG_W(
