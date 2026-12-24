@@ -121,6 +121,9 @@ apply_inc "$REPO/patches/ohos-webui-template-partial-js-159.patch" || exit 1
 # OHOS fingers omit contact dimensions on accurate touchscreens: keep the
 # normal tap slop for FINGER while STYLUS keeps expanded slop (PR #16 semantics).
 apply_inc "$REPO/patches/ohos-finger-normal-tap-slop-159.patch" || exit 1
+# Align appearance-page GRIT <if> conditions with OHOS C++ guards so the Linux
+# GTK/Qt/Classic keys are not baked into the JS template on OHOS.
+apply_inc "$REPO/patches/ohos-settings-appearance-grit-159.patch" || exit 1
 echo "=== [2/4] incremental patches done ==="
 
 echo "=== [3/4] incremental engine build + stage (.so/paks) ==="
