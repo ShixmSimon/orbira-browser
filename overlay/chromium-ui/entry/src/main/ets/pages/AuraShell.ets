@@ -121,9 +121,6 @@ const CONTROLS_RATIO_EPS: number = 0.02;
 // 键盘避让区报的 bottomRect 比页面实际该留出的高度小一截，需要额外补偿。
 // 该常数为实测标定值；各站页面底部留白不同，个别站点仍可能差几 vp。
 const KEYBOARD_INSET_EXTRA_VP: number = 85;
-// 受控实验①：100vh 全屏视频页（抖音视频详情页）的顶栏补偿开关。
-// 判据取稳定的当前页 URL，不取会随探针跳变的 topBarPinnedForPage。
-const FULLSCREEN_VIDEO_INSET_EXPERIMENT: boolean = true;
 // 前进/后退的同色遮盖只在「落点是主页」时铺：那一次引擎会先画原生 NTP 磁贴，
 // 而壳层主页层要等 url 变成 newtab 才挂。网页↔网页交给引擎硬切——换页空档
 // 由引擎侧 gutter 色兜底，深色下与页面底色一致，观感等价硬切。
@@ -953,8 +950,7 @@ struct AuraShell {
     return pathname === '/' || pathname === '/search' || pathname === '/index.html';
   }
 
-  // 受控实验①：识别 100vh 全屏视频页（抖音视频详情页）。
-  // 只认视频详情路径，不认搜索页/首页，避免可滚页被误补偿产生底部白条。
+  // 识别 100vh 全屏视频流页：按稳定 URL 判定，不取会随探针跳变的钉住标志。
   private isFullscreenVideoCompensationPage(url: string): boolean {
     const lower: string = url.toLowerCase();
     const schemeAt: number = lower.indexOf('://');
@@ -990,18 +986,13 @@ struct AuraShell {
       end = hashAt;
     }
     const pathname: string = pathPart.substring(0, end);
-    // 抖音搜索结果页内嵌的全屏视频流（上下滑切视频）URL 停在 /s? 不变，
-    // 同样按 100vh 布局；与 /video/detail 一起恒定补偿，避免未钉住档 36 裁切。
     return pathname === '/s' || pathname === '/video/detail' ||
       pathname.startsWith('/video/');
   }
 
-  // 100vh 视频流页顶栏常显档位：minTop=top 令 visualH=innerH，消除 48dp 视口差；
-  // 底栏仍按用户设置走既有浮层/收起逻辑，只在「不隐藏」档补回 dockAlways。
-  // 只对这类页面生效，不改全局设置。
+  // 100vh 视频流页固定顶栏常显（minTop=top），使 visualH 与 innerH 对齐。
   private isFixedBarsVideoPage(): boolean {
-    return FULLSCREEN_VIDEO_INSET_EXPERIMENT &&
-      this.isFullscreenVideoCompensationPage(this.browserState.url);
+    return this.isFullscreenVideoCompensationPage(this.browserState.url);
   }
 
   // 钉住状态翻转 = 手动切了一次设置开关：browser controls、dock 交还、
@@ -1044,10 +1035,6 @@ struct AuraShell {
     // 只采信页面停在顶部时的读数：顶栏收起会改变 innerHeight，滚动停下时
     // 量到的文档余量偏小，会把知乎这类正常页面误判成「滚不动」。
     const pin: boolean = scrollable === 0 && scrollY === 0;
-    hilog.info(0x0000, 'AuraShell',
-      'PIN-PROBE scrollable=%{public}d scrollY=%{public}d pin=%{public}d pinned=%{public}d url=%{public}s',
-      scrollable, scrollY, pin ? 1 : 0, this.topBarPinnedForPage ? 1 : 0,
-      url.length > 160 ? url.substring(0, 160) : url);
     const samePage: boolean = url.length > 0 && url === this.topBarPinnedUrl;
     if (samePage && this.topBarPinnedForPage && !pin) {
       return;
@@ -1083,9 +1070,7 @@ struct AuraShell {
     if (this.homeStyle === 'chrome') {
       if (this.dockPosition === 'top') {
         const top = CHROME_DOCK_EXTENT_VP + topSafe;
-        // 与简约/经典分支同源：100vh 视频流页固定 minTop=top，
-        // 使 visualViewport 与 layout viewport 对齐，避免开「滚动隐藏地址栏」
-        // 落到 minTop=36 后产生 48dp 差与底部裁切。
+        // 100vh 视频流页固定 minTop=top，保持两个视口对齐。
         const collapsing: boolean = this.isTopBarCollapsing() &&
           !this.isFixedBarsVideoPage();
         // 同简约分支——「上滑时隐藏状态栏」关着时收起下限=topSafe，
@@ -1102,8 +1087,7 @@ struct AuraShell {
           animate: true
         });
       } else {
-        // 100vh 视频流页：固定 minTop=top=topSafe，使 visualViewport 与
-        // layout viewport 对齐（否则 minTop=0 会少 topSafe=36dp 并裁底部）。
+        // 100vh 视频流页固定 minTop=topSafe，避免少扣安全区裁掉底部。
         const bottomCollapsing: boolean = this.hideStatusBarOnScroll &&
           !this.isFixedBarsVideoPage();
         this.executeBrowserCommand({
@@ -1121,10 +1105,7 @@ struct AuraShell {
       return;
     }
     const top = TOP_BAR_EXTENT_VP + topSafe;
-    // 100vh 视频流页（抖音 /s 与 /video/*）在 minTop=36 的未钉住档下，
-    // visualViewport 比 layout viewport 少 top-minTop=48dp，导致顶部黑条与
-    // 底部白条同时存在（实测 innerH=782 vs visualH=728.889）。下发 minTop=top
-    // 令两视口对齐（钉住档实测 innerH=visualH=782），配合 bottom=top 铺满物理底边。
+    // 100vh 视频流页固定 minTop=top，使 visualViewport 与 layout viewport 对齐。
     const collapsing: boolean = this.isTopBarCollapsing() &&
       !this.isFixedBarsVideoPage();
     const immersive: boolean = this.hideStatusBarOnScroll;
@@ -1191,7 +1172,6 @@ struct AuraShell {
   }
 
   private lastTopPushSent: number = -1;
-  private lastDisplayDiagMs: number = 0;
 
   private topBarPushVp(): number {
     const topSafe = Number(AppStorage.get('auraTopSafeVp') ?? 0);
@@ -1227,11 +1207,8 @@ struct AuraShell {
     // 也把标志刷新到当前模式。
     this.topBarHiddenForInset = this.computeTopBarHiddenForInset();
     let bottom: number;
-    // 100vh 视频流页（抖音 /s 与 /video/*）：顶栏常显补偿 top，
-    // 「滚动时隐藏底部栏」关（dock 常驻）时再补回 dockAlways，修「不隐藏不抬高」。
-    // 隐藏档保持既有浮层设计，不改这一档的收起行为（待办 §2 遗留）。
-    // Chrome 底置档地址栏在底部、top=topSafe，补偿同样按「常驻 dock + topSafe」
-    // 或「隐藏档 topSafe」下发，使页面底边贴物理底边。键盘态在下方覆盖。
+    // 100vh 视频流页：顶栏常显补偿 top，dock 常驻时再补回 dockAlways；
+    // 隐藏档维持既有浮层行为。Chrome 底置档以 topSafe 为基准。
     const chromeBottomDock: boolean =
       this.homeStyle === 'chrome' && this.dockPosition === 'bottom';
     if (this.isFixedBarsVideoPage()) {
@@ -3039,29 +3016,6 @@ struct AuraShell {
     // 可滚动页面（知乎/搜狐/贴吧等）的几何一律保持 1.1.9。
     if (event.event === 'pageScrollSettled' || event.event === 'pageContinuation') {
       this.updatePageTopBarPin(event.url ?? '', event.scrollable ?? 1, event.scrollY ?? 0);
-      // 受控实验诊断：节流触发一次引擎只读几何探针，定量看补偿是否稳定。
-      const diagMs: number = Date.now();
-      if (diagMs - this.lastDisplayDiagMs >= 1200) {
-        this.lastDisplayDiagMs = diagMs;
-        const diagTabId: string = this.activeTabId();
-        if (diagTabId.length > 0) {
-          this.executeBrowserCommand({
-            command: 'getPageDisplayDiagnostics',
-            tabId: diagTabId,
-            requestId: 99001
-          });
-        }
-      }
-    }
-    if (event.event === 'pageDisplayDiagnostics') {
-      const m = event.displayMetrics ?? {};
-      hilog.info(0x0000, 'AuraShell',
-        'DISPLAY-DIAG status=%{public}s innerH=%{public}s scrollH=%{public}s visualH=%{public}s visualTop=%{public}s videoY=%{public}s videoH=%{public}s viewH=%{public}s',
-        event.diagnosticStatus ?? '-',
-        String(m['innerHeightCss'] ?? -1), String(m['rootScrollHeightCss'] ?? -1),
-        String(m['visualHeightCss'] ?? -1), String(m['visualOffsetTopCss'] ?? -1),
-        String(m['videoYCss'] ?? -1), String(m['videoHeightCss'] ?? -1),
-        String(m['viewHeightDip'] ?? -1));
     }
     // The page had first refusal on the back gesture and did not take it, so
     // the tab does what the gesture asked for: history back, close a child
