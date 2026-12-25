@@ -1,0 +1,37 @@
+diff --git a/components/components_chromium_strings.grd b/components/components_chromium_strings.grd
+index 154a930642..0f23209518 100644
+--- a/components/components_chromium_strings.grd
++++ b/components/components_chromium_strings.grd
+@@ -220,7 +220,7 @@
+         </message>
+       </if>
+       <!-- The ChromeOS version of this string is defined in //components/error_page_strings.grdp. -->
+-      <if expr="is_linux">
++      <if expr="is_linux and not is_ohos">
+         <message name="IDS_ERRORPAGES_SUGGESTION_PROXY_DISABLE_PLATFORM" desc="Linux instructions for disabling use of a proxy server.">
+           Go to
+           the Chromium menu &gt;
+@@ -232,6 +232,11 @@
+           and make sure your configuration is set to &quot;no proxy&quot; or &quot;direct.&quot;
+         </message>
+       </if>
++      <if expr="is_ohos">
++        <message name="IDS_ERRORPAGES_SUGGESTION_PROXY_DISABLE_PLATFORM" desc="OHOS instructions for disabling use of a proxy server.">
++          Check your proxy settings under Settings, Privacy and security, Proxy. Select No proxy or enable Bypass private addresses.
++        </message>
++      </if>
+       <if expr="is_win">
+         <message name="IDS_ERRORPAGES_SUGGESTION_PROXY_DISABLE_PLATFORM" desc="Windows instructions for disabling use of a proxy server.">
+           Go to
+diff --git a/components/strings/components_chromium_strings_zh-CN.xtb b/components/strings/components_chromium_strings_zh-CN.xtb
+index 694d4cfd55..d397d9070f 100644
+--- a/components/strings/components_chromium_strings_zh-CN.xtb
++++ b/components/strings/components_chromium_strings_zh-CN.xtb
+@@ -19,6 +19,7 @@
+ <translation id="6549378540556750549">Chromium 的诞生也离不开其他<ph name="BEGIN_LINK_OSS" />开源软件<ph name="END_LINK_OSS" />。</translation>
+ <translation id="6613594504749178791">您所做的更改会在下次重新启动 Chromium 时生效。</translation>
+ <translation id="691026815377248078">Chromium 需获得蓝牙使用权限才能继续配对。<ph name="IDS_BLUETOOTH_DEVICE_CHOOSER_AUTHORIZE_BLUETOOTH_LINK" /></translation>
++<translation id="7631147406769862009">请在「设置 &gt; 隐私和安全 &gt; 代理」中检查代理配置，选择「不使用代理」或开启「绕过私有地址」。</translation>
+ <translation id="7681937895330411637">Chromium 的诞生离不开 <ph name="BEGIN_LINK_CHROMIUM" />Chromium<ph name="END_LINK_CHROMIUM" /> 开源项目。</translation>
+ <translation id="7861509383340276692">前往 Chromium 菜单 &gt;“<ph name="SETTINGS_TITLE" />”&gt;“<ph name="ADVANCED_TITLE" />”部分，然后取消选中“<ph name="NO_PREFETCH_DESCRIPTION" />”。如果这无法解决该问题，我们建议您重新选中此选项，以便改善性能。</translation>
+ <translation id="8597726643333341451">您正在查看一个安全的 Chrome for Testing 网页</translation>
