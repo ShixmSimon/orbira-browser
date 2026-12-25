@@ -72,6 +72,27 @@ export function searchTemplateForSite(input: string): SiteTemplateResult {
   return { template: `https://${host}/search?q={searchTerms}`, exact: false };
 }
 
+// IP 字面量（路由器、内网设备）通常只有 HTTP 服务、没有公网证书；与 Chromium
+// omnibox 对 IP 地址的豁免一致，裸 IP 补 http:// 而不是 https://。
+function isIpLiteral(input: string): boolean {
+  const authority = input.split(/[/?#]/)[0];
+  if (authority.startsWith('[')) {
+    const close = authority.indexOf(']');
+    return close > 0 && !authority.substring(1, close).includes(']');
+  }
+  const host = authority.replace(/:\d+$/, '');
+  const parts = host.split('.');
+  if (parts.length !== 4) {
+    return false;
+  }
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part) || Number(part) > 255) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function normalizeAddress(value: string): string {
   const input = value.trim();
   if (input.length === 0) {
@@ -83,7 +104,7 @@ export function normalizeAddress(value: string): string {
   if (/\s/.test(input) || !input.includes('.')) {
     return searchUrlFor(input);
   }
-  return `https://${input}`;
+  return `${isIpLiteral(input) ? 'http' : 'https'}://${input}`;
 }
 
 // 搜索 URL 构造（默认搜索引擎模板 + 编码后的词）。地址栏联想的「搜索」行
