@@ -1,0 +1,35 @@
+diff --git a/chrome/browser/ui/ohos/aura_shell_runtime_bridge.cc b/chrome/browser/ui/ohos/aura_shell_runtime_bridge.cc
+index a34ca0134ca3..00938e56c0f7 100644
+--- a/chrome/browser/ui/ohos/aura_shell_runtime_bridge.cc
++++ b/chrome/browser/ui/ohos/aura_shell_runtime_bridge.cc
+@@ -121,6 +121,8 @@
+ #include "chrome/browser/ui/browser_live_tab_context.h"
+ #include "components/viz/common/frame_sinks/copy_output_result.h"
+ #include "base/strings/stringprintf.h"
++#include "components/security_state/content/content_utils.h"
++#include "components/security_state/core/security_state.h"
+ #include "components/web_distiller/content/browser/distillability_driver.h"
+ #include "components/web_distiller/content/browser/distillable_page_utils.h"
+ #include "components/web_distiller/core/url_constants.h"
+@@ -3664,6 +3666,8 @@
+   state.Set("loadProgress", 1.0);
+   state.Set("requestDesktopSite", false);
+   state.Set("zoomPercent", 100);
++  // security_state::SecurityLevel: 0=neutral, 3=secure, 5=dangerous, 6=warning.
++  state.Set("securityLevel", static_cast<int>(security_state::NONE));
+   state.Set("inReaderMode", false);
+   state.Set("readerModeAvailable", false);
+   state.Set("canInstallWebApp", false);
+@@ -3847,6 +3853,12 @@
+     state.Set("loadProgress", show_loading ? active->GetLoadProgress() : 1.0);
+     state.Set("requestDesktopSite", IsAuraShellRequestingDesktopSite(active));
+     state.Set("zoomPercent", ShellZoomPercent(active));
++    std::unique_ptr<security_state::VisibleSecurityState> visible_security =
++        security_state::GetCommittedSecurityState(active);
++    const security_state::SecurityLevel security_level =
++        visible_security ? security_state::GetSecurityLevel(*visible_security)
++                         : security_state::NONE;
++    state.Set("securityLevel", static_cast<int>(security_level));
+     state.Set("inReaderMode", IsInReaderMode(active));
+     state.Set("readerModeAvailable", IsReaderModeAvailable(active));
+     // Whether the shell's menu may offer installApp for this page: an

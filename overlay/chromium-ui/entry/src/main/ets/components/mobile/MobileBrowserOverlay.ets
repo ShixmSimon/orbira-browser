@@ -1575,6 +1575,20 @@ export struct MobileBrowserOverlay {
     this.getUIContext().getPromptAction().showToast({ message: '已加入书签', duration: 2000 });
   }
 
+  private isBookmarked(): boolean {
+    return this.browserState.bookmarked === true;
+  }
+
+  private removeBookmark(): void {
+    const url = this.browserState.url;
+    if (url.length === 0 || this.isNewTabUrl(url)) {
+      return;
+    }
+    this.issueCommand({ command: 'removeBookmarkByUrl', url: url });
+    this.menuCardVisible = false;
+    this.getUIContext().getPromptAction().showToast({ message: '已移除书签', duration: 2000 });
+  }
+
   private findMatches(): number {
     try {
       const data = JSON.parse(this.findResultJson) as FindResultSummary;
@@ -2087,7 +2101,7 @@ export struct MobileBrowserOverlay {
   @Builder
   private ChromeBarAddress() {
     Row({ space: 6 }) {
-      // 锁图标：点按打开"网站设置"（方案A），不再进入编辑态。
+      // 连接状态图标：点按打开网站设置。
       Button({ type: ButtonType.Normal, stateEffect: false }) {
         Row({ space: 6 }) {
           if (this.browserState.loading) {
@@ -2096,10 +2110,7 @@ export struct MobileBrowserOverlay {
               .height(15)
               .color($r('app.color.accent_primary'))
           } else {
-            Image($r('app.media.aura_lock'))
-              .width(15)
-              .height(15)
-              .fillColor($r('app.color.icon_secondary'))
+            this.ConnectionStatusIcon()
           }
         }
         .height(40)
@@ -2355,7 +2366,7 @@ export struct MobileBrowserOverlay {
       .border({ width: 0.5, color: $r('app.color.divider') })
     } else {
         Row({ space: 6 }) {
-          // 锁图标：点按打开"网站设置"（方案A），不再进入编辑态。
+          // 连接状态图标：点按打开网站设置。
           Button({ type: ButtonType.Normal, stateEffect: false }) {
             if (this.browserState.loading) {
               LoadingProgress()
@@ -2363,10 +2374,7 @@ export struct MobileBrowserOverlay {
                 .height(16)
                 .color($r('app.color.accent_primary'))
             } else {
-              Image($r('app.media.aura_lock'))
-                .width(15)
-                .height(15)
-                .fillColor($r('app.color.icon_secondary'))
+              this.ConnectionStatusIcon()
             }
           }
           .height(40)
@@ -2879,7 +2887,7 @@ export struct MobileBrowserOverlay {
       } else {
         // 地址栏不再放返回键（与底栏「返回」重复）。底栏保留 返回+前进。
         Row({ space: 6 }) {
-          // 锁图标：点按打开"网站设置"（方案A），不再进入编辑态。
+          // 连接状态图标：点按打开网站设置。
           Button({ type: ButtonType.Normal, stateEffect: false }) {
             if (this.browserState.loading) {
               LoadingProgress()
@@ -2887,10 +2895,7 @@ export struct MobileBrowserOverlay {
                 .height(16)
                 .color($r('app.color.accent_primary'))
             } else {
-              Image($r('app.media.aura_lock'))
-                .width(15)
-                .height(15)
-                .fillColor($r('app.color.icon_secondary'))
+              this.ConnectionStatusIcon()
             }
           }
           .height(40)
@@ -4089,14 +4094,19 @@ export struct MobileBrowserOverlay {
 
       this.MenuSeparator()
 
-      // 按页状态列表：加入书签 / 阅读模式（引擎可用时）/ 无痕开关。
+      // 按页状态列表：加入/移除书签 / 阅读模式（引擎可用时）/ 无痕开关。
       if (!this.isHomeSurface()) {
-        // 引擎的状态里没有"当前页是否已收藏"这项（native 有 bookmarked，
-        // 但 HAR 的 BrowserStateSnapshot 还没声明），所以这一项只做加入。
-        this.MenuItem($r('app.media.chromium_bookmark'), '加入书签', '',
+        this.MenuItem(this.isBookmarked() ?
+          $r('app.media.aura_bookmark_filled') : $r('app.media.aura_bookmark_add'),
+          this.isBookmarked() ? '已加入书签' : '加入书签',
+          this.isBookmarked() ? '移除' : '',
           (): void => {
             this.closeMenuCard();
-            this.toggleBookmark();
+            if (this.isBookmarked()) {
+              this.removeBookmark();
+            } else {
+              this.toggleBookmark();
+            }
           })
         if (this.browserState.readerModeAvailable === true) {
           this.MenuItem($r('app.media.aura_reader'), '阅读模式',
@@ -4140,19 +4150,22 @@ export struct MobileBrowserOverlay {
   @Builder
   private MenuHeader() {
     Row({ space: 10 }) {
-      Image($r('app.media.aura_lock'))
-        .width(18)
-        .height(18)
-        .fillColor(this.isConnectionSecure() ?
-          $r('app.color.text_primary') : $r('app.color.icon_secondary'))
-        .hitTestBehavior(HitTestMode.Default)
-        .accessibilityText('网站设置')
-        .onClick((): void => {
-          this.closeMenuCard();
-          this.openSiteSettings();
-        })
-      Text(this.isConnectionSecure() ?
-        `${this.menuDomainText()} · 连接安全` : `${this.menuDomainText()} · 不安全`)
+      Button({ type: ButtonType.Normal, stateEffect: false }) {
+        this.ConnectionStatusIcon()
+      }
+      .width(24)
+      .height(24)
+      .backgroundColor(Color.Transparent)
+      .hitTestBehavior(HitTestMode.Default)
+      .accessibilityText('网站设置')
+      .onClick((): void => {
+        this.closeMenuCard();
+        this.openSiteSettings();
+      })
+      Text(this.isConnectionDangerous() ?
+        `${this.menuDomainText()} · 连接存在风险` :
+        (this.isConnectionSecure() ?
+          `${this.menuDomainText()} · 连接安全` : `${this.menuDomainText()} · 不安全`))
         .fontSize(13)
         .fontColor($r('app.color.text_secondary'))
         .maxLines(1)
@@ -4187,8 +4200,47 @@ export struct MobileBrowserOverlay {
       .margin({ left: 18, right: 0 })
   }
 
+  // 引擎安全等级：3=安全、5=危险、6=不安全、0=中性。
+  private securityLevel(): number {
+    const level: number | undefined = this.browserState.securityLevel;
+    if (level !== undefined && level >= 0) {
+      return level;
+    }
+    return this.browserState.url.startsWith('https://') ? 3 : 6;
+  }
+
   private isConnectionSecure(): boolean {
-    return this.browserState.url.startsWith('https://');
+    return this.securityLevel() === 3;
+  }
+
+  private isConnectionDangerous(): boolean {
+    return this.securityLevel() === 5;
+  }
+
+  private isConnectionWarning(): boolean {
+    const level: number = this.securityLevel();
+    return level === 6 || level === 5;
+  }
+
+  @Builder
+  private ConnectionStatusIcon(): void {
+    if (this.isConnectionWarning()) {
+      Image($r('app.media.aura_warning'))
+        .width(15)
+        .height(15)
+        .fillColor(this.isConnectionDangerous() ?
+          $r('app.color.danger') : $r('app.color.icon_secondary'))
+    } else if (this.isConnectionSecure()) {
+      Image($r('app.media.aura_lock'))
+        .width(15)
+        .height(15)
+        .fillColor($r('app.color.icon_secondary'))
+    } else {
+      Image($r('app.media.aura_info'))
+        .width(15)
+        .height(15)
+        .fillColor($r('app.color.icon_secondary'))
+    }
   }
 
   private isHomeSurface(): boolean {

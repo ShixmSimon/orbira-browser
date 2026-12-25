@@ -152,6 +152,11 @@ export interface BrowserStateSnapshot {
   requestDesktopSite?: boolean;
   // Page zoom of the current tab, as a percentage; 100 is normal.
   zoomPercent?: number;
+  // Chromium security_state::SecurityLevel of the active page: 0 neutral,
+  // 3 SECURE, 5 DANGEROUS (certificate/interstitial), 6 WARNING (HTTP/weak TLS).
+  securityLevel?: number;
+  // Whether the active page's URL is already in the bookmark model.
+  bookmarked?: boolean;
   // Whether the current tab is showing a distilled page.
   inReaderMode?: boolean;
   // Whether the distiller thinks the current page is an article. Drives

@@ -138,6 +138,12 @@ elif [[ "${SKIP_VULKAN_GATE_CHECK:-0}" == "1" ]]; then
 else
   die "libweb_engine.so lacks the 'ohos-disable-vulkan' gate; the settings toggle would be a no-op"
 fi
+# Reject a stale engine that does not report securityLevel in browser state.
+if grep -aq 'securityLevel' "$engine_so"; then
+  echo "  browser state securityLevel present"
+else
+  die "libweb_engine.so lacks 'securityLevel'; rebuild with ohos-security-level-159.patch"
+fi
 [[ -s "${project}/engine/src/main/resources/rawfile/chromium/v8_context_snapshot.bin" ]] \
   || die "missing v8_context_snapshot.bin (known 159 startup crash)"
 echo "  staged v8_context_snapshot.bin"

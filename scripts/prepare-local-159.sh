@@ -353,6 +353,8 @@ apply_inc "$repo_root/patches/ohos-finger-normal-tap-slop-159.patch"
 apply_inc "$repo_root/patches/ohos-settings-appearance-grit-159.patch"
 # Give OHOS a placeholder-free proxy hint on the network error page.
 apply_inc "$repo_root/patches/ohos-errorpage-proxy-hint-159.patch"
+# Report Chromium's security_state::SecurityLevel in the browser state snapshot.
+apply_inc "$repo_root/patches/ohos-security-level-159.patch"
 echo "[7/9] incremental patches done"
 
 if [[ -f "$stage/scripts/setup-adblock-rust.sh" ]]; then
