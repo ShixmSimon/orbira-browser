@@ -299,7 +299,7 @@ struct WebPreferences {
   [EnableIf=is_android]
   int32 text_size_contrast_factor;
 
-  [EnableIf=is_android]
+  [EnableIf=is_android|is_ohos]
   bool force_enable_zoom;
 
   [EnableIf=is_android]

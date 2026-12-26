@@ -266,11 +266,11 @@ struct BLINK_COMMON_EXPORT WebPreferences {
 
 #if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_OHOS)
   float font_scale_factor = 1.0f;
+  bool force_enable_zoom = false;
 #endif
 #if BUILDFLAG(IS_ANDROID)
   int font_weight_adjustment = 0;
   int text_size_contrast_factor = 0;
-  bool force_enable_zoom = false;
   bool enable_touchpad_overscroll_history_navigation = true;
   GURL default_video_poster_url;
   bool support_deprecated_target_density_dpi = false;

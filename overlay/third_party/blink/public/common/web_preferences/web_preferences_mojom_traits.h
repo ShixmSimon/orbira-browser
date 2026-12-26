@@ -565,6 +565,10 @@ struct BLINK_COMMON_EXPORT StructTraits<blink::mojom::WebPreferencesDataView,
   static float font_scale_factor(const blink::web_pref::WebPreferences& r) {
     return r.font_scale_factor;
   }
+
+  static bool force_enable_zoom(const blink::web_pref::WebPreferences& r) {
+    return r.force_enable_zoom;
+  }
 #endif
 
 #if BUILDFLAG(IS_ANDROID)
@@ -575,10 +579,6 @@ struct BLINK_COMMON_EXPORT StructTraits<blink::mojom::WebPreferencesDataView,
   static int text_size_contrast_factor(
       const blink::web_pref::WebPreferences& r) {
     return r.text_size_contrast_factor;
-  }
-
-  static bool force_enable_zoom(const blink::web_pref::WebPreferences& r) {
-    return r.force_enable_zoom;
   }
 
   static const GURL& default_video_poster_url(
