@@ -186,6 +186,8 @@ struct AuraShell {
   // 放进 AppStorage 是为了让顶栏组件也读到同一个有效状态。
   @StorageLink('auraTopBarPinnedForPage') @Watch('onPageTopBarPinChanged') topBarPinnedForPage: boolean = false;
   private topBarPinnedUrl: string = '';
+  // 键盘弹起期间顶栏临时常显，与页面钉住/手动关开关同档；收起即恢复。
+  @StorageLink('auraKeyboardPinned') keyboardPinned: boolean = false;
   // 地址栏编辑态（MobileBrowserOverlay 同步）：编辑时控件被钉住，上滑兜底让位。
   @StorageLink('auraAddressEditing') addressEditing: boolean = false;
   // “滚动时隐藏底部栏”（dock）：默认开（两栏跟手同收）；关掉后 dock 常驻，
@@ -381,6 +383,7 @@ struct AuraShell {
   aboutToAppear(): void {
     // 按页顶栏常显档是会话内的临时状态，冷启动一律从「未钉住」起。
     AppStorage.setOrCreate('auraTopBarPinnedForPage', false);
+    AppStorage.setOrCreate('auraKeyboardPinned', false);
     this.startKnockShare();
     this.useSystemDownloadDirectory();
     this.readCrashReport();
@@ -911,7 +914,7 @@ struct AuraShell {
   // 几何、内距、触摸驱动一律读这里，不允许直接读 hideTopBarOnScroll，
   // 否则就会出现「引擎以为常显、外壳仍按可收起」的混合态。
   private isTopBarCollapsing(): boolean {
-    return this.hideTopBarOnScroll && !this.topBarPinnedForPage;
+    return this.hideTopBarOnScroll && !this.topBarPinnedForPage && !this.keyboardPinned;
   }
 
   // 只对必应自家域名的首页/结果页返回 true（host 为 bing.com 或 *.bing.com，
@@ -1168,6 +1171,12 @@ struct AuraShell {
 
   // 键盘避让高度变化：弹起/收起都要重发底部内距（弹起换成键盘高，收起回到 dock）。
   private onKeyboardVpChanged(): void {
+    const pinned: boolean = Number(AppStorage.get('auraKeyboardVp') ?? 0) > 0;
+    if (pinned !== this.keyboardPinned) {
+      this.keyboardPinned = pinned;
+      this.onHideTopBarPrefChanged();
+      return;
+    }
     this.applyDockViewportInset();
   }
 

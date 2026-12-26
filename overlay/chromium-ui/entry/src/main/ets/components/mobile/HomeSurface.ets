@@ -1332,7 +1332,27 @@ export struct HomeSurface {
       this.maybeMigrate();
       // 首次运行且首页文件夹为空：种入谷歌/必应/百度/GitHub 四个默认书签。
       this.maybeSeedDefaultBookmarks();
+      this.maybeMigrateGoogleToNcr();
       return;
+    }
+  }
+
+  // 首页已有谷歌书签补 /ncr；改完 URL 不再命中，天然幂等。
+  private maybeMigrateGoogleToNcr(): void {
+    for (const node of this.fullNodes) {
+      if (node.type !== 'url') {
+        continue;
+      }
+      const url: string = (node.url ?? '').trim().replace(/\/+$/, '');
+      if (url !== 'https://www.google.com' && url !== 'http://www.google.com') {
+        continue;
+      }
+      this.onCommand({
+        command: 'updateBookmark',
+        id: node.id,
+        url: 'https://www.google.com/ncr',
+        requestId: this.nextSeq()
+      });
     }
   }
 
@@ -1352,7 +1372,7 @@ export struct HomeSurface {
       }
     }
     const defaults: HomeSeedSite[] = [
-      { title: '谷歌', url: 'https://www.google.com' },
+      { title: '谷歌', url: 'https://www.google.com/ncr' },
       { title: '必应', url: 'https://www.bing.com' },
       { title: '百度', url: 'https://www.baidu.com' },
       { title: 'GitHub', url: 'https://github.com' }

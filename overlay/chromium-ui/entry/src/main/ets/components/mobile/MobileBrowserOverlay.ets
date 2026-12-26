@@ -396,6 +396,8 @@ export struct MobileBrowserOverlay {
   // 该页被判为「滚不动」时 AuraShell 置位：与手动关掉上面的开关同一档，
   // 顶栏比例下限、dock 取值都必须跟着切，否则顶栏与页面各用一套基准。
   @StorageLink('auraTopBarPinnedForPage') topBarPinnedForPage: boolean = false;
+  // 键盘弹起期间顶栏临时常显，判据与 AuraShell 一致。
+  @StorageProp('auraKeyboardPinned') keyboardPinned: boolean = false;
   // 「地址栏常驻 + 收起 dock」组合：引擎比例被锁死，dock 改由 AuraShell 的
   // 触摸观察层驱动（1 = 全显）。见 AuraShell.onDockObserverTouch。
   @StorageLink('auraTouchDockRatio') touchDockRatio: number = 1;
@@ -1633,7 +1635,7 @@ export struct MobileBrowserOverlay {
   }
 
   private isTopBarCollapsing(): boolean {
-    return this.hideTopBarOnScroll && !this.topBarPinnedForPage;
+    return this.hideTopBarOnScroll && !this.topBarPinnedForPage && !this.keyboardPinned;
   }
 
   private topBarRatioFloor(): number {
