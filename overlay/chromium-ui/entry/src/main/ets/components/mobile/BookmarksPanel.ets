@@ -1449,7 +1449,7 @@ export struct BookmarksPanel {
     this.moreItems.length = 0;
     this.moreItems.push(
       {
-        icon: $r('app.media.aura_bookmark'),
+        icon: $r('app.media.aura_bookmark_add'),
         label: '添加书签',
         action: (): void => {
           this.openForm('addBookmark');
