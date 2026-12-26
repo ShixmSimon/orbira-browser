@@ -2194,7 +2194,7 @@ export struct SettingsPanel {
     Column() {
       // 同「深色模式」页——挂 Scroll + Spring 回弹（档位不足一屏也有反馈）。
       Scroll(this.zoomScroller) {
-        Column() {
+        Column({ space: 12 }) {
           Text('整页一起放大或缩小，对所有网页生效。')
             .fontSize(13)
             .fontColor($r('app.color.text_secondary'))
@@ -2235,6 +2235,37 @@ export struct SettingsPanel {
                 .fontColor($r('app.color.text_secondary'))
             }
             .width('100%')
+          }
+          .width('100%')
+          .padding(16)
+          .borderRadius(16)
+          .backgroundColor($r('app.color.card_background'))
+
+          Column({ space: 8 }) {
+            Row() {
+              Text('缩放预览')
+                .fontSize(13)
+                .fontColor($r('app.color.text_secondary'))
+              Blank()
+              Text('100% 为基准')
+                .fontSize(12)
+                .fontColor($r('app.color.text_secondary'))
+            }
+            .width('100%')
+
+            Divider()
+              .color($r('app.color.divider'))
+
+            Text('网页缩放预览')
+              .fontSize(16 * this.textScalePercent / 100)
+              .fontColor($r('app.color.text_primary'))
+              .fontWeight(FontWeight.Medium)
+              .width('100%')
+
+            Text('这是一段示例文字，用来查看实际字体大小。12345 English')
+              .fontSize(14 * this.textScalePercent / 100)
+              .fontColor($r('app.color.text_secondary'))
+              .width('100%')
           }
           .width('100%')
           .padding(16)
