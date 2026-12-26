@@ -1,3 +1,21 @@
+diff --git a/chrome/common/pref_names.h b/chrome/common/pref_names.h
+index 20ec5468369d..c91458644f7c 100644
+--- a/chrome/common/pref_names.h
++++ b/chrome/common/pref_names.h
+@@ -939,10 +939,13 @@
+ inline constexpr char kAccessibilityFontWeightAdjustment[] =
+     "settings.a11y.font_weight_adjustment";
+ 
++#endif
++
+ // The user requested that Chrome try to override sites that disable zoom.
+ inline constexpr char kAccessibilityForceEnableZoom[] =
+     "webkit.webprefs.force_enable_zoom";
+ 
++#if BUILDFLAG(IS_ANDROID)
+ inline constexpr char kAccessibilityTextSizeContrastFactor[] =
+     "settings.a11y.text_size_contrast_factor";
+ 
 diff --git a/chrome/browser/chrome_content_browser_client.cc b/chrome/browser/chrome_content_browser_client.cc
 index e1b226719394..e5a8d834882f 100644
 --- a/chrome/browser/chrome_content_browser_client.cc
