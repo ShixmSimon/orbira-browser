@@ -1,0 +1,32 @@
+diff --git a/chrome/browser/chrome_content_browser_client.cc b/chrome/browser/chrome_content_browser_client.cc
+index e1b226719394..e5a8d834882f 100644
+--- a/chrome/browser/chrome_content_browser_client.cc
++++ b/chrome/browser/chrome_content_browser_client.cc
+@@ -1693,6 +1693,9 @@
+ #if BUILDFLAG(IS_ANDROID)
+   registry->RegisterBooleanPref(prefs::kWebXRImmersiveArEnabled, true);
+ #endif
++#if BUILDFLAG(IS_OHOS)
++  registry->RegisterBooleanPref(prefs::kAccessibilityForceEnableZoom, true);
++#endif
+   registry->RegisterBooleanPref(prefs::kPromptOnMultipleMatchingCertificates,
+                                 false);
+   registry->RegisterBooleanPref(prefs::kCorsNonWildcardRequestHeadersSupport,
+@@ -5020,13 +5023,15 @@
+       prefs->GetDouble(browser_ui::prefs::kWebKitFontScaleFactor));
+   web_prefs->text_size_contrast_factor =
+       prefs->GetInteger(prefs::kAccessibilityTextSizeContrastFactor);
+-  web_prefs->force_enable_zoom =
+-      prefs->GetBoolean(prefs::kAccessibilityForceEnableZoom);
+   web_prefs->font_weight_adjustment =
+       prefs->GetInteger(prefs::kAccessibilityFontWeightAdjustment);
+   web_prefs->enable_touchpad_overscroll_history_navigation = prefs->GetBoolean(
+       prefs::kAccessibilityTouchpadOverscrollHistoryNavigation);
+ #endif
++#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_OHOS)
++  web_prefs->force_enable_zoom =
++      prefs->GetBoolean(prefs::kAccessibilityForceEnableZoom);
++#endif
+   web_prefs->force_dark_mode_enabled =
+       prefs->GetBoolean(prefs::kWebKitForceDarkModeEnabled);
+ 

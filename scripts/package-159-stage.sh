@@ -144,6 +144,12 @@ if grep -aq 'securityLevel' "$engine_so"; then
 else
   die "libweb_engine.so lacks 'securityLevel'; rebuild with ohos-security-level-159.patch"
 fi
+# Reject a stale engine that does not expose forceEnableZoom in shell prefs.
+if grep -aq 'forceEnableZoom' "$engine_so"; then
+  echo "  shell pref forceEnableZoom present"
+else
+  die "libweb_engine.so lacks 'forceEnableZoom'; rebuild with ohos-force-enable-zoom-159.patch"
+fi
 [[ -s "${project}/engine/src/main/resources/rawfile/chromium/v8_context_snapshot.bin" ]] \
   || die "missing v8_context_snapshot.bin (known 159 startup crash)"
 echo "  staged v8_context_snapshot.bin"

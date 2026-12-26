@@ -120,7 +120,7 @@ export interface SearchEngine {
 // The preferences a shell may read and write. Anything else is ignored.
 export type ShellPrefKey =
   'blockThirdPartyCookies' | 'doNotTrack' | 'safeBrowsing' | 'preloadPages' |
-  'popupsBlocked' | 'javascriptEnabled' | 'textScale' | 'autofillAddresses' |
+  'popupsBlocked' | 'javascriptEnabled' | 'textScale' | 'forceEnableZoom' | 'autofillAddresses' |
   'autofillCards' | 'downloadAskWhereToSave' |
   // HarmonyOS's Password Vault fills and saves; Chromium keeps a silent copy.
   'passwordVault' |

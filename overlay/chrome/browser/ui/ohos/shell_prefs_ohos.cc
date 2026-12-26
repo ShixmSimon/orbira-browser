@@ -92,6 +92,7 @@ constexpr BoolPref kBoolPrefs[] = {
     // Blink's auto dark mode, the same pref Android's "darken websites"
     // drives. PrefWatcher already observes it, so open tabs repaint at once.
     {"forceDarkWebContents", prefs::kWebKitForceDarkModeEnabled},
+    {"forceEnableZoom", prefs::kAccessibilityForceEnableZoom},
 };
 
 // --- Settings that need translating. --------------------------------------

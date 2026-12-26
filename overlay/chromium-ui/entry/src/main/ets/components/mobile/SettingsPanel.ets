@@ -305,6 +305,7 @@ export struct SettingsPanel {
   // 「用户手动偏离」，导致深色主题下开关默认显示打开。
   @StorageLink('auraForceDarkOverride') forceDarkOverride: string = 'follow';
   @State private textScalePercent: number = 100;
+  @State private forceEnableZoom: boolean = true;
   @StorageLink('auraHideStatusBarOnScroll') hideStatusBarOnScroll: boolean = false;
   @StorageLink('auraHideTopBarOnScroll') hideTopBarOnScroll: boolean = true;
   @StorageLink('auraHideDockOnScroll') hideDockOnScroll: boolean = true;
@@ -468,6 +469,8 @@ export struct SettingsPanel {
       values.forEach((item: ShellPrefValue): void => {
         if (item.key === 'textScale' && typeof item.value === 'number') {
           this.textScalePercent = item.value;
+        } else if (item.key === 'forceEnableZoom') {
+          this.forceEnableZoom = item.value === true;
         }
       });
     } catch (error) {
@@ -754,6 +757,10 @@ export struct SettingsPanel {
       if (this.forceDarkActive() === value) {
         return;
       }
+    } else if (key === 'forceEnableZoom') {
+      if (this.forceEnableZoom === value) {
+        return;
+      }
     } else if (this.prefValue(key) === value) {
       return;
     }
@@ -783,6 +790,9 @@ export struct SettingsPanel {
           this.isDarkScheme() ? 'dark' : 'light');
       }
       return;
+    }
+    if (key === 'forceEnableZoom') {
+      this.forceEnableZoom = value;
     }
     this.onCommand({ command: 'setPref', key: key, value: value });
   }
@@ -2189,41 +2199,69 @@ export struct SettingsPanel {
             .fontSize(13)
             .fontColor($r('app.color.text_secondary'))
             .width('100%')
-            .margin({ top: 4, bottom: 12 })
+            .margin({ top: 4 })
 
-          Column() {
-            ForEach([50, 75, 80, 90, 100, 125, 150, 175, 200], (scale: number) => {
-              Row() {
-                Text(`${scale}%`)
-                  .fontSize(16)
-                  .fontColor(scale === this.textScalePercent ?
-                    $r('app.color.accent_primary') : $r('app.color.text_primary'))
-                  .fontWeight(scale === this.textScalePercent ? FontWeight.Medium : FontWeight.Regular)
-                Blank()
-                if (scale === this.textScalePercent) {
-                  Text('✓')
-                    .fontSize(16)
-                    .fontColor($r('app.color.accent_primary'))
-                }
-              }
+          Column({ space: 12 }) {
+            Row() {
+              Text('缩放比例')
+                .fontSize(16)
+                .fontColor($r('app.color.text_primary'))
+              Blank()
+              Text(`${this.textScalePercent}%`)
+                .fontSize(16)
+                .fontColor($r('app.color.accent_primary'))
+                .fontWeight(FontWeight.Medium)
+            }
+            .width('100%')
+
+            Slider({ value: this.textScalePercent, min: 50, max: 200, step: 5 })
               .width('100%')
-              .constraintSize({ minHeight: 56 })
-              .padding({ left: 16, right: 16 })
-              .onClick(() => {
-                this.setPrefNumber('textScale', scale);
+              .selectedColor($r('app.color.accent_primary'))
+              .onChange((value: number, mode: SliderChangeMode): void => {
+                this.textScalePercent = Math.round(value / 5) * 5;
+                // 拖动中只更新显示，松手才下发，避免逐帧重排。
+                if (mode === SliderChangeMode.End || mode === SliderChangeMode.Click) {
+                  this.setPrefNumber('textScale', Math.round(value / 5) * 5);
+                }
               })
-              if (scale !== 200) {
-                Divider()
-                  .color($r('app.color.divider'))
-                  .margin({ left: 16 })
-              }
-            }, (scale: number): string => scale.toString())
+
+            Row() {
+              Text('50%')
+                .fontSize(12)
+                .fontColor($r('app.color.text_secondary'))
+              Blank()
+              Text('200%')
+                .fontSize(12)
+                .fontColor($r('app.color.text_secondary'))
+            }
+            .width('100%')
           }
           .width('100%')
-          .padding({ top: 2, bottom: 2 })
+          .padding(16)
           .borderRadius(16)
           .backgroundColor($r('app.color.card_background'))
-          .clip(true)
+
+          Row({ space: 12 }) {
+            Column({ space: 2 }) {
+              Text('强制启用缩放')
+                .fontSize(16)
+                .fontColor($r('app.color.text_primary'))
+              Text('允许放大禁用缩放的网页')
+                .fontSize(12)
+                .fontColor($r('app.color.text_secondary'))
+            }
+            .alignItems(HorizontalAlign.Start)
+            .layoutWeight(1)
+            Toggle({ type: ToggleType.Switch, isOn: this.forceEnableZoom })
+              .onChange((isOn: boolean): void => {
+                this.setPref('forceEnableZoom', isOn);
+              })
+          }
+          .width('100%')
+          .constraintSize({ minHeight: 56 })
+          .padding({ left: 16, right: 16 })
+          .borderRadius(16)
+          .backgroundColor($r('app.color.card_background'))
         }
         .width('100%')
         // 同 HomeStyleView —— 内缩放滚动内容上，别压在外层（会丢顶部渐变模糊）。
