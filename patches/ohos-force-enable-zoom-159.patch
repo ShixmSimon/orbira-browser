@@ -29,6 +29,22 @@ index fa28d24..b6e4884 100644
  #endif
    web_prefs->force_dark_mode_enabled =
        prefs->GetBoolean(prefs::kWebKitForceDarkModeEnabled);
+diff --git a/chrome/browser/ui/prefs/pref_watcher.cc b/chrome/browser/ui/prefs/pref_watcher.cc
+index 27243c7..2519016 100644
+--- a/chrome/browser/ui/prefs/pref_watcher.cc
++++ b/chrome/browser/ui/prefs/pref_watcher.cc
+@@ -70,7 +70,11 @@ const char* const kWebPrefsToObserve[] = {
+ #if BUILDFLAG(IS_ANDROID)
+     browser_ui::prefs::kWebKitFontScaleFactor,
+     prefs::kAccessibilityTextSizeContrastFactor,
++#endif
++#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_OHOS)
+     prefs::kAccessibilityForceEnableZoom,
++#endif
++#if BUILDFLAG(IS_ANDROID)
+     prefs::kAccessibilityFontWeightAdjustment,
+     prefs::kAccessibilityTouchpadOverscrollHistoryNavigation,
+     prefs::kWebKitPasswordEchoEnabledPhysical,
 diff --git a/chrome/common/pref_names.h b/chrome/common/pref_names.h
 index 971c2f0..8f7b5ce 100644
 --- a/chrome/common/pref_names.h
@@ -47,6 +63,29 @@ index 971c2f0..8f7b5ce 100644
  inline constexpr char kAccessibilityTextSizeContrastFactor[] =
      "settings.a11y.text_size_contrast_factor";
  
+diff --git a/content/browser/web_contents/web_contents_impl.cc b/content/browser/web_contents/web_contents_impl.cc
+index ab12eda..6e8f862 100644
+--- a/content/browser/web_contents/web_contents_impl.cc
++++ b/content/browser/web_contents/web_contents_impl.cc
+@@ -4317,7 +4317,7 @@ void WebContentsImpl::OnWebPreferencesChanged() {
+   updating_web_preferences_ = true;
+   SetWebPreferences(ComputeWebPreferences(GetPrimaryMainFrame()));
+ 
+-#if BUILDFLAG(IS_ANDROID)
++#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_OHOS)
+   const bool force_enable_zoom_changed =
+       (force_enable_zoom_ != web_preferences_->force_enable_zoom);
+   force_enable_zoom_ = web_preferences_->force_enable_zoom;
+@@ -4345,7 +4345,8 @@ void WebContentsImpl::OnWebPreferencesChanged() {
+               enable_touchpad_overscroll_history_navigation_);
+     }
+   }
+-#endif
++#endif  // BUILDFLAG(IS_ANDROID)
++#endif  // BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_OHOS)
+ 
+   // Update inner WebContents.
+   for (WebContents* inner : GetInnerWebContents()) {
 diff --git a/third_party/blink/common/web_preferences/web_preferences_mojom_traits.cc b/third_party/blink/common/web_preferences/web_preferences_mojom_traits.cc
 index 734faf8..1d42ee4 100644
 --- a/third_party/blink/common/web_preferences/web_preferences_mojom_traits.cc
