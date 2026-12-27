@@ -1,8 +1,39 @@
+diff --git a/chrome/browser/chrome_content_browser_client.cc b/chrome/browser/chrome_content_browser_client.cc
+index fa28d24..b6e4884 100644
+--- a/chrome/browser/chrome_content_browser_client.cc
++++ b/chrome/browser/chrome_content_browser_client.cc
+@@ -1692,6 +1692,9 @@ void ChromeContentBrowserClient::RegisterProfilePrefs(
+       prefs::kSuppressDifferentOriginSubframeJSDialogs, true);
+ #if BUILDFLAG(IS_ANDROID)
+   registry->RegisterBooleanPref(prefs::kWebXRImmersiveArEnabled, true);
++#endif
++#if BUILDFLAG(IS_OHOS)
++  registry->RegisterBooleanPref(prefs::kAccessibilityForceEnableZoom, true);
+ #endif
+   registry->RegisterBooleanPref(prefs::kPromptOnMultipleMatchingCertificates,
+                                 false);
+@@ -5020,12 +5023,14 @@ void ChromeContentBrowserClient::OverrideWebPreferences(
+       prefs->GetDouble(browser_ui::prefs::kWebKitFontScaleFactor));
+   web_prefs->text_size_contrast_factor =
+       prefs->GetInteger(prefs::kAccessibilityTextSizeContrastFactor);
+-  web_prefs->force_enable_zoom =
+-      prefs->GetBoolean(prefs::kAccessibilityForceEnableZoom);
+   web_prefs->font_weight_adjustment =
+       prefs->GetInteger(prefs::kAccessibilityFontWeightAdjustment);
+   web_prefs->enable_touchpad_overscroll_history_navigation = prefs->GetBoolean(
+       prefs::kAccessibilityTouchpadOverscrollHistoryNavigation);
++#endif
++#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_OHOS)
++  web_prefs->force_enable_zoom =
++      prefs->GetBoolean(prefs::kAccessibilityForceEnableZoom);
+ #endif
+   web_prefs->force_dark_mode_enabled =
+       prefs->GetBoolean(prefs::kWebKitForceDarkModeEnabled);
 diff --git a/chrome/common/pref_names.h b/chrome/common/pref_names.h
-index 20ec5468369d..c91458644f7c 100644
+index 971c2f0..8f7b5ce 100644
 --- a/chrome/common/pref_names.h
 +++ b/chrome/common/pref_names.h
-@@ -939,10 +939,13 @@
+@@ -939,10 +939,13 @@ inline constexpr char kFullscreenAllowed[] = "fullscreen.allowed";
  inline constexpr char kAccessibilityFontWeightAdjustment[] =
      "settings.a11y.font_weight_adjustment";
  
@@ -16,79 +47,71 @@ index 20ec5468369d..c91458644f7c 100644
  inline constexpr char kAccessibilityTextSizeContrastFactor[] =
      "settings.a11y.text_size_contrast_factor";
  
-diff --git a/chrome/browser/chrome_content_browser_client.cc b/chrome/browser/chrome_content_browser_client.cc
-index e1b226719394..e5a8d834882f 100644
---- a/chrome/browser/chrome_content_browser_client.cc
-+++ b/chrome/browser/chrome_content_browser_client.cc
-@@ -1693,6 +1693,9 @@
+diff --git a/third_party/blink/common/web_preferences/web_preferences_mojom_traits.cc b/third_party/blink/common/web_preferences/web_preferences_mojom_traits.cc
+index 734faf8..1d42ee4 100644
+--- a/third_party/blink/common/web_preferences/web_preferences_mojom_traits.cc
++++ b/third_party/blink/common/web_preferences/web_preferences_mojom_traits.cc
+@@ -167,11 +167,11 @@ bool StructTraits<blink::mojom::WebPreferencesDataView,
+   out->text_size_adjust_enabled = data.text_size_adjust_enabled();
+ #if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_OHOS)
+   out->font_scale_factor = data.font_scale_factor();
++  out->force_enable_zoom = data.force_enable_zoom();
+ #endif
  #if BUILDFLAG(IS_ANDROID)
-   registry->RegisterBooleanPref(prefs::kWebXRImmersiveArEnabled, true);
- #endif
-+#if BUILDFLAG(IS_OHOS)
-+  registry->RegisterBooleanPref(prefs::kAccessibilityForceEnableZoom, true);
-+#endif
-   registry->RegisterBooleanPref(prefs::kPromptOnMultipleMatchingCertificates,
-                                 false);
-   registry->RegisterBooleanPref(prefs::kCorsNonWildcardRequestHeadersSupport,
-@@ -5020,13 +5023,15 @@
-       prefs->GetDouble(browser_ui::prefs::kWebKitFontScaleFactor));
-   web_prefs->text_size_contrast_factor =
-       prefs->GetInteger(prefs::kAccessibilityTextSizeContrastFactor);
--  web_prefs->force_enable_zoom =
--      prefs->GetBoolean(prefs::kAccessibilityForceEnableZoom);
-   web_prefs->font_weight_adjustment =
-       prefs->GetInteger(prefs::kAccessibilityFontWeightAdjustment);
-   web_prefs->enable_touchpad_overscroll_history_navigation = prefs->GetBoolean(
-       prefs::kAccessibilityTouchpadOverscrollHistoryNavigation);
- #endif
-+#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_OHOS)
-+  web_prefs->force_enable_zoom =
-+      prefs->GetBoolean(prefs::kAccessibilityForceEnableZoom);
-+#endif
-   web_prefs->force_dark_mode_enabled =
-       prefs->GetBoolean(prefs::kWebKitForceDarkModeEnabled);
- 
+   out->font_weight_adjustment = data.font_weight_adjustment();
+   out->text_size_contrast_factor = data.text_size_contrast_factor();
+-  out->force_enable_zoom = data.force_enable_zoom();
+   out->support_deprecated_target_density_dpi =
+       data.support_deprecated_target_density_dpi();
+   out->wide_viewport_quirk = data.wide_viewport_quirk();
 diff --git a/third_party/blink/public/common/web_preferences/web_preferences.h b/third_party/blink/public/common/web_preferences/web_preferences.h
-index cffecd75570b..7e3abf4ff43f 100644
+index ea12ffa..c731612 100644
 --- a/third_party/blink/public/common/web_preferences/web_preferences.h
 +++ b/third_party/blink/public/common/web_preferences/web_preferences.h
-@@ -271,7 +271,11 @@
+@@ -269,11 +269,11 @@ struct BLINK_COMMON_EXPORT WebPreferences {
+ 
+ #if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_OHOS)
    float font_scale_factor = 1.0f;
++  bool force_enable_zoom = false;
+ #endif
+ #if BUILDFLAG(IS_ANDROID)
    int font_weight_adjustment = 0;
    int text_size_contrast_factor = 0;
-+#endif
-+#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_OHOS)
-   bool force_enable_zoom = false;
-+#endif
-+#if BUILDFLAG(IS_ANDROID)
+-  bool force_enable_zoom = false;
    bool enable_touchpad_overscroll_history_navigation = true;
    GURL default_video_poster_url;
    bool support_deprecated_target_density_dpi = false;
 diff --git a/third_party/blink/public/common/web_preferences/web_preferences_mojom_traits.h b/third_party/blink/public/common/web_preferences/web_preferences_mojom_traits.h
-index c5551ed2e460..6c414ff96a12 100644
+index ddbe176..92cbc6a 100644
 --- a/third_party/blink/public/common/web_preferences/web_preferences_mojom_traits.h
 +++ b/third_party/blink/public/common/web_preferences/web_preferences_mojom_traits.h
-@@ -573,10 +573,15 @@
+@@ -564,6 +564,10 @@ struct BLINK_COMMON_EXPORT StructTraits<blink::mojom::WebPreferencesDataView,
+   static float font_scale_factor(const blink::web_pref::WebPreferences& r) {
+     return r.font_scale_factor;
+   }
++
++  static bool force_enable_zoom(const blink::web_pref::WebPreferences& r) {
++    return r.force_enable_zoom;
++  }
+ #endif
+ 
+ #if BUILDFLAG(IS_ANDROID)
+@@ -575,10 +579,6 @@ struct BLINK_COMMON_EXPORT StructTraits<blink::mojom::WebPreferencesDataView,
        const blink::web_pref::WebPreferences& r) {
      return r.text_size_contrast_factor;
    }
-+#endif
+-
+-  static bool force_enable_zoom(const blink::web_pref::WebPreferences& r) {
+-    return r.force_enable_zoom;
+-  }
+ #endif
  
-+#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_OHOS)
-   static bool force_enable_zoom(const blink::web_pref::WebPreferences& r) {
-     return r.force_enable_zoom;
-   }
-+#endif
-+
-+#if BUILDFLAG(IS_ANDROID)
- 
-   static const GURL& default_video_poster_url(
-       const blink::web_pref::WebPreferences& r) {
+ #if BUILDFLAG(IS_ANDROID)
 diff --git a/third_party/blink/public/mojom/webpreferences/web_preferences.mojom b/third_party/blink/public/mojom/webpreferences/web_preferences.mojom
-index f63cf8168c7f..8557ef951b65 100644
+index 2ad7856..e94beaa 100644
 --- a/third_party/blink/public/mojom/webpreferences/web_preferences.mojom
 +++ b/third_party/blink/public/mojom/webpreferences/web_preferences.mojom
-@@ -299,7 +299,7 @@
+@@ -299,7 +299,7 @@ struct WebPreferences {
    [EnableIf=is_android]
    int32 text_size_contrast_factor;
  
@@ -98,20 +121,18 @@ index f63cf8168c7f..8557ef951b65 100644
  
    [EnableIf=is_android]
 diff --git a/third_party/blink/renderer/core/exported/web_view_impl.cc b/third_party/blink/renderer/core/exported/web_view_impl.cc
-index a0b4a135e111..2c3b613e21fc 100644
+index 1c2c98a..f3fd44e 100644
 --- a/third_party/blink/renderer/core/exported/web_view_impl.cc
 +++ b/third_party/blink/renderer/core/exported/web_view_impl.cc
-@@ -1868,6 +1868,9 @@
-       WebURL(KURL(prefs.web_app_custom_manifest_url)));
-   settings->SetIsInitialProfile(prefs.is_initial_profile);
+@@ -1870,6 +1870,7 @@ void WebView::ApplyWebPreferences(const web_pref::WebPreferences& prefs,
  
-+#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_OHOS)
+ #if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_OHOS)
+   settings->SetAccessibilityFontScaleFactor(prefs.font_scale_factor);
 +  web_view_impl->SetIgnoreViewportTagScaleLimits(prefs.force_enable_zoom);
-+#endif
+ #endif
  #if BUILDFLAG(IS_ANDROID)
    settings->SetAllowCustomScrollbarInMainFrame(false);
- 
-@@ -1880,7 +1883,6 @@
+@@ -1882,7 +1883,6 @@ void WebView::ApplyWebPreferences(const web_pref::WebPreferences& prefs,
    settings->SetAccessibilityFontWeightAdjustment(prefs.font_weight_adjustment);
    settings->SetAccessibilityTextSizeContrastFactor(
        prefs.text_size_contrast_factor);
