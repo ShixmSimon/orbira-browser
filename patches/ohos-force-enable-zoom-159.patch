@@ -48,3 +48,74 @@ index e1b226719394..e5a8d834882f 100644
    web_prefs->force_dark_mode_enabled =
        prefs->GetBoolean(prefs::kWebKitForceDarkModeEnabled);
  
+diff --git a/third_party/blink/public/common/web_preferences/web_preferences.h b/third_party/blink/public/common/web_preferences/web_preferences.h
+index cffecd75570b..7e3abf4ff43f 100644
+--- a/third_party/blink/public/common/web_preferences/web_preferences.h
++++ b/third_party/blink/public/common/web_preferences/web_preferences.h
+@@ -271,7 +271,11 @@
+   float font_scale_factor = 1.0f;
+   int font_weight_adjustment = 0;
+   int text_size_contrast_factor = 0;
++#endif
++#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_OHOS)
+   bool force_enable_zoom = false;
++#endif
++#if BUILDFLAG(IS_ANDROID)
+   bool enable_touchpad_overscroll_history_navigation = true;
+   GURL default_video_poster_url;
+   bool support_deprecated_target_density_dpi = false;
+diff --git a/third_party/blink/public/common/web_preferences/web_preferences_mojom_traits.h b/third_party/blink/public/common/web_preferences/web_preferences_mojom_traits.h
+index c5551ed2e460..6c414ff96a12 100644
+--- a/third_party/blink/public/common/web_preferences/web_preferences_mojom_traits.h
++++ b/third_party/blink/public/common/web_preferences/web_preferences_mojom_traits.h
+@@ -573,10 +573,15 @@
+       const blink::web_pref::WebPreferences& r) {
+     return r.text_size_contrast_factor;
+   }
++#endif
+ 
++#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_OHOS)
+   static bool force_enable_zoom(const blink::web_pref::WebPreferences& r) {
+     return r.force_enable_zoom;
+   }
++#endif
++
++#if BUILDFLAG(IS_ANDROID)
+ 
+   static const GURL& default_video_poster_url(
+       const blink::web_pref::WebPreferences& r) {
+diff --git a/third_party/blink/public/mojom/webpreferences/web_preferences.mojom b/third_party/blink/public/mojom/webpreferences/web_preferences.mojom
+index f63cf8168c7f..8557ef951b65 100644
+--- a/third_party/blink/public/mojom/webpreferences/web_preferences.mojom
++++ b/third_party/blink/public/mojom/webpreferences/web_preferences.mojom
+@@ -299,7 +299,7 @@
+   [EnableIf=is_android]
+   int32 text_size_contrast_factor;
+ 
+-  [EnableIf=is_android]
++  [EnableIf=is_android|is_ohos]
+   bool force_enable_zoom;
+ 
+   [EnableIf=is_android]
+diff --git a/third_party/blink/renderer/core/exported/web_view_impl.cc b/third_party/blink/renderer/core/exported/web_view_impl.cc
+index a0b4a135e111..2c3b613e21fc 100644
+--- a/third_party/blink/renderer/core/exported/web_view_impl.cc
++++ b/third_party/blink/renderer/core/exported/web_view_impl.cc
+@@ -1868,6 +1868,9 @@
+       WebURL(KURL(prefs.web_app_custom_manifest_url)));
+   settings->SetIsInitialProfile(prefs.is_initial_profile);
+ 
++#if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_OHOS)
++  web_view_impl->SetIgnoreViewportTagScaleLimits(prefs.force_enable_zoom);
++#endif
+ #if BUILDFLAG(IS_ANDROID)
+   settings->SetAllowCustomScrollbarInMainFrame(false);
+ 
+@@ -1880,7 +1883,6 @@
+   settings->SetAccessibilityFontWeightAdjustment(prefs.font_weight_adjustment);
+   settings->SetAccessibilityTextSizeContrastFactor(
+       prefs.text_size_contrast_factor);
+-  web_view_impl->SetIgnoreViewportTagScaleLimits(prefs.force_enable_zoom);
+   settings->SetDefaultVideoPosterURL(
+       WebString::FromAscii(prefs.default_video_poster_url.spec()));
+   settings->SetSupportDeprecatedTargetDensityDPI(
