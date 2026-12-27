@@ -305,7 +305,7 @@ export struct SettingsPanel {
   // 「用户手动偏离」，导致深色主题下开关默认显示打开。
   @StorageLink('auraForceDarkOverride') forceDarkOverride: string = 'follow';
   @State private textScalePercent: number = 100;
-  @State private forceEnableZoom: boolean = true;
+  @State private forceEnableZoom: boolean = false;
   @StorageLink('auraHideStatusBarOnScroll') hideStatusBarOnScroll: boolean = false;
   @StorageLink('auraHideTopBarOnScroll') hideTopBarOnScroll: boolean = true;
   @StorageLink('auraHideDockOnScroll') hideDockOnScroll: boolean = true;

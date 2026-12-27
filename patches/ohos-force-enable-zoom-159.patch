@@ -8,7 +8,7 @@ index fa28d24..b6e4884 100644
    registry->RegisterBooleanPref(prefs::kWebXRImmersiveArEnabled, true);
 +#endif
 +#if BUILDFLAG(IS_OHOS)
-+  registry->RegisterBooleanPref(prefs::kAccessibilityForceEnableZoom, true);
++  registry->RegisterBooleanPref(prefs::kAccessibilityForceEnableZoom, false);
  #endif
    registry->RegisterBooleanPref(prefs::kPromptOnMultipleMatchingCertificates,
                                  false);
