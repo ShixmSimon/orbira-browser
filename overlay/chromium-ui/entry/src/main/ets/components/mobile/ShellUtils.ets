@@ -72,8 +72,7 @@ export function searchTemplateForSite(input: string): SiteTemplateResult {
   return { template: `https://${host}/search?q={searchTerms}`, exact: false };
 }
 
-// IP 字面量（路由器、内网设备）通常只有 HTTP 服务、没有公网证书；与 Chromium
-// omnibox 对 IP 地址的豁免一致，裸 IP 补 http:// 而不是 https://。
+// IP 字面量（路由器、内网设备）通常只有 HTTP 服务、没有公网证书，裸 IP 补 http://。
 function isIpLiteral(input: string): boolean {
   const authority = input.split(/[/?#]/)[0];
   if (authority.startsWith('[')) {
@@ -101,7 +100,7 @@ export function normalizeAddress(value: string): string {
   if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(input)) {
     return input;
   }
-  if (/\s/.test(input) || !input.includes('.')) {
+  if (/\s/.test(input) || (!input.includes('.') && !isIpLiteral(input))) {
     return searchUrlFor(input);
   }
   return `${isIpLiteral(input) ? 'http' : 'https'}://${input}`;

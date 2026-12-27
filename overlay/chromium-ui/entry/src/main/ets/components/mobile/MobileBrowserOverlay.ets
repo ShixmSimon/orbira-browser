@@ -372,7 +372,7 @@ export struct MobileBrowserOverlay {
   // 0..1, from the engine: how much of the top bar the page is showing.
   // 1 keeps both bars in place; 0 has scrolled both fully away. Applied
   // straight from the storage link so one engine update is one render pass.
-  @StorageLink('auraBrowserControlsRatio') controlsRatioRaw: number = 1;
+  @StorageLink('auraBrowserControlsRatio') @Watch('onControlsRatioChanged') controlsRatioRaw: number = 1;
   // “滚动时隐藏底部栏”（设置-外观）：默认开；关掉后 dock 常驻不随滚动收起。
   @StorageLink('auraHideDockOnScroll') hideDockOnScroll: boolean = true;
   // 「上滑时隐藏状态栏」（设置-外观）：关着时顶栏收起后网页停在状态栏底
@@ -2239,7 +2239,14 @@ export struct MobileBrowserOverlay {
 
   // 取消地址编辑（顶栏/底栏共用）：收起联想、清键盘回收定时器；若刚才提交过
   // 导航（回弹在途）则延迟交还控件，否则立即交还——两边行为必须一致。
-  private cancelAddressEdit(): void {
+  private onControlsRatioChanged(): void {
+    // 编辑态顶栏随上滑收起时先摘掉光标/选区，避免输入法光标层漏在状态栏下沿。
+    if (this.editingAddress && this.controlsRatioRaw < 0.995) {
+      this.cancelAddressEdit(false);
+    }
+  }
+
+  private cancelAddressEdit(rebound: boolean = true): void {
     this.clearKeyboardRecoveryTimers();
     this.hideAddressSuggest();
     // 先把输入框从编辑态摘出来（收起选区/光标），再关面板 —— 选区还在时第一次
@@ -2256,6 +2263,9 @@ export struct MobileBrowserOverlay {
     try {
       inputMethod.getController().hideTextInput().catch((): void => {});
     } catch (error) {
+    }
+    if (!rebound) {
+      return;
     }
     if (navigating) {
       this.restoreControlsSoon();
@@ -4164,10 +4174,12 @@ export struct MobileBrowserOverlay {
         this.closeMenuCard();
         this.openSiteSettings();
       })
-      Text(this.isConnectionDangerous() ?
-        `${this.menuDomainText()} · 连接存在风险` :
-        (this.isConnectionSecure() ?
-          `${this.menuDomainText()} · 连接安全` : `${this.menuDomainText()} · 不安全`))
+      Text(this.isConnectionNeutral() ?
+        `${this.menuDomainText()} · 中性` :
+        (this.isConnectionDangerous() ?
+          `${this.menuDomainText()} · 连接存在风险` :
+          (this.isConnectionSecure() ?
+            `${this.menuDomainText()} · 连接安全` : `${this.menuDomainText()} · 不安全`)))
         .fontSize(13)
         .fontColor($r('app.color.text_secondary'))
         .maxLines(1)
@@ -4202,13 +4214,16 @@ export struct MobileBrowserOverlay {
       .margin({ left: 18, right: 0 })
   }
 
-  // 引擎安全等级：3=安全、5=危险、6=不安全、0=中性。
   private securityLevel(): number {
     const level: number | undefined = this.browserState.securityLevel;
     if (level !== undefined && level >= 0) {
       return level;
     }
     return this.browserState.url.startsWith('https://') ? 3 : 6;
+  }
+
+  private isConnectionNeutral(): boolean {
+    return this.securityLevel() === 0;
   }
 
   private isConnectionSecure(): boolean {
