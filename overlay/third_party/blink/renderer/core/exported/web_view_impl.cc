@@ -1835,12 +1835,12 @@ void WebView::ApplyWebPreferences(const web_pref::WebPreferences& prefs,
 #endif
 #if BUILDFLAG(IS_ANDROID) || BUILDFLAG(IS_OHOS)
   settings->SetAccessibilityFontScaleFactor(prefs.font_scale_factor);
+  web_view_impl->SetIgnoreViewportTagScaleLimits(prefs.force_enable_zoom);
 #endif
 #if BUILDFLAG(IS_ANDROID)
   settings->SetAccessibilityFontWeightAdjustment(prefs.font_weight_adjustment);
   settings->SetAccessibilityTextSizeContrastFactor(
       prefs.text_size_contrast_factor);
-  web_view_impl->SetIgnoreViewportTagScaleLimits(prefs.force_enable_zoom);
   settings->SetDefaultVideoPosterURL(
       WebString::FromAscii(prefs.default_video_poster_url.spec()));
   settings->SetSupportDeprecatedTargetDensityDPI(
