@@ -176,6 +176,7 @@ struct AuraShell {
   // and the page fills the screen (the 外观 toggle). Hysteresis keeps
   // the system bar from flapping at the collapse boundary.
   @StorageLink('auraBrowserControlsRatio') @Watch('onControlsRatioMoved') scrolledRatio: number = 1;
+  private lastControlsDiagMs: number = 0;
   @StorageLink('auraHideStatusBarOnScroll') @Watch('onHideStatusBarPrefChanged') hideStatusBarOnScroll: boolean = false;
   // 滚动时隐藏地址栏（设置-外观）：默认开；关掉时 minTop 抬到顶栏全高，
   // 顶栏常显、不随滚动收起（引擎把 ratio 锁在 1）。
@@ -791,6 +792,17 @@ struct AuraShell {
     // dock 会在页面恢复滚动后卡在收起位（见 onSwipeControlsTouch）。
     if (this.swipeDockTaken && !this.swipeDockDriving) {
       this.releaseSwipeDock();
+    }
+    const now: number = Date.now();
+    if (now - this.lastControlsDiagMs >= 60) {
+      this.lastControlsDiagMs = now;
+      hilog.info(0x0000, 'AuraShell', '[CtrlDiag] shell',
+        `r=${this.scrolledRatio.toFixed(3)} ` +
+        `collapsing=${this.isTopBarCollapsing() ? 1 : 0} ` +
+        `pin=${this.keyboardPinned ? 1 : 0} ` +
+        `dockTaken=${this.swipeDockTaken ? 1 : 0} ` +
+        `touchDock=${Number(AppStorage.get('auraTouchDockRatio') ?? 1).toFixed(3)} ` +
+        `hiddenForInset=${this.topBarHiddenForInset ? 1 : 0}`);
     }
   }
 

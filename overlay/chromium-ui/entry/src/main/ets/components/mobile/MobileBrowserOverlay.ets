@@ -5,6 +5,7 @@ import { hdsEffect, hdsMaterial, HdsTabs, HdsTabsFloatingStyle } from '@kit.UIDe
 import { inputMethod } from '@kit.IMEKit';
 import { http } from '@kit.NetworkKit';
 import { curves, promptAction } from '@kit.ArkUI';
+import { hilog } from '@kit.PerformanceAnalysisKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import router from '@ohos.router';
 import display from '@ohos.display';
@@ -374,6 +375,7 @@ export struct MobileBrowserOverlay {
   // straight from the storage link so one engine update is one render pass.
   @StorageLink('auraBrowserControlsRatio') @Watch('onControlsRatioChanged') controlsRatioRaw: number = 1;
   private prevControlsRatio: number = 1;
+  private lastControlsDiagMs: number = 0;
   // “滚动时隐藏底部栏”（设置-外观）：默认开；关掉后 dock 常驻不随滚动收起。
   @StorageLink('auraHideDockOnScroll') hideDockOnScroll: boolean = true;
   // 「上滑时隐藏状态栏」（设置-外观）：关着时顶栏收起后网页停在状态栏底
@@ -2249,6 +2251,24 @@ export struct MobileBrowserOverlay {
     if (this.editingAddress && shrinking && ratio < 0.995) {
       this.cancelAddressEdit();
     }
+    this.logControlsDiag('ratio');
+  }
+
+  private logControlsDiag(tag: string): void {
+    const now: number = Date.now();
+    if (now - this.lastControlsDiagMs < 60) {
+      return;
+    }
+    this.lastControlsDiagMs = now;
+    hilog.info(0x0000, 'AuraShell', '[CtrlDiag] %{public}s',
+      `${tag} r=${this.controlsRatioRaw.toFixed(3)} ` +
+      `hide=${this.topBarHideProgress().toFixed(3)} ` +
+      `reserve=${this.topBarReserveVp().toFixed(1)} ` +
+      `track=${this.topBarTrack().toFixed(3)} ` +
+      `floor=${this.topBarRatioFloor().toFixed(3)} ` +
+      `edit=${this.editingAddress ? 1 : 0} ` +
+      `pin=${this.keyboardPinned ? 1 : 0} ` +
+      `home=${this.isHomeSurface() ? 1 : 0}`);
   }
 
   private cancelAddressEdit(): void {
