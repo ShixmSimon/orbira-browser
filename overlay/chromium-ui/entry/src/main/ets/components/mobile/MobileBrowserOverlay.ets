@@ -5,7 +5,6 @@ import { hdsEffect, hdsMaterial, HdsTabs, HdsTabsFloatingStyle } from '@kit.UIDe
 import { inputMethod } from '@kit.IMEKit';
 import { http } from '@kit.NetworkKit';
 import { curves, promptAction } from '@kit.ArkUI';
-import { hilog } from '@kit.PerformanceAnalysisKit';
 import { fileIo as fs } from '@kit.CoreFileKit';
 import router from '@ohos.router';
 import display from '@ohos.display';
@@ -375,7 +374,6 @@ export struct MobileBrowserOverlay {
   // straight from the storage link so one engine update is one render pass.
   @StorageLink('auraBrowserControlsRatio') @Watch('onControlsRatioChanged') controlsRatioRaw: number = 1;
   private prevControlsRatio: number = 1;
-  private lastControlsDiagMs: number = 0;
   // “滚动时隐藏底部栏”（设置-外观）：默认开；关掉后 dock 常驻不随滚动收起。
   @StorageLink('auraHideDockOnScroll') hideDockOnScroll: boolean = true;
   // 「上滑时隐藏状态栏」（设置-外观）：关着时顶栏收起后网页停在状态栏底
@@ -2251,36 +2249,6 @@ export struct MobileBrowserOverlay {
     if (this.editingAddress && shrinking && ratio < 0.995) {
       this.cancelAddressEdit();
     }
-    this.logControlsDiag('ratio');
-  }
-
-  private logControlsDiag(tag: string): void {
-    const now: number = Date.now();
-    if (now - this.lastControlsDiagMs < 60) {
-      return;
-    }
-    this.lastControlsDiagMs = now;
-    hilog.info(0x0000, 'AuraShell', '[CtrlDiag] %{public}s',
-      `${tag} r=${this.controlsRatioRaw.toFixed(3)} ` +
-      `hide=${this.topBarHideProgress().toFixed(3)} ` +
-      `reserve=${this.topBarReserveVp().toFixed(1)} ` +
-      `track=${this.topBarTrack().toFixed(3)} ` +
-      `floor=${this.topBarRatioFloor().toFixed(3)} ` +
-      `edit=${this.editingAddress ? 1 : 0} ` +
-      `pin=${this.keyboardPinned ? 1 : 0} ` +
-      `home=${this.isHomeSurface() ? 1 : 0} ` +
-      `fs=${this.pageFullscreen ? 1 : 0} ` +
-      `hi=${this.homeIntent ? 1 : 0} ` +
-      `hec=${this.engineHomeCover ? 1 : 0} ` +
-      `hex=${this.homeExitHold ? 1 : 0} ` +
-      `hs=${this.homeStyle} dp=${this.dockPosition} ` +
-      `menu=${this.menuVisible ? 1 : 0} ` +
-      `safe=${this.topSafeVp.toFixed(1)}`);
-  }
-
-  private renderDiag(): Visibility {
-    this.logControlsDiag('build');
-    return Visibility.Visible;
   }
 
   private cancelAddressEdit(): void {
@@ -2475,7 +2443,6 @@ export struct MobileBrowserOverlay {
       if (!this.isHomeSurface() && !this.pageFullscreen &&
         this.topBarReserveVp() > 0.5 && this.topBarHideProgress() < 0.95) {
         Column()
-          .id('aura_top_reserve')
           .width('100%')
           .height(this.topBarReserveVp())
           .backgroundColor($r('app.color.surface_primary'))
@@ -2675,7 +2642,6 @@ export struct MobileBrowserOverlay {
     })
     .responseRegion(this.buildChromeTouchRegions())
     .hitTestBehavior(this.resolveChromeHitTestMode())
-    .visibility(this.renderDiag())
   }
 
   private buildChromeTouchRegions(): Array<Rectangle> {
@@ -2856,7 +2822,6 @@ export struct MobileBrowserOverlay {
         Row() {
           this.TopBarContent()
         }
-        .id('aura_top_address_capsule')
         .layoutWeight(1)
         .height(40)
         .borderRadius(20)

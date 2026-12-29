@@ -176,7 +176,6 @@ struct AuraShell {
   // and the page fills the screen (the 外观 toggle). Hysteresis keeps
   // the system bar from flapping at the collapse boundary.
   @StorageLink('auraBrowserControlsRatio') @Watch('onControlsRatioMoved') scrolledRatio: number = 1;
-  private lastControlsDiagMs: number = 0;
   @StorageLink('auraHideStatusBarOnScroll') @Watch('onHideStatusBarPrefChanged') hideStatusBarOnScroll: boolean = false;
   // 滚动时隐藏地址栏（设置-外观）：默认开；关掉时 minTop 抬到顶栏全高，
   // 顶栏常显、不随滚动收起（引擎把 ratio 锁在 1）。
@@ -789,25 +788,10 @@ struct AuraShell {
     this.updateStatusBarForScroll(this.scrolledRatio);
     this.syncDockInsetForControlsMove();
     // 引擎开始产比例 = 页面真的在滚 → 把 dock 交还引擎驱动，否则触摸收起的
-    // dock 会在页面恢复滚动后卡在收起位（见 onSwipeControlsTouch）。
-    // 引擎产比例 = 页面真的在滚：无论触摸驱动位是否归零都要交还 dock，
-    // 否则快速反向/侧滑返回时 swipeDockDriving 卡住会让触摸值一直压着比例。
+    // dock 会在页面恢复滚动后卡在收起位（见 onSwipeControlsTouch）；
+    // 无论触摸驱动位是否归零都要交还，避免快速反向手势时它残留卡住。
     if (this.swipeDockTaken) {
       this.releaseSwipeDock();
-    }
-    const now: number = Date.now();
-    if (now - this.lastControlsDiagMs >= 60) {
-      this.lastControlsDiagMs = now;
-      hilog.info(0x0000, 'AuraShell', '[CtrlDiag] shell %{public}s',
-        `r=${this.scrolledRatio.toFixed(3)} ` +
-        `collapsing=${this.isTopBarCollapsing() ? 1 : 0} ` +
-        `pin=${this.keyboardPinned ? 1 : 0} ` +
-        `dockTaken=${this.swipeDockTaken ? 1 : 0} ` +
-        `dockDriving=${this.swipeDockDriving ? 1 : 0} ` +
-        `touchDock=${Number(AppStorage.get('auraTouchDockRatio') ?? 1).toFixed(3)} ` +
-        `hiddenForInset=${this.topBarHiddenForInset ? 1 : 0} ` +
-        `fs=${this.pageFullscreen ? 1 : 0} ` +
-        `homeIntent=${this.homeReturnCover ? 1 : 0}`);
     }
   }
 
@@ -1662,7 +1646,6 @@ struct AuraShell {
       return;
     }
     this.pageFullscreen = on;
-    hilog.info(0x0000, 'AuraShell', '[CtrlDiag] pageFullscreen %{public}d', on ? 1 : 0);
     AppStorage.setOrCreate('auraPageFullscreen', on);
     this.applyFullscreenSystemBars(on);
     this.applyDockViewportInset();
@@ -2042,7 +2025,8 @@ struct AuraShell {
             // 引擎不会自己放回来（新标签页没有可滚动内容）—— 见方法注释。
             this.restoreTopControlsForHome();
           } else if (pageChanged && this.sawControlsRatio &&
-            this.lastControlsRatio < 0.95 && !isNewTabUrl(nextPageUrl)) {
+            this.lastControlsRatio < 0.95 && !this.pageFullscreen &&
+            !isNewTabUrl(nextPageUrl)) {
             // 换页/历史返回落到网页时引擎也可能把控件留在收起态（ratio 停在
             // 下限、只发 showing on new view），顶栏和 dock 一起不回来。
             this.restoreTopControlsForHome();
