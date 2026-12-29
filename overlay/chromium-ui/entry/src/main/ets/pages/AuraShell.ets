@@ -790,7 +790,9 @@ struct AuraShell {
     this.syncDockInsetForControlsMove();
     // 引擎开始产比例 = 页面真的在滚 → 把 dock 交还引擎驱动，否则触摸收起的
     // dock 会在页面恢复滚动后卡在收起位（见 onSwipeControlsTouch）。
-    if (this.swipeDockTaken && !this.swipeDockDriving) {
+    // 引擎产比例 = 页面真的在滚：无论触摸驱动位是否归零都要交还 dock，
+    // 否则快速反向/侧滑返回时 swipeDockDriving 卡住会让触摸值一直压着比例。
+    if (this.swipeDockTaken) {
       this.releaseSwipeDock();
     }
     const now: number = Date.now();
