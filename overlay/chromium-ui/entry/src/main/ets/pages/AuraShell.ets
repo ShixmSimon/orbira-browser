@@ -358,6 +358,8 @@ struct AuraShell {
   private imeHideTimers: number[] = [];
   // 回主页后补发「控件全展开」的延时定时器（见 restoreTopControlsForHome）。
   private homeControlsTimer: number = -1;
+  // 导航恢复控件时外壳补间进行中：期间忽略引擎上升的 ratio，避免打断补间。
+  private controlsRestoreAnimating: boolean = false;
   // 引擎原生新标签页落地的**标题**（中文包是「新建标签页」）。导航失败时引擎
   // 画面上停着它、而 state.url 报的是失败的待定地址，只能靠标题认人
   // （见 isNewTabPage）。
@@ -1127,12 +1129,11 @@ struct AuraShell {
     });
   }
 
-  // 进入主页时把顶栏强制展开。
-  // 根因（用户实测「偶尔通过后退回到主页时，主页不显示工具栏」）：从网页后退
-  // 回 chrome://newtab 时，引擎的 browser controls 可能仍停在收起态
-  // （ratio 0）；而新标签页没有可滚动内容，引擎不会自己把它放回来 —— 顶栏与
-  // dock 就一直停在收起位置。这里在 url 落到新标签页的那一帧显式要求 shown，
-  // 并把外壳的 ratio 复位（顶栏位移 + 状态栏恢复都挂在它上面）。
+  // 导航落定后把顶栏展开。
+  // 根因（用户实测「偶尔通过后退回到主页时，主页不显示工具栏」；侧滑返回网页
+  // 同理）：引擎可能只发 showing on new view、把 controls 留在收起下限，
+  // 不会自己把 ratio 放回来 —— 顶栏与 dock 就一直停在收起位置。这里显式要求
+  // shown，并由外壳把 ratio 补间到 1（顶栏位移 + 状态栏恢复都挂在它上面）。
   private restoreTopControlsForHome(): void {
     this.executeBrowserCommand({
       command: 'setBrowserControlsState',
@@ -1140,15 +1141,18 @@ struct AuraShell {
       animate: true
     });
     this.lastControlsRatio = 1;
-    AppStorage.setOrCreate('auraBrowserControlsRatio', 1);
-    // chrome 风格的 dock 位移挂触摸键，主页回归一并复位，避免上次在
-    // 网页里上滑隐藏后回到主页 dock 不回来。
-    AppStorage.setOrCreate('auraChromeBottomRatio', 1);
+    this.controlsRestoreAnimating = true;
+    animateTo({ duration: 220, curve: Curve.FastOutSlowIn }, (): void => {
+      AppStorage.setOrCreate('auraBrowserControlsRatio', 1);
+      // chrome 风格的 dock 位移挂触摸键，一并补间复位，避免停在收起位。
+      AppStorage.setOrCreate('auraChromeBottomRatio', 1);
+    });
     if (this.homeControlsTimer !== -1) {
       clearTimeout(this.homeControlsTimer);
     }
     this.homeControlsTimer = setTimeout((): void => {
       this.homeControlsTimer = -1;
+      this.controlsRestoreAnimating = false;
       this.executeBrowserCommand({
         command: 'setBrowserControlsState',
         state: 'shown',
@@ -3291,6 +3295,19 @@ struct AuraShell {
     if (event.event === 'browserControlsRatio') {
       this.sawControlsRatio = true;
       const ratio = event.ratio ?? 1;
+      if (this.controlsRestoreAnimating) {
+        if (ratio < Number(AppStorage.get('auraBrowserControlsRatio') ?? 1) - 0.01) {
+          // 补间途中用户主动收起：立刻让引擎接管，撤掉兜底定时器。
+          this.controlsRestoreAnimating = false;
+          if (this.homeControlsTimer !== -1) {
+            clearTimeout(this.homeControlsTimer);
+            this.homeControlsTimer = -1;
+          }
+        } else {
+          // 引擎自己回弹的上升值不参与，避免和外壳补间叠成台阶。
+          return;
+        }
+      }
       // 网页顶边由引擎每帧按原始 ratio 做 SetTransform（连续、无延迟）。
       // 顶栏必须用同一条连续曲线才能贴合：量化到 1/96 会让顶栏按台阶跳、
       // 再靠 tween 追赶，网页顶边与地址栏之间就出现周期性缝隙。这里逐帧
