@@ -796,13 +796,16 @@ struct AuraShell {
     const now: number = Date.now();
     if (now - this.lastControlsDiagMs >= 60) {
       this.lastControlsDiagMs = now;
-      hilog.info(0x0000, 'AuraShell', '[CtrlDiag] shell',
+      hilog.info(0x0000, 'AuraShell', '[CtrlDiag] shell %{public}s',
         `r=${this.scrolledRatio.toFixed(3)} ` +
         `collapsing=${this.isTopBarCollapsing() ? 1 : 0} ` +
         `pin=${this.keyboardPinned ? 1 : 0} ` +
         `dockTaken=${this.swipeDockTaken ? 1 : 0} ` +
+        `dockDriving=${this.swipeDockDriving ? 1 : 0} ` +
         `touchDock=${Number(AppStorage.get('auraTouchDockRatio') ?? 1).toFixed(3)} ` +
-        `hiddenForInset=${this.topBarHiddenForInset ? 1 : 0}`);
+        `hiddenForInset=${this.topBarHiddenForInset ? 1 : 0} ` +
+        `fs=${this.pageFullscreen ? 1 : 0} ` +
+        `homeIntent=${this.homeReturnCover ? 1 : 0}`);
     }
   }
 
@@ -1657,6 +1660,7 @@ struct AuraShell {
       return;
     }
     this.pageFullscreen = on;
+    hilog.info(0x0000, 'AuraShell', '[CtrlDiag] pageFullscreen %{public}d', on ? 1 : 0);
     AppStorage.setOrCreate('auraPageFullscreen', on);
     this.applyFullscreenSystemBars(on);
     this.applyDockViewportInset();

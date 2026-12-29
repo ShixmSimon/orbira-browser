@@ -2268,7 +2268,12 @@ export struct MobileBrowserOverlay {
       `floor=${this.topBarRatioFloor().toFixed(3)} ` +
       `edit=${this.editingAddress ? 1 : 0} ` +
       `pin=${this.keyboardPinned ? 1 : 0} ` +
-      `home=${this.isHomeSurface() ? 1 : 0}`);
+      `home=${this.isHomeSurface() ? 1 : 0} ` +
+      `fs=${this.pageFullscreen ? 1 : 0} ` +
+      `hi=${this.homeIntent ? 1 : 0} ` +
+      `hec=${this.engineHomeCover ? 1 : 0} ` +
+      `hex=${this.homeExitHold ? 1 : 0} ` +
+      `safe=${this.topSafeVp.toFixed(1)}`);
   }
 
   private cancelAddressEdit(): void {
@@ -2463,6 +2468,7 @@ export struct MobileBrowserOverlay {
       if (!this.isHomeSurface() && !this.pageFullscreen &&
         this.topBarReserveVp() > 0.5 && this.topBarHideProgress() < 0.95) {
         Column()
+          .id('aura_top_reserve')
           .width('100%')
           .height(this.topBarReserveVp())
           .backgroundColor($r('app.color.surface_primary'))
@@ -2842,6 +2848,7 @@ export struct MobileBrowserOverlay {
         Row() {
           this.TopBarContent()
         }
+        .id('aura_top_address_capsule')
         .layoutWeight(1)
         .height(40)
         .borderRadius(20)
