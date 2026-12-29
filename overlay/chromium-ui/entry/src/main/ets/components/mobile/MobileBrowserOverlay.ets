@@ -2273,6 +2273,8 @@ export struct MobileBrowserOverlay {
       `hi=${this.homeIntent ? 1 : 0} ` +
       `hec=${this.engineHomeCover ? 1 : 0} ` +
       `hex=${this.homeExitHold ? 1 : 0} ` +
+      `hs=${this.homeStyle} dp=${this.dockPosition} ` +
+      `menu=${this.menuVisible ? 1 : 0} ` +
       `safe=${this.topSafeVp.toFixed(1)}`);
   }
 
@@ -2455,6 +2457,7 @@ export struct MobileBrowserOverlay {
   }
 
   build() {
+    this.logControlsDiag('build');
     Stack() {
       // 页面切换帘幕：最底层（引擎之上、chrome 之下）。URL 变化时横向扫过，
       // 不参与命中（滑动/点击照常下发到网页）。
