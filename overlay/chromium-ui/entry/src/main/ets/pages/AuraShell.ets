@@ -386,6 +386,7 @@ struct AuraShell {
     // 按页顶栏常显档是会话内的临时状态，冷启动一律从「未钉住」起。
     AppStorage.setOrCreate('auraTopBarPinnedForPage', false);
     AppStorage.setOrCreate('auraKeyboardPinned', false);
+    AppStorage.setOrCreate('auraNavRestoreCover', false);
     this.startKnockShare();
     this.useSystemDownloadDirectory();
     this.readCrashReport();
@@ -1789,6 +1790,7 @@ struct AuraShell {
       clearTimeout(this.homeControlsTimer);
       this.homeControlsTimer = -1;
     }
+    AppStorage.setOrCreate('auraNavRestoreCover', false);
     if (this.homeExitInkTimer !== -1) {
       clearTimeout(this.homeExitInkTimer);
       this.homeExitInkTimer = -1;
