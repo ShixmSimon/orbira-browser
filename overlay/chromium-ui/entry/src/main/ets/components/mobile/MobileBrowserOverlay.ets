@@ -2278,6 +2278,11 @@ export struct MobileBrowserOverlay {
       `safe=${this.topSafeVp.toFixed(1)}`);
   }
 
+  private renderDiag(): Visibility {
+    this.logControlsDiag('build');
+    return Visibility.Visible;
+  }
+
   private cancelAddressEdit(): void {
     this.clearKeyboardRecoveryTimers();
     this.hideAddressSuggest();
@@ -2457,7 +2462,6 @@ export struct MobileBrowserOverlay {
   }
 
   build() {
-    this.logControlsDiag('build');
     Stack() {
       // 页面切换帘幕：最底层（引擎之上、chrome 之下）。URL 变化时横向扫过，
       // 不参与命中（滑动/点击照常下发到网页）。
@@ -2671,6 +2675,7 @@ export struct MobileBrowserOverlay {
     })
     .responseRegion(this.buildChromeTouchRegions())
     .hitTestBehavior(this.resolveChromeHitTestMode())
+    .visibility(this.renderDiag())
   }
 
   private buildChromeTouchRegions(): Array<Rectangle> {
