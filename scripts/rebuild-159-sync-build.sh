@@ -133,6 +133,7 @@ apply_inc "$REPO/patches/ohos-force-enable-zoom-159.patch" || exit 1
 # OHOS live pages follow the pushed web NativeTheme instead of the unsynced
 # WebContents ColorProviderSource (theme switch + navigation first frame).
 apply_inc "$REPO/patches/ohos-theme-sync-159.patch" || exit 1
+apply_inc "$REPO/patches/ohos-web-contents-bg-159.patch" || exit 1
 echo "=== [2/4] incremental patches done ==="
 
 echo "=== [3/4] incremental engine build + stage (.so/paks) ==="

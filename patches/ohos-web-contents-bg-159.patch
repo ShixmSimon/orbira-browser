@@ -1,0 +1,23 @@
+diff --git a/chrome/browser/ui/color/chrome_color_mixer.cc b/chrome/browser/ui/color/chrome_color_mixer.cc
+index eaa12eb..3880a82 100644
+--- a/chrome/browser/ui/color/chrome_color_mixer.cc
++++ b/chrome/browser/ui/color/chrome_color_mixer.cc
+@@ -897,8 +897,18 @@ void AddChromeColorMixer(ui::ColorProvider* provider,
+       GetToolbarTopSeparatorColorTransform(kColorToolbar,
+                                            ui::kColorFrameInactive);
+   mixer[kColorSettingsWebuiPageBackground] = {ui::kColorSysSurface2};
++#if BUILDFLAG(IS_OHOS)
++  // The OHOS shell paints its own chrome and dark pages on a near-black
++  // canvas. Keeping the pre-paint web contents backdrop on the dark canvas
++  // color avoids flashing the lighter desktop toolbar gray (#35363A) when
++  // the view has no frame for a moment during navigation.
++  mixer[kColorWebContentsBackground] =
++      dark_mode ? SkColorSetRGB(0x12, 0x12, 0x12)
++                : ui::SetAlpha(kColorNewTabPageBackground, SK_AlphaOPAQUE);
++#else
+   mixer[kColorWebContentsBackground] =
+       ui::SetAlpha(kColorNewTabPageBackground, SK_AlphaOPAQUE);
++#endif
+   mixer[kColorWebContentsBackgroundLetterboxing] =
+       ui::AlphaBlend(kColorWebContentsBackground, SK_ColorBLACK, 0x33);
+   mixer[kColorWindowControlButtonBackgroundActive] = {ui::kColorFrameActive};
