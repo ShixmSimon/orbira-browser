@@ -374,7 +374,7 @@ export struct MobileBrowserOverlay {
   // straight from the storage link so one engine update is one render pass.
   @StorageLink('auraBrowserControlsRatio') @Watch('onControlsRatioChanged') controlsRatioRaw: number = 1;
   private prevControlsRatio: number = 1;
-  // 导航恢复补间期间顶栏垫底一次铺满，盖住引擎尚未推回的原生控件底色。
+  // 导航恢复补间期间顶栏垫底铺满。
   @StorageProp('auraNavRestoreCover') navRestoreCover: boolean = false;
   // “滚动时隐藏底部栏”（设置-外观）：默认开；关掉后 dock 常驻不随滚动收起。
   @StorageLink('auraHideDockOnScroll') hideDockOnScroll: boolean = true;
@@ -1703,7 +1703,7 @@ export struct MobileBrowserOverlay {
     const raw: number = Number.isFinite(this.controlsRatioRaw) ? this.controlsRatioRaw : 1;
     const ratio: number = Math.min(Math.max(raw, 0), 1);
     if (this.navRestoreCover) {
-      // 导航恢复补间期间一次铺满稳态高度，避免过渡帧露出引擎原生控件底色。
+      // 补间期间直接铺到稳态高度，盖住尚未推回的引擎控件底色。
       return this.homeStyle === 'chrome' && !this.chromeDockAtTop()
         ? this.topSafeVp + 2
         : TOP_BAR_EXTENT_VP + this.topSafeVp + 3;

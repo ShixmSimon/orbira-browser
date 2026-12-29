@@ -358,7 +358,7 @@ struct AuraShell {
   private imeHideTimers: number[] = [];
   // 回主页后补发「控件全展开」的延时定时器（见 restoreTopControlsForHome）。
   private homeControlsTimer: number = -1;
-  // 导航恢复控件时外壳补间进行中：期间忽略引擎上升的 ratio，避免打断补间。
+  // 导航恢复补间进行中：忽略引擎上升的 ratio，避免打断补间。
   private controlsRestoreAnimating: boolean = false;
   // 引擎原生新标签页落地的**标题**（中文包是「新建标签页」）。导航失败时引擎
   // 画面上停着它、而 state.url 报的是失败的待定地址，只能靠标题认人
@@ -791,8 +791,7 @@ struct AuraShell {
     this.updateStatusBarForScroll(this.scrolledRatio);
     this.syncDockInsetForControlsMove();
     // 引擎开始产比例 = 页面真的在滚 → 把 dock 交还引擎驱动，否则触摸收起的
-    // dock 会在页面恢复滚动后卡在收起位（见 onSwipeControlsTouch）；
-    // 无论触摸驱动位是否归零都要交还，避免快速反向手势时它残留卡住。
+    // dock 会在页面恢复滚动后卡在收起位（见 onSwipeControlsTouch）。
     if (this.swipeDockTaken) {
       this.releaseSwipeDock();
     }
@@ -1131,10 +1130,9 @@ struct AuraShell {
   }
 
   // 导航落定后把顶栏展开。
-  // 根因（用户实测「偶尔通过后退回到主页时，主页不显示工具栏」；侧滑返回网页
-  // 同理）：引擎可能只发 showing on new view、把 controls 留在收起下限，
-  // 不会自己把 ratio 放回来 —— 顶栏与 dock 就一直停在收起位置。这里显式要求
-  // shown，并由外壳把 ratio 补间到 1（顶栏位移 + 状态栏恢复都挂在它上面）。
+  // 引擎可能在历史返回时只发 showing on new view、把 controls 留在收起下限，
+  // 不会自己把 ratio 放回来；这里显式要求 shown，并由外壳把 ratio 补间到 1
+  // （顶栏位移与状态栏恢复都挂在它上面）。
   private restoreTopControlsForHome(): void {
     this.executeBrowserCommand({
       command: 'setBrowserControlsState',
@@ -1147,7 +1145,7 @@ struct AuraShell {
     AppStorage.setOrCreate('auraNavRestoreCover', true);
     animateTo({ duration: 220, curve: Curve.FastOutSlowIn }, (): void => {
       AppStorage.setOrCreate('auraBrowserControlsRatio', 1);
-      // chrome 风格的 dock 位移挂触摸键，一并补间复位，避免停在收起位。
+      // chrome 风格 dock 位移挂触摸键，一并补间复位。
       AppStorage.setOrCreate('auraChromeBottomRatio', 1);
     });
     if (this.homeControlsTimer !== -1) {
@@ -2036,8 +2034,8 @@ struct AuraShell {
           } else if (pageChanged && this.sawControlsRatio &&
             this.lastControlsRatio < 0.95 && !this.pageFullscreen &&
             !isNewTabUrl(nextPageUrl)) {
-            // 换页/历史返回落到网页时引擎也可能把控件留在收起态（ratio 停在
-            // 下限、只发 showing on new view），顶栏和 dock 一起不回来。
+            // 换页/历史返回落到网页时引擎也可能把控件留在收起态，
+            // 顶栏和 dock 一起不回来。
             this.restoreTopControlsForHome();
           }
           if (this.homeReturnCover && this.isNewTabPage()) {
@@ -3302,7 +3300,7 @@ struct AuraShell {
       const ratio = event.ratio ?? 1;
       if (this.controlsRestoreAnimating) {
         if (ratio < Number(AppStorage.get('auraBrowserControlsRatio') ?? 1) - 0.01) {
-          // 补间途中用户主动收起：立刻让引擎接管，撤掉兜底定时器与铺底标志。
+          // 补间途中用户主动收起：交给引擎接管，撤掉兜底定时器与铺底标志。
           this.controlsRestoreAnimating = false;
           AppStorage.setOrCreate('auraNavRestoreCover', false);
           if (this.homeControlsTimer !== -1) {
@@ -3310,7 +3308,7 @@ struct AuraShell {
             this.homeControlsTimer = -1;
           }
         } else {
-          // 引擎自己回弹的上升值不参与，避免和外壳补间叠成台阶。
+          // 忽略引擎回弹的上升值，避免与外壳补间叠成台阶。
           return;
         }
       }
