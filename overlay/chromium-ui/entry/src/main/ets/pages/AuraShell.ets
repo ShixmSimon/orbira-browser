@@ -1142,6 +1142,8 @@ struct AuraShell {
     });
     this.lastControlsRatio = 1;
     this.controlsRestoreAnimating = true;
+    // 补间期间让外壳垫底一次铺满：避免引擎网页顶边尚未推回时露出原生亮灰底。
+    AppStorage.setOrCreate('auraNavRestoreCover', true);
     animateTo({ duration: 220, curve: Curve.FastOutSlowIn }, (): void => {
       AppStorage.setOrCreate('auraBrowserControlsRatio', 1);
       // chrome 风格的 dock 位移挂触摸键，一并补间复位，避免停在收起位。
@@ -1153,6 +1155,7 @@ struct AuraShell {
     this.homeControlsTimer = setTimeout((): void => {
       this.homeControlsTimer = -1;
       this.controlsRestoreAnimating = false;
+      AppStorage.setOrCreate('auraNavRestoreCover', false);
       this.executeBrowserCommand({
         command: 'setBrowserControlsState',
         state: 'shown',
@@ -3297,8 +3300,9 @@ struct AuraShell {
       const ratio = event.ratio ?? 1;
       if (this.controlsRestoreAnimating) {
         if (ratio < Number(AppStorage.get('auraBrowserControlsRatio') ?? 1) - 0.01) {
-          // 补间途中用户主动收起：立刻让引擎接管，撤掉兜底定时器。
+          // 补间途中用户主动收起：立刻让引擎接管，撤掉兜底定时器与铺底标志。
           this.controlsRestoreAnimating = false;
+          AppStorage.setOrCreate('auraNavRestoreCover', false);
           if (this.homeControlsTimer !== -1) {
             clearTimeout(this.homeControlsTimer);
             this.homeControlsTimer = -1;

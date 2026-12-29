@@ -374,6 +374,8 @@ export struct MobileBrowserOverlay {
   // straight from the storage link so one engine update is one render pass.
   @StorageLink('auraBrowserControlsRatio') @Watch('onControlsRatioChanged') controlsRatioRaw: number = 1;
   private prevControlsRatio: number = 1;
+  // 导航恢复补间期间顶栏垫底一次铺满，盖住引擎尚未推回的原生控件底色。
+  @StorageProp('auraNavRestoreCover') navRestoreCover: boolean = false;
   // “滚动时隐藏底部栏”（设置-外观）：默认开；关掉后 dock 常驻不随滚动收起。
   @StorageLink('auraHideDockOnScroll') hideDockOnScroll: boolean = true;
   // 「上滑时隐藏状态栏」（设置-外观）：关着时顶栏收起后网页停在状态栏底
@@ -1700,6 +1702,12 @@ export struct MobileBrowserOverlay {
     }
     const raw: number = Number.isFinite(this.controlsRatioRaw) ? this.controlsRatioRaw : 1;
     const ratio: number = Math.min(Math.max(raw, 0), 1);
+    if (this.navRestoreCover) {
+      // 导航恢复补间期间一次铺满稳态高度，避免过渡帧露出引擎原生控件底色。
+      return this.homeStyle === 'chrome' && !this.chromeDockAtTop()
+        ? this.topSafeVp + 2
+        : TOP_BAR_EXTENT_VP + this.topSafeVp + 3;
+    }
     if (this.homeStyle === 'chrome' && !this.chromeDockAtTop()) {
       // 底置：引擎只留状态栏那一条（AuraShell 底置 top=topSafe）——「上滑时隐藏
       // 状态栏」开着且收起完成时 ratio→0，网页铺满物理顶，垫底同步收为 0。
@@ -2441,7 +2449,8 @@ export struct MobileBrowserOverlay {
         .hitTestBehavior(HitTestMode.None)
 
       if (!this.isHomeSurface() && !this.pageFullscreen &&
-        this.topBarReserveVp() > 0.5 && this.topBarHideProgress() < 0.95) {
+        this.topBarReserveVp() > 0.5 &&
+        (this.navRestoreCover || this.topBarHideProgress() < 0.95)) {
         Column()
           .width('100%')
           .height(this.topBarReserveVp())
