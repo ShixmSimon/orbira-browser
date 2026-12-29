@@ -2041,6 +2041,11 @@ struct AuraShell {
             // 刚落到主页（含「后退回主页」这条路径）：顶栏可能还停在收起态，
             // 引擎不会自己放回来（新标签页没有可滚动内容）—— 见方法注释。
             this.restoreTopControlsForHome();
+          } else if (pageChanged && this.sawControlsRatio &&
+            this.lastControlsRatio < 0.95 && !isNewTabUrl(nextPageUrl)) {
+            // 换页/历史返回落到网页时引擎也可能把控件留在收起态（ratio 停在
+            // 下限、只发 showing on new view），顶栏和 dock 一起不回来。
+            this.restoreTopControlsForHome();
           }
           if (this.homeReturnCover && this.isNewTabPage()) {
             // 主页已真正落地：撤防（挂载条件回落到 isNewTabPage，不会闪）。
