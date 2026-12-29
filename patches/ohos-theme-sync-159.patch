@@ -1,5 +1,5 @@
 diff --git a/chrome/browser/chrome_content_browser_client.cc b/chrome/browser/chrome_content_browser_client.cc
-index 8ebd0d3..5621e1c 100644
+index 8ebd0d3..0c315cb 100644
 --- a/chrome/browser/chrome_content_browser_client.cc
 +++ b/chrome/browser/chrome_content_browser_client.cc
 @@ -4150,12 +4150,20 @@ GetPreferredColorScheme(const WebPreferences& web_prefs,
@@ -23,3 +23,22 @@ index 8ebd0d3..5621e1c 100644
      }
      const auto effective_page_colors =
          PageColorsController::GetEffectivePageColors(*profile.GetPrefs());
+@@ -4167,12 +4175,18 @@ GetPreferredColorScheme(const WebPreferences& web_prefs,
+   }
+   // Update the preferred root scrollbar color based on the lightness level of
+   // the toolbar's color.
++#if BUILDFLAG(IS_OHOS)
++  // The color provider source keeps the initial color mode on OHOS; match the
++  // page scheme so the root scrollbar follows theme switches too.
++  preferred_root_scrollbar_color_scheme = preferred_color_scheme;
++#else
+   preferred_root_scrollbar_color_scheme =
+       color_utils::IsDark(
+           web_contents->GetColorProvider().GetColor(kColorToolbar))
+           ? blink::mojom::PreferredColorScheme::kDark
+           : blink::mojom::PreferredColorScheme::kLight;
+ #endif
++#endif
+ 
+ #if BUILDFLAG(ENABLE_GUEST_VIEW)
+   // Guest contents uses the same color scheme as the owner contents.
