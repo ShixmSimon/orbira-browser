@@ -2194,6 +2194,9 @@ struct AuraShell {
                 // the tab itself goes away. Remember what to do if the page
                 // declines, then wait for backHandled.
                 this.backFallback = command.backFallback ?? 'back';
+                // 返回手势（侧滑/按钮）在这里转成 handleBack，不经过
+                // executeBrowserCommand('back')，同色遮盖要在此起防。
+                this.armNavCoverForHistoryNav(this.browserState.backUrl ?? '');
                 this.executeBrowserCommand({
                   command: 'handleBack', requestId: ++this.backRequestId });
                 return;
