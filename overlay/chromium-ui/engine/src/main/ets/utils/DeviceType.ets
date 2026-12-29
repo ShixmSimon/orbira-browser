@@ -430,7 +430,8 @@ export class DeviceRoutingPolicy {
       return UIProfile.TABLET;
     }
 
-    if (DeviceRoutingPolicy.isExpandedFold(identity)) {
+    // 折叠屏手机（deviceType=phone）展开仍走手机 UI，不切成平板布局。
+    if (DeviceRoutingPolicy.isExpandedFold(identity) && identity.deviceType !== 'phone') {
       return UIProfile.TABLET;
     }
 
@@ -450,7 +451,8 @@ export class DeviceRoutingPolicy {
       return UIFamily.AURA_PC;
     }
 
-    if (deviceClass === DeviceClass.TV || deviceClass === DeviceClass.CAR || DeviceRoutingPolicy.isExpandedFold(identity)) {
+    if (deviceClass === DeviceClass.TV || deviceClass === DeviceClass.CAR ||
+        (DeviceRoutingPolicy.isExpandedFold(identity) && identity.deviceType !== 'phone')) {
       return UIFamily.MOBILE_LARGE;
     }
 
