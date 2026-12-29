@@ -121,10 +121,9 @@ const CONTROLS_RATIO_EPS: number = 0.02;
 // 键盘避让区报的 bottomRect 比页面实际该留出的高度小一截，需要额外补偿。
 // 该常数为实测标定值；各站页面底部留白不同，个别站点仍可能差几 vp。
 const KEYBOARD_INSET_EXTRA_VP: number = 85;
-// 前进/后退的同色遮盖：落点是主页时必铺（引擎先画原生 NTP 磁贴，壳层主页层
-// 要等 url 变 newtab 才挂）。浅色模式下网页↔网页仍交给引擎硬切；深色模式下
-// 网页↔网页也铺，因为引擎换页空档兜底灰与深色页面反差大，且切主题后返回会
-// 露出浅色旧帧。
+// 前进/后退的同色遮盖只在「落点是主页」时铺：那一次引擎会先画原生 NTP 磁贴，
+// 而壳层主页层要等 url 变成 newtab 才挂。网页↔网页交给引擎硬切——换页空档
+// 由引擎侧 gutter 色兜底，深色下与页面底色一致，观感等价硬切。
 const HISTORY_NAV_COVER_HOME_ONLY: boolean = true;
 
 // 判据统一放在 ../utils/NewTabUrl：主页层、顶栏、扩展面板共用一份。
@@ -331,8 +330,6 @@ struct AuraShell {
   // 历史导航的遮盖只顶住主页层撤掉到引擎旧帧接管这一小段。
   // 不按 loading 续命：长连接页面会持续报 loading。
   private navCoverHistoryNav: boolean = false;
-  // 网页↔网页的历史遮盖（区别于回主页）：闪屏窗口只有约 100ms，宽限与淡出更短。
-  private navCoverWebHistory: boolean = false;
   private navCoverQuick: boolean = false;
   // 首帧宽限覆盖值（>=0 时优先于默认值），默认 -1 不影响其它导航。
   private navCoverGraceOverrideMs: number = -1;
@@ -486,7 +483,6 @@ struct AuraShell {
     this.navCoverSawLoading = false;
     this.navCoverExtensions = 0;
     this.navCoverHistoryNav = false;
-    this.navCoverWebHistory = false;
     this.navCoverQuick = quick;
     this.navCoverGraceOverrideMs = -1;
     this.navCoverFadeMs = quick ? 100 : 200;
@@ -499,22 +495,20 @@ struct AuraShell {
     this.armNavCoverTimer(quick ? 500 : 1600);
   }
 
-  // 前进/后退的同色遮盖：落点是主页时必铺（引擎先画原生 NTP 磁贴，壳层主页层
-  // 要等 url 变 newtab 才挂）。浅色模式下网页↔网页仍交给引擎硬切；深色模式下
-  // 网页↔网页也铺，且闪屏窗口只有约 100ms，宽限与淡出比回主页更短。
+  // 前进/后退的遮盖只顶「落点是主页」那一次：引擎会先画自己的原生 NTP
+  //（满屏磁贴），而壳层主页层要等 url 变成 newtab 才挂，中间会露磁贴。
+  // 网页 ↔ 网页不需要盖：换页空档由引擎侧 gutter 色与 paint-hold 处理。
+  // 遮盖必须短：不按 loading 续命，固定硬上限 + 短淡出。
   private armNavCoverForHistoryNav(targetUrl: string): void {
-    if (HISTORY_NAV_COVER_HOME_ONLY && !isNewTabUrl(targetUrl) &&
-      this.colorScheme !== 'dark') {
+    if (!HISTORY_NAV_COVER_HOME_ONLY || !isNewTabUrl(targetUrl)) {
       return;
     }
-    const webNav: boolean = !isNewTabUrl(targetUrl);
     this.navCover = true;
     this.navCoverSawLoading = false;
     this.navCoverExtensions = 0;
     this.navCoverHistoryNav = true;
-    this.navCoverWebHistory = webNav;
     this.navCoverQuick = false;
-    this.navCoverFadeMs = webNav ? 40 : 60;
+    this.navCoverFadeMs = 60;
     this.navCoverHideIme = false;
     this.navCoverFromUrl = this.browserState.url ?? '';
     this.navCoverTargetUrl = '';
@@ -522,7 +516,7 @@ struct AuraShell {
     // 回主页这一侧：引擎 commit 原生 NTP 到状态快照回来要 20~70ms，旧值
     // 250ms 上限实测只留下约 100ms 有效遮盖，抖动时会漏 1 帧磁贴。放宽到
     // 400ms；主页层一挂上 NavCoverView 就不再铺，延长不会带来白屏副作用。
-    this.armNavCoverTimer(webNav ? 200 : 400);
+    this.armNavCoverTimer(400);
   }
 
   // 过渡态：铺同色底盖住 commit 到首帧的空窗。已有显式遮盖时不重复起。
@@ -738,7 +732,6 @@ struct AuraShell {
     this.navCover = false;
     this.navCoverSawLoading = false;
     this.navCoverHistoryNav = false;
-    this.navCoverWebHistory = false;
     this.navCoverQuick = false;
     this.navCoverGraceOverrideMs = -1;
     if (this.navCoverTimer >= 0) {
@@ -787,8 +780,7 @@ struct AuraShell {
     // 历史导航落地后再多留一拍：等主页层真正上屏，别在 commit 与状态快照
     // 之间的缝隙撤掉同色底。
     const wait: number = this.navCoverGraceOverrideMs >= 0 ? this.navCoverGraceOverrideMs
-      : (this.navCoverHistoryNav ? (this.navCoverWebHistory ? 40 : 160)
-        : (this.navCoverQuick ? 120 : 260));
+      : (this.navCoverHistoryNav ? 160 : (this.navCoverQuick ? 120 : 260));
     this.navCoverGraceTimer = setTimeout((): void => {
       this.navCoverGraceTimer = -1;
       this.releaseNavCover();
@@ -2200,9 +2192,6 @@ struct AuraShell {
                 // the tab itself goes away. Remember what to do if the page
                 // declines, then wait for backHandled.
                 this.backFallback = command.backFallback ?? 'back';
-                // 返回手势（侧滑/按钮）在这里转成 handleBack，不经过
-                // executeBrowserCommand('back')，同色遮盖要在此起防。
-                this.armNavCoverForHistoryNav(this.browserState.backUrl ?? '');
                 this.executeBrowserCommand({
                   command: 'handleBack', requestId: ++this.backRequestId });
                 return;
