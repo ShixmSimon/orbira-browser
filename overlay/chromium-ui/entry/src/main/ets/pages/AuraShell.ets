@@ -121,9 +121,10 @@ const CONTROLS_RATIO_EPS: number = 0.02;
 // 键盘避让区报的 bottomRect 比页面实际该留出的高度小一截，需要额外补偿。
 // 该常数为实测标定值；各站页面底部留白不同，个别站点仍可能差几 vp。
 const KEYBOARD_INSET_EXTRA_VP: number = 85;
-// 前进/后退的同色遮盖只在「落点是主页」时铺：那一次引擎会先画原生 NTP 磁贴，
-// 而壳层主页层要等 url 变成 newtab 才挂。网页↔网页交给引擎硬切——换页空档
-// 由引擎侧 gutter 色兜底，深色下与页面底色一致，观感等价硬切。
+// 前进/后退的同色遮盖：落点是主页时必铺（引擎先画原生 NTP 磁贴，壳层主页层
+// 要等 url 变 newtab 才挂）。浅色模式下网页↔网页仍交给引擎硬切；深色模式下
+// 网页↔网页也铺，因为引擎换页空档兜底灰与深色页面反差大，且切主题后返回会
+// 露出浅色旧帧。
 const HISTORY_NAV_COVER_HOME_ONLY: boolean = true;
 
 // 判据统一放在 ../utils/NewTabUrl：主页层、顶栏、扩展面板共用一份。
@@ -500,7 +501,8 @@ struct AuraShell {
   // 网页 ↔ 网页不需要盖：换页空档由引擎侧 gutter 色与 paint-hold 处理。
   // 遮盖必须短：不按 loading 续命，固定硬上限 + 短淡出。
   private armNavCoverForHistoryNav(targetUrl: string): void {
-    if (!HISTORY_NAV_COVER_HOME_ONLY || !isNewTabUrl(targetUrl)) {
+    if (HISTORY_NAV_COVER_HOME_ONLY && !isNewTabUrl(targetUrl) &&
+      this.colorScheme !== 'dark') {
       return;
     }
     this.navCover = true;
