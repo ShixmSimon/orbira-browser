@@ -1,0 +1,25 @@
+diff --git a/chrome/browser/chrome_content_browser_client.cc b/chrome/browser/chrome_content_browser_client.cc
+index 8ebd0d3..5621e1c 100644
+--- a/chrome/browser/chrome_content_browser_client.cc
++++ b/chrome/browser/chrome_content_browser_client.cc
+@@ -4150,12 +4150,20 @@ GetPreferredColorScheme(const WebPreferences& web_prefs,
+       preferred_color_scheme = ToBlinkPreferredColorScheme(
+           ui::NativeTheme::GetInstanceForWeb()->preferred_color_scheme());
+     } else {
++#if BUILDFLAG(IS_OHOS)
++      // ApplyColorSchemeOnUiThread pins the widget's color mode, but OHOS does
++      // not propagate it to WebContents' ColorProviderSource. Follow the web
++      // NativeTheme so live pages re-theme on theme switches without reload.
++      preferred_color_scheme = ToBlinkPreferredColorScheme(
++          ui::NativeTheme::GetInstanceForWeb()->preferred_color_scheme());
++#else
+       // WebUI and regular pages follow the browser theme color mode, provided
+       // by the color provider.
+       preferred_color_scheme = web_contents->GetColorMode() ==
+                                        ui::ColorProviderKey::ColorMode::kLight
+                                    ? blink::mojom::PreferredColorScheme::kLight
+                                    : blink::mojom::PreferredColorScheme::kDark;
++#endif
+     }
+     const auto effective_page_colors =
+         PageColorsController::GetEffectivePageColors(*profile.GetPrefs());
